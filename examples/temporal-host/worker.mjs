@@ -7,6 +7,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
+import { Context } from '@temporalio/activity';
 import { Client, Connection } from '@temporalio/client';
 import { NativeConnection, Runtime } from '@temporalio/worker';
 import { register } from 'tsx/esm/api';
@@ -17,12 +18,14 @@ import { artifactStore, privateDirectory } from '../../dist/adapters/artifacts/f
 import { nativeReaderAuthority } from '../../dist/adapters/codex/readerAuthority.js';
 import { nativeTaskSource } from '../../dist/adapters/codex/nativeTaskSource.js';
 import { nativeTaskHumanAuthority } from '../../dist/adapters/codex/taskHumanAuthority.js';
+import { taskBackendHome } from '../../dist/adapters/project/taskBackend.js';
 import { checkTaskStartAdmission } from '../../dist/adapters/project/taskStartAdmission.js';
 import {
   publishTaskTemplateCatalog,
   templateStartPrincipalAuthority,
 } from '../../dist/adapters/project/taskTemplates.js';
 import { controlRef } from '../../dist/policy/readerControl.js';
+import { parseTaskStartPrincipal } from '../../dist/policy/taskStartAdmission.js';
 import { checkWriterInventory } from '../../dist/adapters/codex/taskWriter.js';
 import { readDispatchTls, temporalClientTls } from '../../dist/client/taskDispatch.js';
 import {
@@ -77,7 +80,7 @@ assert(
     disabledServers.every((name) => typeof name === 'string' && /^[A-Za-z0-9_-]+$/u.test(name)),
 );
 assert(config.projects.length > 0);
-const entries = config.projects.map(({ file, threadId }) => {
+const entries = config.projects.map(({ file, threadId, retainedStartApproval }) => {
   const settings = json(file);
   const { registration, ...route } = parsePreparedTaskRegistration(
     settings,
@@ -85,7 +88,33 @@ const entries = config.projects.map(({ file, threadId }) => {
   );
   assert(typeof threadId === 'string' && threadId.length);
   assert.equal(route.address, '127.0.0.1:7233');
-  return { route, threadId, registration };
+  if (retainedStartApproval !== undefined) {
+    const { workflowId, runId, workspace, principal } = retainedStartApproval;
+    assert.deepEqual(Object.keys(retainedStartApproval).sort(), [
+      'principal',
+      'runId',
+      'workflowId',
+      'workspace',
+    ]);
+    assert.equal(registration.taskTemplates?.approval, undefined);
+    const prefix = 'aw/task/' + registration.project.projectId + '/';
+    assert(typeof workflowId === 'string' && workflowId.startsWith(prefix));
+    assert(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/u.test(workflowId.slice(prefix.length)));
+    assert(
+      typeof runId === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(runId),
+    );
+    assert(
+      typeof workspace === 'string' &&
+        isAbsolute(workspace) &&
+        realpathSync(workspace) === workspace,
+    );
+    assert.equal(taskBackendHome(workspace), taskBackendHome(registration.workspaceRoot));
+    const binding = parseTaskStartPrincipal(principal);
+    assert.equal(binding.threadId, threadId);
+    assert.equal(binding.owner, registration.owner);
+    retainedStartApproval = { workflowId, runId, workspace, principal: binding };
+  }
+  return { route, threadId, registration, retainedStartApproval };
 });
 const { route } = entries[0];
 const projectIds = new Set();
@@ -313,16 +342,23 @@ if (action === '--plist') {
     const readers = [];
     try {
       const projects = [];
-      for (const { registration, threadId } of entries) {
+      for (const { registration, threadId, retainedStartApproval } of entries) {
         const { workspaceRoot, artifactRoot, owner } = registration;
         const store = artifactStore(artifactRoot);
         const issuer = { sessionsRoot, workspaceRoot, threadId, owner };
         const authority = nativeReaderAuthority(store, issuer);
         const observer = nativeTaskSource(store, { ...issuer, chatWorkspace: workspaceRoot });
+        const nativeStartAuthority =
+          retainedStartApproval === undefined
+            ? observer
+            : observer.forRetainedStart(
+                retainedStartApproval,
+                () => Context.current().info.workflowExecution,
+              );
         const humanAuthority = nativeTaskHumanAuthority(store, observer, (input) =>
           checkTaskStartAdmission(
             registration,
-            observer,
+            nativeStartAuthority,
             input.startAdmission,
             input.admission.preparation,
             undefined,
@@ -342,7 +378,7 @@ if (action === '--plist') {
             createRuntime: writerTransport,
             startAdmissionAuthority:
               registration.taskTemplates?.approval === undefined
-                ? observer
+                ? nativeStartAuthority
                 : templateStartPrincipalAuthority(registration.taskTemplates.approval),
             humanAuthority,
           },

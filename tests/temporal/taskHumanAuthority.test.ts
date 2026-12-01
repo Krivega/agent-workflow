@@ -330,6 +330,59 @@ async function fixture() {
   };
 }
 
+it('verifies a recorded approval in its original worktree only for the bound execution', async () => {
+  const f = await fixture();
+  const approvalWorkspace = join(f.root, 'approval-worktree');
+  mkdirSync(approvalWorkspace);
+  f.records[2]!.payload.cwd = approvalWorkspace;
+  f.write();
+  const prefix = f.store.publish(readFileSync(f.transcript));
+  const source = f.rows()[3]!.ref;
+  const { owner, threadId, turnId } = f.principal;
+  const proof = f.save({
+    kind: 'task-native-principal/1',
+    owner,
+    threadId,
+    turnId,
+    source,
+    transcript: f.transcript,
+    user: { line: 4, sha256: source.hash },
+    prefix,
+  });
+  const principal = { owner, threadId, turnId, source, proof };
+  const expected = { workflowId: f.target.workflowId, runId: 'original-run' };
+  let execution = expected;
+  const authority = f.observer.forRetainedStart(
+    { ...expected, principal, workspace: approvalWorkspace },
+    () => execution,
+  );
+
+  await expect(f.observer.verify(principal)).rejects.toThrow('task-native-delegated');
+  await expect(authority.verify(principal)).resolves.toBeUndefined();
+  await expect(f.observer.issue(f.source)).rejects.toThrow('task-native-delegated');
+  await expect(
+    authority.verify(principal, {
+      workspace: f.workspace,
+      target: f.target,
+      card: { path: 'tasks/one.md', ...f.proof },
+      previous: null,
+    }),
+  ).rejects.toThrow('task-native-delegated');
+
+  execution = { ...expected, runId: 'other-run' };
+  await expect(authority.verify(principal)).rejects.toThrow('task-native-delegated');
+  execution = { ...expected, workflowId: 'aw/task/neutral/other' };
+  await expect(authority.verify(principal)).rejects.toThrow('task-native-delegated');
+  execution = expected;
+  await expect(authority.verify({ ...principal, proof: f.principal.proof })).rejects.toThrow(
+    'task-native-principal-prefix',
+  );
+
+  f.records[2]!.payload.cwd = f.workspace;
+  f.write();
+  await expect(authority.verify(principal)).rejects.toThrow('task-native-principal-prefix');
+});
+
 describe('task human actual private source and native choice boundary (synthetic unit files only)', () => {
   it.each([
     ['0.169.0-alpha.11.1', 'codex_work_desktop'],

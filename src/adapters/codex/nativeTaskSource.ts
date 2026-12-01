@@ -149,7 +149,11 @@ export function nativeTaskSource(
     };
     return { transcript, bytes, rows, session, identity, snapshot };
   }
-  function primary(source: NativeTaskPrimarySource, prefixRef?: ArtifactRef) {
+  function primary(
+    source: NativeTaskPrimarySource,
+    prefixRef?: ArtifactRef,
+    turnWorkspace = workspace,
+  ) {
     exactFields(object(source), ['transcript', 'turnId', 'user']);
     exactFields(object(source.user), ['line', 'sha256']);
     identifier(source.turnId);
@@ -168,7 +172,7 @@ export function nativeTaskSource(
       .filter((row) => row.record.type === 'turn_context')
       .map((row) => object(row.record.payload));
     requireContract(
-      nativeDesktopCommandTurn(contexts, source.turnId, workspace) &&
+      nativeDesktopCommandTurn(contexts, source.turnId, turnWorkspace) &&
         !hasNativeDesktopInboundDelivery(
           observed.rows.map((row) => row.record),
           source.turnId,
@@ -261,10 +265,88 @@ export function nativeTaskSource(
     );
     return { ...observed, selected, index, latestUser, lastTurn, prefix };
   }
+  async function verify(
+    binding: TaskStartPrincipalBinding,
+    consent?: TaskStartConsent,
+    journal?: TemplateApprovalAuthority['journal'],
+    turnWorkspace = workspace,
+  ): Promise<void> {
+    requireContract(
+      binding.owner === owner && binding.threadId === threadId,
+      'task-native-principal-owner',
+    );
+    const proof = object(
+      JSON.parse(store.read(controlRef(binding.proof)).toString('utf8')) as unknown,
+    );
+    exactFields(proof, [
+      'kind',
+      'owner',
+      'threadId',
+      'turnId',
+      'source',
+      'transcript',
+      'user',
+      'prefix',
+    ]);
+    requireContract(
+      proof.kind === 'task-native-principal/1' &&
+        proof.owner === owner &&
+        proof.threadId === threadId &&
+        proof.turnId === binding.turnId &&
+        isDeepStrictEqual(proof.source, binding.source),
+      'task-native-principal-proof',
+    );
+    const user = object(proof.user);
+    exactFields(user, ['line', 'sha256']);
+    requireContract(Number.isSafeInteger(user.line) && Number(user.line) > 0, 'task-native-source');
+    const source = {
+        transcript: text(proof.transcript),
+        turnId: binding.turnId,
+        user: { line: Number(user.line), sha256: text(user.sha256) },
+      },
+      observed = primary(source, controlRef(proof.prefix), turnWorkspace);
+    if (journal !== undefined) {
+      requireContract(
+        source.transcript === journal.path &&
+          sessionsRoot === journal.sessionsRoot &&
+          isDeepStrictEqual(observed.identity, {
+            uid: journal.uid,
+            device: journal.device,
+            inode: journal.inode,
+          }) &&
+          isDeepStrictEqual(
+            {
+              sha256: digest(observed.bytes.subarray(0, journal.prefix.bytes)),
+              bytes: Math.min(observed.bytes.length, journal.prefix.bytes),
+            },
+            journal.prefix,
+          ),
+        'task-template-approval-journal',
+      );
+    }
+    requireContract(
+      isDeepStrictEqual(observed.selected.ref, binding.source) &&
+        isDeepStrictEqual(controlRef(proof.prefix), {
+          sha256: digest(observed.prefix),
+          bytes: observed.prefix.length,
+        }),
+      'task-native-principal-prefix',
+    );
+    if (consent !== undefined) {
+      const selected = object(observed.selected.record.payload);
+      requireContract(
+        consent.workspace === workspace &&
+          isDeepStrictEqual(selected.content, [
+            { type: 'input_text', text: taskStartConsentText(consent) },
+          ]),
+        'task-start-consent',
+      );
+    }
+  }
   return {
     issuer: { ...issuer, sessionsRoot, chatWorkspace: workspace, threadId, owner },
     assertCurrentHost,
-    readPrimary: primary,
+    readPrimary: (source: NativeTaskPrimarySource, prefix?: ArtifactRef) => primary(source, prefix),
     read: (transcript: string) => readActual(transcript),
     readPrefix: (transcript: string, prefix: ArtifactRef) => readActual(transcript, prefix),
     async issue(source: NativeTaskPrimarySource): Promise<TaskStartPrincipalBinding> {
@@ -298,85 +380,32 @@ export function nativeTaskSource(
       );
       return { ...base, proof };
     },
-    async verify(
+    verify(
       binding: TaskStartPrincipalBinding,
       consent?: TaskStartConsent,
       journal?: TemplateApprovalAuthority['journal'],
     ): Promise<void> {
-      requireContract(
-        binding.owner === owner && binding.threadId === threadId,
-        'task-native-principal-owner',
-      );
-      const proof = object(
-        JSON.parse(store.read(controlRef(binding.proof)).toString('utf8')) as unknown,
-      );
-      exactFields(proof, [
-        'kind',
-        'owner',
-        'threadId',
-        'turnId',
-        'source',
-        'transcript',
-        'user',
-        'prefix',
-      ]);
-      requireContract(
-        proof.kind === 'task-native-principal/1' &&
-          proof.owner === owner &&
-          proof.threadId === threadId &&
-          proof.turnId === binding.turnId &&
-          isDeepStrictEqual(proof.source, binding.source),
-        'task-native-principal-proof',
-      );
-      const user = object(proof.user);
-      exactFields(user, ['line', 'sha256']);
-      requireContract(
-        Number.isSafeInteger(user.line) && Number(user.line) > 0,
-        'task-native-source',
-      );
-      const source = {
-          transcript: text(proof.transcript),
-          turnId: binding.turnId,
-          user: { line: Number(user.line), sha256: text(user.sha256) },
+      return verify(binding, consent, journal);
+    },
+    forRetainedStart(
+      approval: {
+        workflowId: string;
+        runId: string;
+        workspace: string;
+        principal: TaskStartPrincipalBinding;
+      },
+      execution: () => { workflowId: string; runId: string },
+    ) {
+      return {
+        verify(binding: TaskStartPrincipalBinding, consent?: TaskStartConsent) {
+          if (consent === undefined && isDeepStrictEqual(binding, approval.principal)) {
+            const { workflowId, runId } = execution();
+            if (workflowId === approval.workflowId && runId === approval.runId)
+              return verify(binding, undefined, undefined, approval.workspace);
+          }
+          return verify(binding, consent);
         },
-        observed = primary(source, controlRef(proof.prefix));
-      if (journal !== undefined) {
-        requireContract(
-          source.transcript === journal.path &&
-            sessionsRoot === journal.sessionsRoot &&
-            isDeepStrictEqual(observed.identity, {
-              uid: journal.uid,
-              device: journal.device,
-              inode: journal.inode,
-            }) &&
-            isDeepStrictEqual(
-              {
-                sha256: digest(observed.bytes.subarray(0, journal.prefix.bytes)),
-                bytes: Math.min(observed.bytes.length, journal.prefix.bytes),
-              },
-              journal.prefix,
-            ),
-          'task-template-approval-journal',
-        );
-      }
-      requireContract(
-        isDeepStrictEqual(observed.selected.ref, binding.source) &&
-          isDeepStrictEqual(controlRef(proof.prefix), {
-            sha256: digest(observed.prefix),
-            bytes: observed.prefix.length,
-          }),
-        'task-native-principal-prefix',
-      );
-      if (consent !== undefined) {
-        const selected = object(observed.selected.record.payload);
-        requireContract(
-          consent.workspace === workspace &&
-            isDeepStrictEqual(selected.content, [
-              { type: 'input_text', text: taskStartConsentText(consent) },
-            ]),
-          'task-start-consent',
-        );
-      }
+      };
     },
   };
 }
