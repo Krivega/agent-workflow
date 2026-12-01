@@ -60,6 +60,7 @@
     "project/*.json",
     "examples/temporal-host/compose.yaml",
     "examples/temporal-host/worker.mjs",
+    "examples/temporal-host/task-resume-reader.mjs",
     "examples/temporal-host/template-approval.mjs",
     "examples/temporal-host/worker.example.json",
     "examples/temporal-host/tnas-tunnel.example.plist",

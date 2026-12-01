@@ -22,7 +22,10 @@ import type {
 } from '../contracts/localTask.js';
 import type { ReaderExecution, ReaderAuthority } from '../contracts/readerControl.js';
 import type { TaskContinuationControls } from '../contracts/taskContinuation.js';
-import type { TaskExecutionControls } from '../contracts/taskExecution.js';
+import type {
+  TaskExecutionControls,
+  TaskResumeGrantAuthority,
+} from '../contracts/taskExecution.js';
 import type { TaskHumanActivities } from '../contracts/taskHuman.js';
 import {
   taskHumanExecutionCommand,
@@ -118,6 +121,7 @@ export interface LocalTaskHost {
   authority?: ReaderAuthority;
   executionCommandOrigin?: 'initial-grant';
   startAdmissionAuthority?: TaskStartPrincipalAuthority;
+  resumeGrant?: TaskResumeGrantAuthority;
   humanAuthority?: TaskHumanAuthority;
 }
 type HumanCompletionPermit = Pick<
@@ -3669,8 +3673,15 @@ export function localTaskActivities(
         return stopped;
       }
       const stopped = heldStop();
-      const verified = await executionAuthority(input, command, revision),
-        payload = executionResumePayload(input, read(command.payload));
+      const grant =
+        input.schemaVersion === 12 && (await host.resumeGrant?.matches(command.source))
+          ? host.resumeGrant
+          : undefined;
+      const authorization =
+        grant === undefined
+          ? { proof: await executionAuthority(input, command, revision) }
+          : { grant };
+      const payload = executionResumePayload(input, read(command.payload));
       requireContract(same(payload.held, held), 'task-resume-held-changed');
       const proposed = executionInput({
         ...input,
@@ -3711,6 +3722,19 @@ export function localTaskActivities(
         );
         integratedFailure(input, held);
       }
+      async function verifyGrant(authority: TaskResumeGrantAuthority) {
+        const runId = Context.current().info.workflowExecution?.runId;
+        requireContract(runId !== undefined, 'task-resume-grant-run');
+        return authority.verify(command, {
+          runId,
+          card: proposed.admission.preparation.card,
+          planPath: proposed.admission.plan.path,
+          paths: next.paths,
+          budget: await executionControls.captureTaskExecutionBudget(input, null),
+        });
+      }
+      const verified =
+        'proof' in authorization ? authorization.proof : await verifyGrant(authorization.grant);
       function resume() {
         const authorization = reserveExecutionCommand(input, command, revision, verified);
         if (command.attempt === input.continuation.attempt) {

@@ -27,6 +27,17 @@ export interface TaskExecutionBudget {
   used: number;
   manifest: ArtifactRef;
 }
+export interface TaskResumeGrantScope {
+  runId: string;
+  card: string;
+  planPath: string;
+  paths: readonly string[];
+  budget: TaskExecutionBudget;
+}
+export interface TaskResumeGrantAuthority {
+  matches(source: ArtifactRef): boolean | Promise<boolean>;
+  verify(command: PayloadReaderCommand, scope: TaskResumeGrantScope): Promise<ArtifactRef>;
+}
 export interface TaskExecutionDiagnostic {
   phase: string;
   error: string;

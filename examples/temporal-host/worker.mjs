@@ -26,6 +26,7 @@ import {
 } from '../../dist/adapters/project/taskTemplates.js';
 import { controlRef } from '../../dist/policy/readerControl.js';
 import { parseTaskStartPrincipal } from '../../dist/policy/taskStartAdmission.js';
+import { openTaskResumeAuthorities, taskResumeReader } from './task-resume-reader.mjs';
 import { checkWriterInventory } from '../../dist/adapters/codex/taskWriter.js';
 import { readDispatchTls, temporalClientTls } from '../../dist/client/taskDispatch.js';
 import {
@@ -80,42 +81,65 @@ assert(
     disabledServers.every((name) => typeof name === 'string' && /^[A-Za-z0-9_-]+$/u.test(name)),
 );
 assert(config.projects.length > 0);
-const entries = config.projects.map(({ file, threadId, retainedStartApproval }) => {
-  const settings = json(file);
-  const { registration, ...route } = parsePreparedTaskRegistration(
-    settings,
-    realpathSync(settings.registration.workspaceRoot),
-  );
-  assert(typeof threadId === 'string' && threadId.length);
-  assert.equal(route.address, '127.0.0.1:7233');
-  if (retainedStartApproval !== undefined) {
-    const { workflowId, runId, workspace, principal } = retainedStartApproval;
-    assert.deepEqual(Object.keys(retainedStartApproval).sort(), [
-      'principal',
-      'runId',
-      'workflowId',
-      'workspace',
-    ]);
-    assert.equal(registration.taskTemplates?.approval, undefined);
-    const prefix = 'aw/task/' + registration.project.projectId + '/';
-    assert(typeof workflowId === 'string' && workflowId.startsWith(prefix));
-    assert(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/u.test(workflowId.slice(prefix.length)));
-    assert(
-      typeof runId === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(runId),
+const entries = config.projects.map(
+  ({ file, threadId, retainedStartApproval, resumeGrant, resumeGrantHistory }) => {
+    const settings = json(file);
+    const { registration, ...route } = parsePreparedTaskRegistration(
+      settings,
+      realpathSync(settings.registration.workspaceRoot),
     );
-    assert(
-      typeof workspace === 'string' &&
-        isAbsolute(workspace) &&
-        realpathSync(workspace) === workspace,
-    );
-    assert.equal(taskBackendHome(workspace), taskBackendHome(registration.workspaceRoot));
-    const binding = parseTaskStartPrincipal(principal);
-    assert.equal(binding.threadId, threadId);
-    assert.equal(binding.owner, registration.owner);
-    retainedStartApproval = { workflowId, runId, workspace, principal: binding };
-  }
-  return { route, threadId, registration, retainedStartApproval };
-});
+    assert(typeof threadId === 'string' && threadId.length);
+    assert.equal(route.address, '127.0.0.1:7233');
+    if (retainedStartApproval !== undefined) {
+      const { workflowId, runId, workspace, principal } = retainedStartApproval;
+      assert.deepEqual(Object.keys(retainedStartApproval).sort(), [
+        'principal',
+        'runId',
+        'workflowId',
+        'workspace',
+      ]);
+      assert.equal(registration.taskTemplates?.approval, undefined);
+      const prefix = 'aw/task/' + registration.project.projectId + '/';
+      assert(typeof workflowId === 'string' && workflowId.startsWith(prefix));
+      assert(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/u.test(workflowId.slice(prefix.length)));
+      assert(
+        typeof runId === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(runId),
+      );
+      assert(
+        typeof workspace === 'string' &&
+          isAbsolute(workspace) &&
+          realpathSync(workspace) === workspace,
+      );
+      assert.equal(taskBackendHome(workspace), taskBackendHome(registration.workspaceRoot));
+      const binding = parseTaskStartPrincipal(principal);
+      assert.equal(binding.threadId, threadId);
+      assert.equal(binding.owner, registration.owner);
+      retainedStartApproval = { workflowId, runId, workspace, principal: binding };
+    }
+    let grantOptions;
+    if (resumeGrant !== undefined || resumeGrantHistory !== undefined) {
+      assert(retainedStartApproval !== undefined, 'A resume grant requires retainedStartApproval');
+      assert(Array.isArray(resumeGrantHistory ?? []), 'Expected an ordered list of resume grants');
+      grantOptions = {
+        registration,
+        issuer: {
+          sessionsRoot,
+          chatWorkspace: registration.workspaceRoot,
+          threadId,
+          owner: registration.owner,
+        },
+        grants: {
+          startApproval: retainedStartApproval,
+          active: controlRef(resumeGrant),
+          history: (resumeGrantHistory ?? []).map(controlRef),
+          maxTurnStarts,
+        },
+      };
+      if (action !== '--run') openTaskResumeAuthorities(grantOptions);
+    }
+    return { route, threadId, registration, retainedStartApproval, grantOptions };
+  },
+);
 const { route } = entries[0];
 const projectIds = new Set();
 for (const { route: projectRoute, registration } of entries) {
@@ -340,21 +364,28 @@ if (action === '--plist') {
       ...(config.temporalTls === undefined ? {} : { tls: temporalClientTls(config.temporalTls) }),
     });
     const readers = [];
+    const grantReaders = [];
     try {
       const projects = [];
-      for (const { registration, threadId, retainedStartApproval } of entries) {
+      for (const { registration, threadId, retainedStartApproval, grantOptions } of entries) {
         const { workspaceRoot, artifactRoot, owner } = registration;
         const store = artifactStore(artifactRoot);
         const issuer = { sessionsRoot, workspaceRoot, threadId, owner };
         const authority = nativeReaderAuthority(store, issuer);
         const observer = nativeTaskSource(store, { ...issuer, chatWorkspace: workspaceRoot });
+        const grantReader =
+          grantOptions === undefined ? undefined : await taskResumeReader(grantOptions);
+        if (grantReader !== undefined) grantReaders.push(grantReader);
+        const execution = () => Context.current().info.workflowExecution;
         const nativeStartAuthority =
-          retainedStartApproval === undefined
-            ? observer
-            : observer.forRetainedStart(
-                retainedStartApproval,
-                () => Context.current().info.workflowExecution,
-              );
+          grantReader !== undefined
+            ? {
+                verify: (binding, consent) =>
+                  grantReader.verifyStart(binding, execution(), consent),
+              }
+            : retainedStartApproval === undefined
+              ? observer
+              : observer.forRetainedStart(retainedStartApproval, execution);
         const humanAuthority = nativeTaskHumanAuthority(store, observer, (input) =>
           checkTaskStartAdmission(
             registration,
@@ -381,6 +412,7 @@ if (action === '--plist') {
                 ? nativeStartAuthority
                 : templateStartPrincipalAuthority(registration.taskTemplates.approval),
             humanAuthority,
+            ...(grantReader === undefined ? {} : { resumeGrant: grantReader.resumeGrant }),
           },
         });
       }
@@ -443,6 +475,7 @@ if (action === '--plist') {
       });
     } finally {
       for (const rpc of readers) rpc.close();
+      await Promise.all(grantReaders.map((reader) => reader.close()));
       await connection.close();
     }
   }
