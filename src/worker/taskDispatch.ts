@@ -1,0 +1,1059 @@
+import { createHmac, randomBytes } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync } from 'node:fs';
+import { createServer, type ServerOptions } from 'node:https';
+import { dirname, join } from 'node:path';
+import { TLSSocket } from 'node:tls';
+import { isDeepStrictEqual as same } from 'node:util';
+import { Client } from '@temporalio/client';
+import { WorkflowIdConflictPolicy, WorkflowIdReusePolicy } from '@temporalio/common';
+import {
+  exactFields,
+  identifier,
+  object,
+  parseProject,
+  relativePath,
+  requireContract,
+  text,
+  workflowKey,
+} from '../contracts/project.js';
+import {
+  digest,
+  artifactStore,
+  privateDirectory,
+  publishFile,
+  readPrivateFile,
+  syncDirectory,
+} from '../adapters/artifacts/files.js';
+import { parseLocalTask, localTaskKey } from '../policy/localTask.js';
+import { checkRegistration, parsePreparation } from '../policy/preparation.js';
+import { auditWorkflowKey, parseAuditInput } from '../policy/audit.js';
+import { localAdmissionKey, parseLocalAdmission } from '../policy/localAdmission.js';
+import { finalizationKey, parseFinalization } from '../policy/finalization.js';
+import {
+  controlRef,
+  parsePayloadReaderCommand,
+  parseReaderCommand,
+  parseReaderInput,
+  readerCommandText,
+  readerKey,
+} from '../policy/readerControl.js';
+import { parseTaskHumanCommand, taskHumanCommandText } from '../policy/taskHuman.js';
+import { checkTaskStartAdmission } from '../adapters/project/taskStartAdmission.js';
+import { parseReviewInput, reviewKey } from '../policy/review.js';
+import type { TaskStartPrincipalAuthority } from '../contracts/taskStartAdmission.js';
+import type { LocalProjectRegistration } from '../contracts/preparation.js';
+import type { ReaderAuthority } from '../contracts/readerControl.js';
+import {
+  bindTaskBackendClient,
+  followTaskBackendRuns,
+  requireClientTaskStart,
+  requireClientTaskBackend,
+  type TaskBackendSender,
+} from '../client/taskBackend.js';
+import {
+  parseTaskDispatchCommand,
+  readDispatchArguments,
+  rejectedDispatchCommand,
+  type TaskDispatchCommand,
+  type TaskDispatchCommandResult,
+} from '../client/taskDispatchCommand.js';
+import { dispatchBodyLimit, dispatchFingerprint, dispatchQueue } from '../client/taskDispatch.js';
+import { taskDispatchWorkflowType } from '../adapters/project/taskDispatchTransport.js';
+import {
+  parseTaskBackendRoute,
+  parseTaskBackendPolicy,
+  prepareBackendInventory,
+  reserveTaskBackendOnHost,
+  taskBackendPolicy,
+  taskBackendWorktrees,
+  taskDispatchControlPath,
+  taskDispatchOriginPath,
+  trustedTaskBackendRegistration,
+} from '../adapters/project/taskBackend.js';
+import { takeTaskRecoveryLock } from '../adapters/project/taskPermissionLock.js';
+import { assertNoUnretiredDispatchReader } from './taskDispatchReaders.js';
+
+type Start = Parameters<TaskBackendSender['issue']>[0];
+type Origin = Awaited<ReturnType<TaskBackendSender['send']>>;
+type Rights = {
+  fingerprint: string;
+  projectId: string;
+  start: boolean;
+  terminate: boolean;
+  controls?: { cancel: boolean; signals: string[]; updates: string[] };
+};
+
+function dispatchedWorkflow(type: string, value: unknown) {
+  switch (taskDispatchWorkflowType(type)) {
+    case 'LocalTaskWorkflow': {
+      const input = parseLocalTask(value);
+      requireContract(
+        input.schemaVersion === 12 && input.continuation.attempt === 0,
+        'task-dispatch-input-changed',
+      );
+      return { input, preparation: input.admission.preparation, workflowId: localTaskKey(input) };
+    }
+    case 'PreparationWorkflow': {
+      const preparation = parsePreparation(value);
+      return {
+        input: preparation,
+        preparation,
+        workflowId: workflowKey(preparation.project.projectId, preparation.taskId),
+      };
+    }
+    case 'AuditWorkflow': {
+      const input = parseAuditInput(value);
+      return { input, preparation: input.preparation, workflowId: auditWorkflowKey(input) };
+    }
+    case 'ControlledReaderWorkflow': {
+      const input = parseReaderInput(value);
+      return { input, preparation: input.preparation, workflowId: readerKey(input) };
+    }
+    case 'LocalAdmissionWorkflow': {
+      const input = parseLocalAdmission(value);
+      return { input, preparation: input.preparation, workflowId: localAdmissionKey(input) };
+    }
+    case 'ReviewWorkflow': {
+      const input = parseReviewInput(value);
+      return { input, preparation: input.preparation, workflowId: reviewKey(input) };
+    }
+    case 'FinalizationWorkflow': {
+      const input = parseFinalization(value);
+      return { input, preparation: input.preparation, workflowId: finalizationKey(input) };
+    }
+  }
+}
+
+export function parseDispatchRights(value: unknown): Rights[] {
+  requireContract(Array.isArray(value), 'task-dispatch-rights');
+  return value.map((item: unknown) => {
+    const row = object(item);
+    exactFields(row, [
+      'fingerprint',
+      'projectId',
+      'start',
+      'terminate',
+      ...(Object.hasOwn(row, 'controls') ? ['controls'] : []),
+    ]);
+    requireContract(
+      typeof row.start === 'boolean' && typeof row.terminate === 'boolean',
+      'task-dispatch-rights',
+    );
+    return {
+      fingerprint: dispatchFingerprint(row.fingerprint),
+      projectId: text(row.projectId),
+      start: row.start,
+      terminate: row.terminate,
+      ...(row.controls === undefined ? {} : { controls: parseControlRights(row.controls) }),
+    };
+  });
+}
+
+function parseControlRights(value: unknown): NonNullable<Rights['controls']> {
+  const row = object(value);
+  exactFields(row, ['cancel', 'signals', 'updates']);
+  requireContract(
+    typeof row.cancel === 'boolean' && Array.isArray(row.signals) && Array.isArray(row.updates),
+    'task-dispatch-control-rights',
+  );
+  return { cancel: row.cancel, signals: row.signals.map(text), updates: row.updates.map(text) };
+}
+
+function permits(right: Rights, operation: 'start' | 'terminate' | TaskDispatchCommand) {
+  if (typeof operation === 'string') return right[operation];
+  if (operation.operation === 'cancel') return right.controls?.cancel === true;
+  const allowed =
+    operation.operation === 'signal' ? right.controls?.signals : right.controls?.updates;
+  return allowed?.includes(operation.name) === true;
+}
+
+function takeAdmissionLock(root: string) {
+  const lock = join(root, 'admission-lock');
+  mkdirSync(lock, { mode: 0o700 });
+  return () => rmdirSync(lock);
+}
+
+function withAdmissionLock<T>(root: string, run: () => T) {
+  const release = takeAdmissionLock(root);
+  try {
+    return run();
+  } finally {
+    release();
+  }
+}
+
+export function quiesceTaskDispatch(directory: string) {
+  const root = privateDirectory(directory);
+  return withAdmissionLock(root, () => {
+    const closed = join(root, 'quiesced');
+    if (!existsSync(closed)) publishFile(closed, Buffer.from('task-dispatch-quiesced/1\n'));
+    const pending = pendingDispatches(root);
+    return { status: pending.length === 0 ? 'quiesced' : 'unknown', pending } as const;
+  });
+}
+
+export function reopenTaskDispatch(directory: string, workspace: string, expected: unknown) {
+  const root = privateDirectory(directory);
+  return withAdmissionLock(root, () => {
+    const policy = taskBackendPolicy(workspace);
+    requireContract(
+      policy?.bindings !== undefined &&
+        policy.newTasks === 'temporal' &&
+        pendingDispatches(root).length === 0,
+      'task-dispatch-policy-transition-unknown',
+    );
+    const path = join(policy.home, 'backend-policy.json');
+    const wanted = controlRef(expected);
+    requireContract(
+      lstatSync(path).uid === process.getuid?.() &&
+        same(stamp(readPrivateFile(path)), wanted) &&
+        readdirSync(root)
+          .filter((entry) => /^policy-[a-f0-9]{64}\.transition$/u.test(entry))
+          .some((entry) =>
+            same(
+              object(JSON.parse(readPrivateFile(join(root, entry)).toString()) as unknown).next,
+              wanted,
+            ),
+          ),
+      'task-dispatch-policy-transition-unknown',
+    );
+    const marker = join(root, 'quiesced');
+    requireContract(existsSync(marker), 'task-dispatch-not-quiesced');
+    renameSync(marker, join(root, 'opened-' + randomBytes(16).toString('hex')));
+    syncDirectory(root);
+    return wanted;
+  });
+}
+
+function pendingDispatches(root: string) {
+  const files = new Set(readdirSync(root));
+  return [...files].filter(
+    (path) =>
+      path.startsWith('.pending-') ||
+      (path.endsWith('.intent.json') &&
+        !files.has(path.replace(/\.intent\.json$/u, '.run.json')) &&
+        mayHaveSent(readDispatchIntent(join(root, path)))),
+  );
+}
+
+export function changeTaskDispatchPolicy(settings: {
+  dispatchDirectory: string;
+  workerDirectory: string;
+  workspace: string;
+  artifactRoot: string;
+  workflowId: string;
+  runId: string;
+  successorId: string;
+  readerInventory: { sha256: string; bytes: number };
+  upgrade?: Buffer;
+}) {
+  const root = privateDirectory(settings.dispatchDirectory);
+  return withAdmissionLock(root, () => {
+    requireContract(
+      existsSync(join(root, 'quiesced')) && pendingDispatches(root).length === 0,
+      'task-dispatch-policy-transition-unknown',
+    );
+    const lock = takeTaskRecoveryLock(join(settings.workerDirectory, 'host-recovery-lock'));
+    try {
+      const policy = taskBackendPolicy(settings.workspace);
+      requireContract(policy !== null, 'task-dispatch-policy-required');
+      const path = join(policy.home, 'backend-policy.json');
+      const current = readPrivateFile(path);
+      const stat = lstatSync(path);
+      requireContract(
+        stat.uid === process.getuid?.() && stat.nlink === 1,
+        'task-dispatch-policy-owner',
+      );
+      const mode = stat.mode & 0o777;
+      const ownerPath = join(settings.workerDirectory, 'host-owner');
+      const ownerBytes = readPrivateFile(ownerPath);
+      const owner = object(JSON.parse(ownerBytes.toString()) as unknown);
+      requireContract(
+        owner.id === settings.successorId &&
+          owner.tasks === true &&
+          owner.taskBindings === 3 &&
+          typeof owner.pid === 'number' &&
+          Number.isSafeInteger(owner.pid) &&
+          owner.pid > 1,
+        'task-dispatch-policy-worker',
+      );
+      const pathFor = (id: string) =>
+        join(settings.workerDirectory, 'written-task-handoff-' + identifier(id));
+      const proof = object(
+        JSON.parse(readPrivateFile(pathFor(settings.successorId)).toString()) as unknown,
+      );
+      const execution = object(proof.execution);
+      const store = artifactStore(settings.artifactRoot, { existingOnly: true });
+      const former = object(JSON.parse(store.read(controlRef(proof.former)).toString()) as unknown);
+      requireContract(
+        execution.workflowId === settings.workflowId &&
+          execution.runId === settings.runId &&
+          store.read(controlRef(proof.successor)).equals(ownerBytes) &&
+          typeof former.pid === 'number' &&
+          former.pid > 1 &&
+          Number.isSafeInteger(former.pid),
+        'task-dispatch-policy-worker',
+      );
+      requireContract(
+        !alive(former.pid) && alive(owner.pid) === (settings.upgrade !== undefined),
+        'task-dispatch-policy-worker',
+      );
+      const readers = dispatchReaderInventory(
+        root,
+        policy.home,
+        settings.workspace,
+        settings.readerInventory,
+        former.pid,
+        owner.pid,
+      );
+      const reservations = object(proof.reservations);
+      for (const raw of [reservations.source, reservations.admission]) {
+        const reference = object(raw);
+        const bytes = readPrivateFile(text(reference.path));
+        requireContract(
+          same(controlRef({ sha256: reference.sha256, bytes: reference.bytes }), stamp(bytes)),
+          'task-dispatch-policy-reservation',
+        );
+      }
+      const pin = controlRef(execution.compatibilityPolicy);
+      const snapshot = join(root, 'policy-' + pin.sha256);
+      let next: Buffer;
+      if (settings.upgrade !== undefined) {
+        next = settings.upgrade;
+        const candidate = parseTaskBackendPolicy(policy.home, next);
+        requireContract(
+          policy.bindings === undefined &&
+            policy.newTasks === 'blocked' &&
+            candidate.bindings !== undefined &&
+            candidate.startAdmission === policy.startAdmission &&
+            same(stamp(current), pin),
+          'task-dispatch-policy-transition-unknown',
+        );
+        for (const binding of candidate.bindings)
+          trustedTaskBackendRegistration(candidate, binding.workspaceRoot, binding);
+        publishExact(snapshot, current);
+        publishExact(
+          snapshot + '.transition',
+          Buffer.from(JSON.stringify({ next: stamp(next), mode })),
+        );
+      } else {
+        const transition = object(
+          JSON.parse(readPrivateFile(snapshot + '.transition').toString()) as unknown,
+        );
+        next = readPrivateFile(snapshot);
+        requireContract(
+          policy.bindings !== undefined &&
+            transition.mode === mode &&
+            same(transition.next, stamp(current)) &&
+            same(stamp(next), pin),
+          'task-dispatch-policy-transition-unknown',
+        );
+      }
+      requireContract(
+        readPrivateFile(ownerPath).equals(ownerBytes) && readPrivateFile(path).equals(current),
+        'task-dispatch-policy-transition-unknown',
+      );
+      dispatchReaderInventory(
+        root,
+        policy.home,
+        settings.workspace,
+        settings.readerInventory,
+        former.pid,
+        owner.pid,
+      );
+      publishExact(join(root, 'readers-' + digest(readers)), readers);
+      const pending = join(policy.home, '.backend-policy-' + randomBytes(16).toString('hex'));
+      publishFile(pending, next, mode);
+      renameSync(pending, path);
+      syncDirectory(policy.home);
+      return stamp(next);
+    } finally {
+      lock.release();
+    }
+  });
+}
+
+function alive(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+    throw error;
+  }
+}
+
+function dispatchReaderInventory(
+  root: string,
+  home: string,
+  workspace: string,
+  expected: unknown,
+  formerPid: number,
+  activeSuccessor: number,
+) {
+  const path = join(root, 'reader-inventory.json');
+  const stat = lstatSync(path);
+  const bytes = readPrivateFile(path);
+  requireContract(
+    stat.isFile() &&
+      stat.nlink === 1 &&
+      stat.uid === process.getuid?.() &&
+      (stat.mode & 0o077) === 0 &&
+      same(stamp(bytes), controlRef(expected)),
+    'task-dispatch-policy-readers',
+  );
+  const file = object(JSON.parse(bytes.toString()) as unknown);
+  exactFields(file, ['schemaVersion', 'home', 'worktrees']);
+  requireContract(
+    file.schemaVersion === 1 && file.home === home && Array.isArray(file.worktrees),
+    'task-dispatch-policy-readers',
+  );
+  const worktrees: string[] = [];
+  const retired = new Set<number>();
+  for (const raw of file.worktrees as unknown[]) {
+    const entry = object(raw);
+    exactFields(entry, ['workspace', 'retiredReaders']);
+    const directory = text(entry.workspace);
+    worktrees.push(directory);
+    requireContract(Array.isArray(entry.retiredReaders), 'task-dispatch-policy-readers');
+    for (const pid of entry.retiredReaders as unknown[]) {
+      requireContract(
+        typeof pid === 'number' &&
+          Number.isSafeInteger(pid) &&
+          pid > 1 &&
+          !retired.has(pid) &&
+          !alive(pid),
+        'task-dispatch-policy-readers',
+      );
+      retired.add(pid);
+    }
+  }
+  requireContract(
+    retired.has(formerPid) && same(worktrees.sort(), taskBackendWorktrees(workspace)),
+    'task-dispatch-policy-readers',
+  );
+  assertNoUnretiredDispatchReader([home, ...worktrees], activeSuccessor);
+  return bytes;
+}
+
+function stamp(bytes: Buffer) {
+  return { sha256: digest(bytes), bytes: bytes.length };
+}
+
+function publishExact(path: string, bytes: Buffer, mode = 0o600) {
+  try {
+    publishFile(path, bytes, mode);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    requireContract(
+      readPrivateFile(path).equals(bytes) && (lstatSync(path).mode & 0o777) === mode,
+      'task-dispatch-origin-conflict',
+    );
+  }
+}
+
+function readDispatchIntent(path: string) {
+  return object(JSON.parse(readPrivateFile(path).toString('utf8')) as unknown);
+}
+
+function mayHaveSent(intent: Record<string, unknown>) {
+  if (intent.schemaVersion !== 3) return true;
+  // The archive used to reconcile the start also marks the earliest possible transmission.
+  return lstatSync(text(intent.marker), { throwIfNoEntry: false }) !== undefined;
+}
+
+export function createTaskDispatchService(settings: {
+  tls: ServerOptions;
+  client: Client;
+  taskQueue: string;
+  root: string;
+  rights: () => readonly Rights[];
+  projects: readonly {
+    registration: LocalProjectRegistration;
+    authority: Pick<TaskStartPrincipalAuthority, 'verify'>;
+    archiveAuthority?: ReaderAuthority;
+  }[];
+}) {
+  const { client, taskQueue, rights } = settings;
+  const root = privateDirectory(settings.root);
+  const admissionClient = new Client({
+    connection: client.connection,
+    namespace: client.options.namespace,
+  });
+  const policy = new Map(
+    settings.projects.map((entry) => {
+      const { registration, authority } = entry;
+      bindTaskBackendClient(admissionClient, registration, authority);
+      return [parseProject(registration.project).projectId, entry];
+    }),
+  );
+  const route = parseTaskBackendRoute({
+    address: object(object(client.connection).options).address,
+    namespace: client.options.namespace,
+    taskQueue,
+  });
+  const secret = randomBytes(32);
+  const outstanding = new Map<string, number>();
+  function authorize(
+    fingerprint: string,
+    start: Start,
+    operation: 'start' | 'terminate' | TaskDispatchCommand,
+  ) {
+    const entry = policy.get(start.target.projectId);
+    requireContract(entry !== undefined, 'task-dispatch-not-authorized');
+    const { registration } = entry;
+    requireContract(
+      same(start.route, {
+        ...route,
+        taskQueue: dispatchQueue(registration.taskDispatch, taskQueue, start.workflowType),
+      }) &&
+        start.target.workspaceId === parseProject(registration.project).workspaceId &&
+        start.target.hostId === registration.hostId &&
+        start.target.owner === registration.owner &&
+        start.target.generation === registration.generation &&
+        rights().some(
+          (right) =>
+            right.fingerprint === fingerprint &&
+            right.projectId === start.target.projectId &&
+            permits(right, operation),
+        ),
+      'task-dispatch-not-authorized',
+    );
+    return entry;
+  }
+  function mac(fingerprint: string, operation: string, data: unknown, nonce: string) {
+    return createHmac('sha256', secret)
+      .update(JSON.stringify([fingerprint, operation, data, nonce]))
+      .digest('hex');
+  }
+  function issue(fingerprint: string, operation: string, data: unknown) {
+    const now = Date.now();
+    for (const [key, until] of outstanding) if (until < now) outstanding.delete(key);
+    requireContract(outstanding.size < 256, 'task-dispatch-grant-capacity');
+    const nonce = randomBytes(32).toString('hex');
+    outstanding.set(nonce, now + 10000);
+    return nonce + '.' + mac(fingerprint, operation, data, nonce);
+  }
+  function consume(fingerprint: string, operation: string, data: unknown, token: string) {
+    const [nonce, signature] = token.split('.');
+    requireContract(
+      nonce !== undefined &&
+        signature === mac(fingerprint, operation, data, nonce) &&
+        (outstanding.get(nonce) ?? 0) >= Date.now(),
+      'task-dispatch-grant-invalid',
+    );
+    outstanding.delete(nonce);
+  }
+  function file(start: Start) {
+    return join(root, digest(start.workflowId));
+  }
+  function requireAdmission(requested: Start) {
+    requireContract(
+      !existsSync(join(root, 'quiesced')) || existsSync(file(requested) + '.intent.json'),
+      'task-dispatch-quiesced',
+    );
+  }
+  async function confirm(origin: Origin, startNonce: string, runId = origin.runId) {
+    const host = policy.get(origin.request.target.projectId);
+    requireContract(host !== undefined, 'task-dispatch-not-authorized');
+    let initial: ReturnType<typeof parseLocalTask> | undefined;
+    let target: { revision: number; role: string } | undefined;
+    const observed = await client.connection.withDeadline(Date.now() + 5000, () =>
+      followTaskBackendRuns(
+        client,
+        origin.request.workflowId,
+        { ...origin.request, runId: origin.runId, startNonce },
+        async (args, preceding) => {
+          const parsed = dispatchedWorkflow(origin.request.workflowType, args[0]);
+          checkRegistration(parsed.preparation, host.registration);
+          requireContract(
+            parsed.workflowId === origin.request.workflowId,
+            'task-dispatch-origin-conflict',
+          );
+          if (origin.request.workflowType === 'ControlledReaderWorkflow')
+            target = {
+              revision: parsed.preparation.revision,
+              role: parseReaderInput(parsed.input).roleId,
+            };
+          if (origin.request.workflowType !== 'LocalTaskWorkflow') {
+            requireContract(
+              preceding === undefined && args.length === 1,
+              'task-dispatch-origin-conflict',
+            );
+            return;
+          }
+          const input = parseLocalTask(parsed.input);
+          requireContract(input.schemaVersion === 12, 'task-dispatch-origin-conflict');
+          if (preceding === undefined) {
+            requireContract(args.length === 1, 'task-dispatch-origin-conflict');
+            initial = input;
+            target = { revision: parsed.preparation.revision, role: 'task' };
+            return;
+          }
+          requireContract(
+            args.length === 2 && same(input, initial),
+            'task-dispatch-origin-conflict',
+          );
+          const assets = artifactStore(host.registration.artifactRoot, { existingOnly: true });
+          const checkpoint = object(
+            JSON.parse(assets.read(controlRef(args[1])).toString()) as unknown,
+          );
+          requireContract(
+            checkpoint.schemaVersion === 2 &&
+              same(checkpoint.producer, {
+                workflowId: origin.request.workflowId,
+                runId: preceding,
+              }) &&
+              same(parseLocalTask(checkpoint.initial), initial),
+            'task-dispatch-origin-conflict',
+          );
+          const successor = parseLocalTask(checkpoint.input);
+          requireContract(
+            successor.schemaVersion === 12 && localTaskKey(successor) === origin.request.workflowId,
+            'task-dispatch-origin-conflict',
+          );
+          const admitted = await checkTaskStartAdmission(
+            host.registration,
+            host.authority,
+            successor.startAdmission,
+            successor.admission.preparation,
+            undefined,
+            { card: 'retained' },
+          );
+          requireContract(
+            same(admitted.initial.ref, input.startAdmission),
+            'task-dispatch-origin-conflict',
+          );
+          target = { revision: successor.admission.preparation.revision, role: 'task' };
+        },
+        false,
+        runId,
+      ),
+    );
+    requireContract(observed.description.runId === runId, 'task-dispatch-origin-conflict');
+    return target;
+  }
+  function readOrigin(path: string) {
+    return JSON.parse(readPrivateFile(path).toString('utf8')) as {
+      origin: Origin;
+      startNonce: string;
+    };
+  }
+
+  function archivePath(start: Start) {
+    if (start.workflowType !== 'LocalTaskWorkflow') return;
+    const host = policy.get(start.target.projectId);
+    requireContract(host !== undefined, 'task-dispatch-not-authorized');
+    return taskDispatchOriginPath(host.registration.workspaceRoot, start.workflowId);
+  }
+
+  function writeArchive(path: string, value: unknown) {
+    const directory = dirname(path);
+    const mode = prepareBackendInventory(dirname(dirname(directory)), directory);
+    publishExact(path, Buffer.from(JSON.stringify(value)), mode);
+  }
+
+  function establishOrigin(path: string, origin: Origin, startNonce: string) {
+    publishExact(path + '.run.json', Buffer.from(JSON.stringify({ origin, startNonce })));
+    const archive = archivePath(origin.request);
+    if (archive !== undefined) writeArchive(archive + '.run.json', { runId: origin.runId });
+    return origin;
+  }
+
+  function readIntent(path: string, requested: Start) {
+    if (!existsSync(path + '.intent.json')) return;
+    const intent = readDispatchIntent(path + '.intent.json');
+    requireContract(same(intent.request, requested), 'task-dispatch-origin-conflict');
+    return {
+      startNonce: text(intent.startNonce),
+      mayHaveSent: mayHaveSent(intent),
+      marker: intent.schemaVersion === 3 ? text(intent.marker) : undefined,
+    };
+  }
+
+  async function recoverOrigin(path: string, requested: Start, startNonce: string) {
+    const origin = await client.connection
+      .withDeadline(Date.now() + 3500, async () => {
+        const { events } = await client.workflow.getHandle(requested.workflowId).fetchHistory();
+        const runId = text(
+          events?.[0]?.workflowExecutionStartedEventAttributes?.firstExecutionRunId,
+        );
+        return { request: requested, runId };
+      })
+      .catch(() => {
+        throw new Error('task-dispatch-origin-unknown');
+      });
+    await confirm(origin, startNonce).catch(() => {
+      throw new Error('task-dispatch-origin-unknown');
+    });
+    return establishOrigin(path, origin, startNonce);
+  }
+
+  function checkedStart(requested: Start, registration: LocalProjectRegistration, value: unknown) {
+    const input = object(value);
+    const options = object(input.options);
+    exactFields(input, ['options', 'headers', 'workflowType']);
+    exactFields(object(input.headers), []);
+    exactFields(options, [
+      'args',
+      'taskQueue',
+      'workflowId',
+      'workflowIdConflictPolicy',
+      'workflowIdReusePolicy',
+    ]);
+    requireContract(
+      digest(JSON.stringify(input)) === requested.optionsHash &&
+        digest(JSON.stringify(options.args)) === requested.argumentsHash &&
+        input.workflowType === requested.workflowType &&
+        options.workflowId === requested.workflowId &&
+        options.taskQueue === requested.route.taskQueue &&
+        options.workflowIdConflictPolicy === WorkflowIdConflictPolicy.USE_EXISTING &&
+        options.workflowIdReusePolicy === WorkflowIdReusePolicy.REJECT_DUPLICATE &&
+        Array.isArray(options.args) &&
+        options.args.length === 1,
+      'task-dispatch-input-changed',
+    );
+    const prepared = dispatchedWorkflow(requested.workflowType, options.args[0]);
+    const { preparation } = prepared;
+    checkRegistration(preparation, registration);
+    requireContract(
+      preparation.taskId === requested.target.taskId &&
+        prepared.workflowId === requested.workflowId &&
+        same(prepared.input, options.args[0]),
+      'task-dispatch-input-changed',
+    );
+    return prepared;
+  }
+
+  async function dispatch(action: string, fingerprint: string, value: unknown) {
+    const data = object(value);
+    if (action === '/reserve') {
+      const row = object(data.assignment);
+      const projectId = text(row.projectId);
+      const entry = policy.get(projectId);
+      const allowed = () =>
+        rights().some(
+          (right) =>
+            right.fingerprint === fingerprint && right.projectId === projectId && right.start,
+        );
+      requireContract(entry !== undefined && allowed(), 'task-dispatch-not-authorized');
+      const { registration, authority } = entry;
+      const card = relativePath(data.card);
+      const assertOpen = () => {
+        requireContract(!existsSync(join(root, 'quiesced')) && allowed(), 'task-dispatch-quiesced');
+        const active = taskBackendPolicy(registration.workspaceRoot);
+        requireContract(active?.bindings !== undefined, 'task-dispatch-policy-required');
+        const trusted = object(
+          trustedTaskBackendRegistration(active, registration.workspaceRoot, {
+            ...parseProject(registration.project),
+            taskId: text(row.taskId),
+            card,
+          }),
+        );
+        requireContract(
+          same(
+            parseTaskBackendRoute({
+              address: trusted.address,
+              namespace: trusted.namespace,
+              taskQueue: trusted.taskQueue,
+            }),
+            route,
+          ),
+          'task-dispatch-input-changed',
+        );
+      };
+      const release = takeAdmissionLock(root);
+      try {
+        assertOpen();
+        if (row.schemaVersion === 1) {
+          exactFields(data, ['assignment', 'card']);
+          return reserveTaskBackendOnHost(registration.workspaceRoot, row, { card });
+        }
+        exactFields(data, ['assignment', 'card', 'preparation']);
+        const preparation = parsePreparation(data.preparation);
+        checkRegistration(preparation, registration);
+        requireContract(
+          preparation.card === card && preparation.taskId === row.taskId,
+          'task-dispatch-input-changed',
+        );
+        return await reserveTaskBackendOnHost(registration.workspaceRoot, row, {
+          registration,
+          authority,
+          preparation,
+          checkInputs: assertOpen,
+        });
+      } finally {
+        release();
+      }
+    }
+    if (action === '/issue-start') {
+      exactFields(data, ['request', 'input']);
+      const requested = data.request as Start;
+      const { registration } = authorize(fingerprint, requested, 'start');
+      requireAdmission(requested);
+      const { preparation } = checkedStart(requested, registration, data.input);
+      if (!existsSync(file(requested) + '.intent.json'))
+        requireClientTaskBackend(
+          admissionClient,
+          preparation,
+          requested.route.taskQueue,
+          requested.workflowType,
+        );
+      return { request: requested, token: issue(fingerprint, 'start', requested) };
+    }
+    if (action === '/start') {
+      const requested = data.request as Start;
+      const { registration, archiveAuthority } = authorize(fingerprint, requested, 'start');
+      const grant = object(data.grant);
+      requireContract(same(grant.request, requested), 'task-dispatch-grant-invalid');
+      consume(fingerprint, 'start', requested, text(grant.token));
+      const { preparation, ...prepared } = checkedStart(requested, registration, data.input);
+      const path = file(requested);
+      if (existsSync(path + '.run.json')) {
+        const { origin, startNonce } = readOrigin(path + '.run.json');
+        requireContract(same(origin.request, requested), 'task-dispatch-origin-conflict');
+        await confirm(origin, startNonce);
+        return establishOrigin(path, origin, startNonce);
+      }
+      const intent = readIntent(path, requested);
+      if (intent?.mayHaveSent) return recoverOrigin(path, requested, intent.startNonce);
+      if (requested.workflowType === 'LocalTaskWorkflow') {
+        await requireClientTaskStart(admissionClient, parseLocalTask(prepared.input), taskQueue);
+      }
+      if (requested.workflowType === 'FinalizationWorkflow') {
+        const { command } = parseFinalization(prepared.input);
+        requireContract(
+          archiveAuthority !== undefined && digest(readerCommandText(command)) === command.hash,
+          'task-dispatch-archive-authority',
+        );
+        const authorization = await archiveAuthority.verify(command);
+        requireContract(
+          authorization.origin === 'human' &&
+            authorization.author === command.author &&
+            authorization.hash === command.hash,
+          'task-dispatch-archive-authority',
+        );
+      }
+      authorize(fingerprint, requested, 'start');
+      requireClientTaskBackend(
+        admissionClient,
+        preparation,
+        requested.route.taskQueue,
+        requested.workflowType,
+      );
+      const submission = withAdmissionLock(root, () => {
+        const existing = readIntent(path, requested);
+        if (existing?.mayHaveSent) return existing;
+        requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');
+        const startNonce = existing?.startNonce ?? randomBytes(32).toString('hex');
+        const archive = archivePath(requested);
+        const control = taskDispatchControlPath(
+          registration.workspaceRoot,
+          requested.target.projectId,
+          requested.workflowId,
+        );
+        const currentMarker = archive === undefined ? control : archive + '.json';
+        const marker = existing?.marker ?? currentMarker;
+        requireContract(
+          marker === currentMarker || (archive === undefined && marker === path + '.sending'),
+          'task-dispatch-origin-conflict',
+        );
+        publishExact(
+          path + '.intent.json',
+          Buffer.from(JSON.stringify({ schemaVersion: 3, request: requested, startNonce, marker })),
+        );
+        const active = taskBackendPolicy(registration.workspaceRoot);
+        requireContract(active !== null, 'task-dispatch-policy-required');
+        const config = trustedTaskBackendRegistration(active, registration.workspaceRoot, {
+          ...preparation.project,
+          taskId: preparation.taskId,
+          card: preparation.card,
+        });
+        writeArchive(control, { request: requested, startNonce, config });
+        if (archive !== undefined) {
+          writeArchive(marker, {
+            config,
+            workflowId: requested.workflowId,
+            argumentsHash: requested.argumentsHash,
+            optionsHash: requested.optionsHash,
+            startNonce,
+          });
+        } else if (marker !== control)
+          publishFile(marker, Buffer.from('task-dispatch-sending/1\n'));
+        return { startNonce, mayHaveSent: false };
+      });
+      const nonce = submission.startNonce;
+      if (submission.mayHaveSent) return recoverOrigin(path, requested, nonce);
+      try {
+        const handle = await client.connection.withDeadline(Date.now() + 4500, () =>
+          client.workflow.start(requested.workflowType, {
+            args: [prepared.input],
+            workflowId: requested.workflowId,
+            taskQueue: requested.route.taskQueue,
+            workflowIdConflictPolicy: WorkflowIdConflictPolicy.USE_EXISTING,
+            workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
+            memo: { agentWorkflowDispatch: nonce },
+          }),
+        );
+        const origin = { request: requested, runId: handle.firstExecutionRunId };
+        await confirm(origin, nonce);
+        return establishOrigin(path, origin, nonce);
+      } catch {
+        throw new Error('task-dispatch-origin-unknown');
+      }
+    }
+    if (action === '/reconcile') {
+      const origin = value as Origin;
+      authorize(fingerprint, origin.request, 'start');
+      const path = file(origin.request);
+      const intent = readIntent(path, origin.request);
+      requireContract(intent?.mayHaveSent, 'task-dispatch-origin-unknown');
+      await confirm(origin, intent.startNonce);
+      return establishOrigin(path, origin, intent.startNonce);
+    }
+    if (action === '/command') {
+      exactFields(data, ['origin', 'runId', 'command']);
+      const origin = data.origin as Origin;
+      const command = parseTaskDispatchCommand(data.command);
+      const runId = identifier(data.runId);
+      authorize(fingerprint, origin.request, command);
+      const record = readOrigin(file(origin.request) + '.run.json');
+      requireContract(same(record.origin, origin), 'task-dispatch-origin-conflict');
+      const target = await confirm(origin, record.startNonce, runId);
+      const args = command.operation === 'cancel' ? [] : readDispatchArguments(command.args);
+      if (command.operation === 'update')
+        validateDispatchUpdate(origin, command.name, args, target);
+      const handle = client.workflow.getHandle(origin.request.workflowId, runId, {
+        followRuns: false,
+      });
+      authorize(fingerprint, origin.request, command);
+      return client.connection.withDeadline(
+        Date.now() + 4000,
+        async (): Promise<TaskDispatchCommandResult> => {
+          try {
+            if (command.operation === 'signal') await handle.signal(command.name, ...args);
+            else if (command.operation === 'cancel') await handle.cancel();
+            else {
+              const update = await handle.startUpdate(command.name, {
+                updateId: command.updateId,
+                waitForStage: 'ACCEPTED',
+                args: args as [unknown, ...unknown[]],
+              });
+              requireContract(
+                update.updateId === command.updateId && update.workflowRunId === runId,
+                'task-dispatch-command-receipt',
+              );
+            }
+            return { status: 'accepted', runId };
+          } catch (error) {
+            return rejectedDispatchCommand(error);
+          }
+        },
+      );
+    }
+    requireContract(
+      action === '/issue-terminate' || action === '/terminate',
+      'task-dispatch-method',
+    );
+    const requested = (action === '/issue-terminate' ? data : object(data.grant)) as {
+      origin: Origin;
+      reasonHash: string;
+      token?: string;
+      operation?: string;
+    };
+    const origin = requested.origin;
+    authorize(fingerprint, origin.request, 'terminate');
+    const recorded = readOrigin(file(origin.request) + '.run.json');
+    requireContract(same(recorded.origin, origin), 'task-dispatch-origin-conflict');
+    const { reasonHash } = requested;
+    const bound = { origin, reasonHash };
+    if (action === '/issue-terminate')
+      return {
+        ...bound,
+        operation: 'TerminateWorkflowExecution',
+        token: issue(fingerprint, 'terminate', bound),
+      };
+    const reason = data.reason === undefined ? undefined : text(data.reason);
+    requireContract(
+      requested.operation === 'TerminateWorkflowExecution' &&
+        reasonHash === digest(JSON.stringify(reason ?? null)),
+      'task-dispatch-grant-invalid',
+    );
+    consume(fingerprint, 'terminate', bound, text(requested.token));
+    await confirm(origin, recorded.startNonce);
+    authorize(fingerprint, origin.request, 'terminate');
+    return client.connection.withDeadline(Date.now() + 4500, () =>
+      client.workflow
+        .getHandle(origin.request.workflowId, origin.runId, { followRuns: false })
+        .terminate(reason),
+    );
+  }
+  return createServer(
+    { ...settings.tls, requestCert: true, rejectUnauthorized: true },
+    (req, res) => {
+      void (async () => {
+        const socket = req.socket;
+        requireContract(
+          req.method === 'POST' && socket instanceof TLSSocket && socket.authorized,
+          'task-dispatch-not-authorized',
+        );
+        const fingerprint = dispatchFingerprint(
+          socket.getPeerCertificate().fingerprint256.replaceAll(':', '').toLowerCase(),
+        );
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        for await (const chunk of req) {
+          const data = Buffer.from(chunk as Buffer);
+          bytes += data.length;
+          requireContract(bytes <= dispatchBodyLimit, 'task-dispatch-request-size');
+          chunks.push(data);
+        }
+        const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+        const result = await dispatch(req.url ?? '', fingerprint, payload);
+        if (!res.destroyed) res.end(JSON.stringify(result));
+      })().catch((error: unknown) => {
+        if (res.destroyed) return;
+        const reason =
+          error instanceof Error && /^task-[a-z0-9-]+$/u.test(error.message)
+            ? error.message
+            : 'task-dispatch-refused';
+        res.statusCode = reason === 'task-dispatch-origin-unknown' ? 503 : 403;
+        res.end(JSON.stringify({ error: reason }));
+      });
+    },
+  );
+}
+
+function validateDispatchUpdate(
+  origin: Origin,
+  name: string,
+  args: unknown[],
+  target: { revision: number; role: string } | undefined,
+) {
+  const task = name === 'taskExecutionControl' || name === 'taskPlanningControl';
+  const human = name === 'taskHuman';
+  if (!task && !human && name !== 'readerControl') return;
+  const typed = human
+    ? parseTaskHumanCommand(args[0])
+    : task
+      ? parsePayloadReaderCommand(args[0])
+      : parseReaderCommand(args[0]);
+  const canonical = human
+    ? taskHumanCommandText(parseTaskHumanCommand(typed))
+    : readerCommandText(task ? parsePayloadReaderCommand(typed) : parseReaderCommand(typed));
+  requireContract(
+    args.length === 1 &&
+      target !== undefined &&
+      origin.request.workflowType ===
+        (task || human ? 'LocalTaskWorkflow' : 'ControlledReaderWorkflow') &&
+      typed.author === origin.request.target.owner &&
+      typed.hash === digest(canonical) &&
+      same(typed.target, {
+        ...origin.request.target,
+        workflowId: origin.request.workflowId,
+        roleId: target.role,
+        requirementsRevision: target.revision,
+      }),
+    'task-dispatch-origin-conflict',
+  );
+}

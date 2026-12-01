@@ -1,7 +1,14 @@
 import { join } from 'node:path';
-import { existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  readFileSync,
+  readdirSync,
+  unlinkSync,
+  writeFileSync,
+  mkdirSync,
+} from 'node:fs';
 import { declareBackendFixture } from '../backendPolicyFixture.js';
-import { reserveTaskBackend, taskBackendHome } from '../../src/adapters/project/taskBackend.js';
+import { taskBackendHome } from '../../src/adapters/project/taskBackend.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { localTaskFixture } from './localTaskFixture.js';
 import { substantialTaskFixture } from './substantialTaskFixture.js';
@@ -66,14 +73,25 @@ describe('source reservation and frozen write permission', () => {
       join(home, 'backend-policy.json'),
       JSON.stringify({ schemaVersion: 1, newTasks: 'temporal' }),
     );
-    reserveTaskBackend(f.workspace, {
-      schemaVersion: 1,
-      projectId: 'neutral',
-      taskId: 'one',
-      backend: 'temporal',
-      cardName: 'one.md',
-      origin: 'a'.repeat(64),
-    });
+    {
+      const assignment = {
+        schemaVersion: 1,
+        projectId: 'neutral',
+        taskId: 'one',
+        backend: 'temporal',
+        cardName: 'one.md',
+        origin: artifacts.digest(
+          readFileSync(join(f.workspace, f.input.admission.preparation.card)),
+        ),
+      };
+      const directory = join(
+        taskBackendHome(f.workspace),
+        'backend-assignments',
+        assignment.projectId,
+      );
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, assignment.taskId + '.json'), JSON.stringify(assignment));
+    }
     f.gate.install();
     unlinkSync(join(home, 'backend-policy.json'));
     expect(() => f.gate.assert()).toThrow('backend-policy-required');

@@ -1,3 +1,4 @@
+import { digest } from '../src/adapters/artifacts/files.js';
 import { DatabaseSync } from 'node:sqlite';
 import type { SupervisionAction } from '../core/supervision.js';
 import type { Json, TechnicalState } from '../core/evidence.js';
@@ -6,8 +7,8 @@ import type { CouncilSessions } from '../ports/agentSessions.js';
 import { TaskChatContext } from '../adapters/storage/chatContext.js';
 import { execFileSync } from 'node:child_process';
 import { declareBackendFixture } from './backendPolicyFixture.js';
-import { existsSync } from 'node:fs';
-import { reserveTaskBackend } from '../src/adapters/project/taskBackend.js';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { taskBackendHome } from '../src/adapters/project/taskBackend.js';
 import { freezeChecks } from '../adapters/project/preparedChecks.js';
 import * as councilRunner from '../cli/taskChatCouncil.js';
 import { readManaged } from '../adapters/storage/managedChatFiles.js';
@@ -35,7 +36,7 @@ vi.mock('../cli/chatRoles.js', () => ({
 }));
 import { mkdtemp, rm, readFile, writeFile, mkdir, rename, chmod } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { dirname, resolve } from 'node:path';
+import { dirname, resolve, join } from 'node:path';
 import { readdir } from 'node:fs/promises';
 import { executeChatRequest } from '../cli/chatRuntime.js';
 import { runChatCommand } from '../cli/chatCommand.js';
@@ -83,14 +84,19 @@ it('rejects an unrouted direct JSON command before writer lock or Store creation
   expect(existsSync(root)).toBe(false);
   expect(await readFile(lock, 'utf8')).toBe('existing-owner');
   await rm(lock);
-  reserveTaskBackend(f.root, {
-    schemaVersion: 1,
-    projectId: grant.context.project_id,
-    taskId: grant.context.task_id,
-    backend: 'legacy',
-    cardName: 'task.md',
-    origin: 'a'.repeat(64),
-  });
+  {
+    const assignment = {
+      schemaVersion: 1,
+      projectId: grant.context.project_id,
+      taskId: grant.context.task_id,
+      backend: 'legacy',
+      cardName: 'task.md',
+      origin: digest(await readFile(resolve(f.root, f.card.locator))),
+    };
+    const directory = join(taskBackendHome(f.root), 'backend-assignments', assignment.projectId);
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, assignment.taskId + '.json'), JSON.stringify(assignment));
+  }
   await executeChatRequest('bootstrap-chat', request);
   expect(await executeChatRequest('status-chat', request)).toMatchObject({
     ownership: { expired: false },

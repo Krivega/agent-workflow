@@ -947,6 +947,14 @@
       "owner": "workflow"
     },
     {
+      "path": "tests/temporal/taskDispatchCommand.test.ts",
+      "owner": "workflow"
+    },
+    {
+      "path": "tests/temporal/taskDispatchHandle.test.ts",
+      "owner": "workflow"
+    },
+    {
       "path": "tests/temporal/taskExecution.test.ts",
       "owner": "workflow"
     },

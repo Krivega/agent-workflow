@@ -1,10 +1,11 @@
+import { digest } from '../src/adapters/artifacts/files.js';
 import { mkdtemp, mkdir, readFile, writeFile, rm, symlink, chmod } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { declareBackendFixture } from './backendPolicyFixture.js';
-import { existsSync } from 'node:fs';
-import { reserveTaskBackend } from '../src/adapters/project/taskBackend.js';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { taskBackendHome } from '../src/adapters/project/taskBackend.js';
 import { tmpdir } from 'node:os';
-import { resolve, dirname } from 'node:path';
+import { resolve, dirname, join } from 'node:path';
 import { FileTaskConnection } from '../adapters/project/taskConnection.js';
 import { connectionTransition, validateConnectionPlan } from '../core/taskConnection.js';
 import type { TaskConnectionPlan } from '../core/taskConnection.js';
@@ -43,14 +44,19 @@ it('requires an inventoried Legacy assignment before connection writes and permi
   await expect(service.apply(plan, journal())).rejects.toThrow('backend-assignment-required');
   expect(existsSync(journal())).toBe(false);
   expect(await readFile(resolve(f.root, card), 'utf8')).toBe(before);
-  reserveTaskBackend(f.root, {
-    schemaVersion: 1,
-    projectId: 'project',
-    taskId: 'chosen-task',
-    backend: 'legacy',
-    cardName: 'legacy.md',
-    origin: 'a'.repeat(64),
-  });
+  {
+    const assignment = {
+      schemaVersion: 1,
+      projectId: 'project',
+      taskId: 'chosen-task',
+      backend: 'legacy',
+      cardName: 'legacy.md',
+      origin: digest(await readFile(resolve(f.root, card))),
+    };
+    const directory = join(taskBackendHome(f.root), 'backend-assignments', assignment.projectId);
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, assignment.taskId + '.json'), JSON.stringify(assignment));
+  }
   await service.apply(plan, journal());
   await service.change(journal(), 'DISABLE');
   expect((await service.read(journal())).receipt.phase).toBe('disabled');
@@ -65,14 +71,19 @@ it('refuses backend conflicts before connection change acquires its writer lock'
     '.git/agent-workflow/backend-policy.json',
     JSON.stringify({ schemaVersion: 1, newTasks: 'temporal' }),
   );
-  reserveTaskBackend(f.root, {
-    schemaVersion: 1,
-    projectId: 'project',
-    taskId: 'chosen-task',
-    backend: 'temporal',
-    cardName: 'legacy.md',
-    origin: 'a'.repeat(64),
-  });
+  {
+    const assignment = {
+      schemaVersion: 1,
+      projectId: 'project',
+      taskId: 'chosen-task',
+      backend: 'temporal',
+      cardName: 'legacy.md',
+      origin: digest(await readFile(resolve(f.root, card))),
+    };
+    const directory = join(taskBackendHome(f.root), 'backend-assignments', assignment.projectId);
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, assignment.taskId + '.json'), JSON.stringify(assignment));
+  }
   const lock = resolve(journal(), 'writer.lock');
   await writeFile(lock, 'existing-owner');
   await expect(service.change(journal(), 'ROLLBACK')).rejects.toThrow('backend-route-conflict');

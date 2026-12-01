@@ -1,7 +1,6 @@
-import type { Client } from '@temporalio/client';
 import { MockActivityEnvironment } from '@temporalio/testing';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { vi } from 'vitest';
 import type { HumanManagedTaskInput } from '../../src/contracts/localTask.js';
 import type { TaskHumanAuthority, TaskHumanCommand } from '../../src/contracts/taskHuman.js';
@@ -9,14 +8,14 @@ import type { ReaderAuthority } from '../../src/contracts/readerControl.js';
 import { requireContract } from '../../src/contracts/project.js';
 import { localTaskActivities } from '../../src/activities/localTask.js';
 import { digest } from '../../src/adapters/artifacts/files.js';
-import { taskBackendHome } from '../../src/adapters/project/taskBackend.js';
 import { prepareTaskStartAdmission } from '../../src/adapters/project/taskStartAdmission.js';
-import { bindTaskBackendClient, reserveNewTaskBackend } from '../../src/client/taskBackend.js';
+import { reserveTaskBackendOnHost } from '../../src/adapters/project/taskBackend.js';
+import type { TaskBackendAssignmentV2 } from '../../src/client/taskBackend.js';
 import { taskHumanCanonical } from '../../src/policy/taskHuman.js';
 import { localTaskKey } from '../../src/policy/localTask.js';
 import { captureTaskBudget } from '../../src/worker/taskBudget.js';
 import { readerBudget } from '../../src/adapters/codex/readerBudget.js';
-import { declareBackendFixture } from '../backendPolicyFixture.js';
+import { pinBackendFixture } from '../backendPolicyFixture.js';
 import { substantialTaskFixture } from './substantialTaskFixture.js';
 
 /** Real local stores/registration/assignment; all principal and model effects are explicit unit stubs. */
@@ -56,20 +55,30 @@ export async function taskHumanLocalFixture(human = true) {
     human: human ? [criterion] : [],
     inapplicable: [],
   });
-  declareBackendFixture(base.workspace);
-  const home = taskBackendHome(base.workspace);
-  mkdirSync(home, { recursive: true });
-  writeFileSync(
-    join(home, 'backend-policy.json'),
-    JSON.stringify({
-      schemaVersion: 2,
-      newTasks: 'temporal',
-      startAdmission: 'task-start-admission/1',
-    }),
+  const route = { address: '127.0.0.1:7233', namespace: 'default', taskQueue: 'test' };
+  pinBackendFixture(
+    base.workspace,
+    join(base.root, 'backend-registration.json'),
+    {
+      ...route,
+      registration: base.registration,
+    },
+    preparation,
   );
-  const client = {} as Client;
-  bindTaskBackendClient(client, base.registration, startAuthority);
-  const assignment = await reserveNewTaskBackend(client, preparation, declaration.ref);
+  const assignment = (await reserveTaskBackendOnHost(
+    base.workspace,
+    {
+      schemaVersion: 2,
+      backend: 'temporal',
+      projectId: preparation.project.projectId,
+      taskId: preparation.taskId,
+      cardName: basename(preparation.card),
+      origin: digest(cardBytes),
+      startAdmission: declaration.ref,
+      route,
+    },
+    { preparation, registration: base.registration, authority: startAuthority },
+  )) as TaskBackendAssignmentV2;
   const input: HumanManagedTaskInput = {
     ...base.substantialInput,
     schemaVersion: 12,
@@ -170,7 +179,6 @@ export async function taskHumanLocalFixture(human = true) {
     humanAuthority,
     verify,
     criterion,
-    client,
     budgetDirectory,
     taskQueue,
     namespace,

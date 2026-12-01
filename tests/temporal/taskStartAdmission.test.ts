@@ -11,9 +11,16 @@ import {
   WorkflowIdConflictPolicy,
   WorkflowIdReusePolicy,
 } from '@temporalio/common';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { generateKeyPairSync } from 'node:crypto';
+import type { Server } from 'node:net';
+import { EventEmitter, once } from 'node:events';
 import {
+  appendFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -21,11 +28,13 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import * as fs from 'node:fs';
 import * as os from 'node:os';
-import { join } from 'node:path';
-import { afterEach, expect, it, vi } from 'vitest';
+import { dirname, join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HumanManagedTaskInput } from '../../src/contracts/localTask.js';
 import type {
   PreparationInput,
@@ -42,24 +51,46 @@ import {
 } from '../../src/policy/taskStartAdmission.js';
 import { taskHumanCanonical } from '../../src/policy/taskHuman.js';
 import { parseLocalTask } from '../../src/policy/localTask.js';
+import { resolveTaskTemplate } from '../../src/policy/taskTemplates.js';
+import { nativeTaskSource } from '../../src/adapters/codex/nativeTaskSource.js';
+import {
+  observeTemplateApproval,
+  observeTemplateHost,
+  signObservedTemplateApproval,
+  createTemplateApprovalServer,
+  publishTemplateApproval,
+  publishTaskTemplateCatalog,
+} from '../../src/adapters/project/taskTemplates.js';
 import { digest } from '../../src/adapters/artifacts/files.js';
 import * as artifactFiles from '../../src/adapters/artifacts/files.js';
 import { artifactStore } from '../../src/client/taskExecution.js';
-import { reserveTaskBackend, taskBackendHome } from '../../src/adapters/project/taskBackend.js';
+import {
+  reserveTaskBackendOnHost,
+  taskBackendHome,
+  taskDispatchOriginPath,
+} from '../../src/adapters/project/taskBackend.js';
+import type * as backendAdapter from '../../src/adapters/project/taskBackend.js';
 import {
   bindTaskBackendClient,
   checkTaskStartAdmission,
   prepareTaskStartAdmission,
+  requireClientTaskBackend,
   reserveNewTaskBackend,
 } from '../../src/client/taskBackend.js';
 import type { TaskBackendRegistration } from '../../src/client/taskBackend.js';
+import type * as taskBackendClient from '../../src/client/taskBackend.js';
 import {
   startLocalTask,
   startPreparedLocalTask,
   previewPreparedLocalTask,
+  prepareTemplatedLocalTask,
+  approveTemplatedLocalTask,
+  readDispatchedLocalTask,
 } from '../../src/client/localTask.js';
 import { readPreparedLocalTask } from '../../src/client/localTaskRead.js';
-import { declareBackendFixture } from '../backendPolicyFixture.js';
+import * as dispatchClient from '../../src/client/taskDispatch.js';
+import { parseTaskTemplateCatalog } from '../../src/policy/taskTemplates.js';
+import { declareBackendFixture, pinBackendFixture } from '../backendPolicyFixture.js';
 import { preparedTaskCliFixture } from './preparedTaskCliFixture.js';
 
 const transport = vi.hoisted(() => ({
@@ -73,6 +104,20 @@ const transport = vi.hoisted(() => ({
   query: vi.fn(),
   result: vi.fn(),
 }));
+vi.mock('node:fs', { spy: true });
+const realFs = await vi.importActual<typeof fs>('node:fs');
+
+function onJournalRead(path: string, run: () => void) {
+  const { dev, ino } = lstatSync(path);
+  return vi.spyOn(fs, 'readFileSync').mockImplementation(((file: unknown, ...args: unknown[]) => {
+    const bytes: unknown = Reflect.apply(realFs.readFileSync, fs, [file, ...args]);
+    if (typeof file === 'number') {
+      const observed = realFs.fstatSync(file);
+      if (observed.dev === dev && observed.ino === ino) run();
+    }
+    return bytes;
+  }) as typeof fs.readFileSync);
+}
 vi.mock('@temporalio/client', async (importOriginal) => ({
   ...(await importOriginal<typeof temporalClient>()),
   Connection: { lazy: transport.lazy },
@@ -85,13 +130,40 @@ vi.mock('@temporalio/client', async (importOriginal) => ({
     readonly workflow = { start: transport.start, getHandle: transport.handle };
   },
 }));
+vi.mock('../../src/client/taskBackend.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof taskBackendClient>();
+  const startOnTaskBackend: typeof actual.startOnTaskBackend = async (
+    client,
+    preparation,
+    workflow,
+    options,
+    beforeSend,
+    possible,
+  ) => {
+    actual.requireClientTaskBackend(client, preparation, options.taskQueue, workflow);
+    beforeSend?.();
+    possible?.();
+    return client.workflow.start(workflow, options);
+  };
+  return { ...actual, startOnTaskBackend };
+});
+vi.mock('../../src/adapters/project/taskBackend.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof backendAdapter>();
+  return { ...actual, reserveTaskBackend: actual.reserveTaskBackendOnHost };
+});
 vi.mock('node:os', async (importOriginal) => {
   const actual = await importOriginal<typeof os>();
   return { ...actual, homedir: vi.fn(actual.homedir) };
 });
 
 const roots: string[] = [];
-afterEach(() => {
+const templateServers: Server[] = [];
+afterEach(async () => {
+  await Promise.all(
+    templateServers
+      .splice(0)
+      .map((server) => new Promise<void>((complete) => server.close(() => complete()))),
+  );
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -158,7 +230,18 @@ function fixture(content = card) {
   };
   const prepare = () => prepareTaskStartAdmission(registration, authority, declaration);
   const home = taskBackendHome(workspace);
-  function policy(version = 2, newTasks = 'temporal') {
+  const route = { address: '127.0.0.1:7233', namespace: 'default', taskQueue: 'queue' };
+  function policy(version = 3, newTasks = 'temporal') {
+    if (version === 3) {
+      pinBackendFixture(
+        workspace,
+        join(root, 'pin.json'),
+        { ...route, registration },
+        input,
+        newTasks,
+      );
+      return;
+    }
     declareBackendFixture(workspace);
     mkdirSync(home, { recursive: true });
     writeFileSync(
@@ -171,7 +254,7 @@ function fixture(content = card) {
     );
   }
   function reserve(ref: ArtifactRef) {
-    return reserveTaskBackend(
+    return reserveTaskBackendOnHost(
       workspace,
       {
         schemaVersion: 2,
@@ -181,6 +264,7 @@ function fixture(content = card) {
         cardName: 'one.md',
         origin: digest(readFileSync(cardPath)),
         startAdmission: ref,
+        route,
       },
       { registration, authority, preparation: input },
     );
@@ -227,6 +311,7 @@ function fixture(content = card) {
     input,
     registration,
     cardPath,
+    route,
     store,
     principal,
     authority,
@@ -467,13 +552,16 @@ it('rejects policy2 downgrade before allocating assignment directories and prese
     cardName: 'one.md',
     origin: digest(card),
   };
-  const reserved = reserveTaskBackend(f.workspace, row);
+  f.policy(1);
+  const directory = join(f.home, 'backend-assignments/project');
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, 'task.json'), JSON.stringify(row));
   const bytes = readFileSync(join(f.home, 'backend-assignments/project/task.json'));
   f.policy();
-  expect(reserveTaskBackend(f.workspace, row)).toEqual(reserved);
+  expect(reserveTaskBackendOnHost(f.workspace, row)).toEqual(row);
   expect(readFileSync(join(f.home, 'backend-assignments/project/task.json'))).toEqual(bytes);
   expect(() =>
-    reserveTaskBackend(f.workspace, { ...row, projectId: 'new-project', taskId: 'new-task' }),
+    reserveTaskBackendOnHost(f.workspace, { ...row, projectId: 'new-project', taskId: 'new-task' }),
   ).toThrow('task-start-admission-required');
   expect(existsSync(join(f.home, 'backend-assignments/new-project'))).toBe(false);
 });
@@ -489,10 +577,11 @@ it('checks real store/source before low-level schema2 reservation', async () => 
     cardName: 'one.md',
     origin: digest(card),
     startAdmission: initial.ref,
+    route: f.route,
   };
   f.authority.verify.mockRejectedValue(new Error('actual-principal-source-refused'));
   await expect(
-    reserveTaskBackend(f.workspace, row, {
+    reserveTaskBackendOnHost(f.workspace, row, {
       registration: f.registration,
       authority: f.authority,
       preparation: f.input,
@@ -503,11 +592,13 @@ it('checks real store/source before low-level schema2 reservation', async () => 
 it.each([
   ['absent', 'task-start-policy-required'],
   ['version1', 'task-start-policy-required'],
+  ['version2', 'backend-registration-binding'],
   ['blocked', 'backend-new-tasks-blocked'],
 ])('rejects a new direct schema2 assignment under %s policy', async (policy, reason) => {
   const f = fixture(),
     initial = await f.prepare();
   if (policy === 'version1') f.policy(1);
+  if (policy === 'version2') f.policy(2);
   if (policy === 'blocked') f.policy(2, 'blocked');
   f.authority.verify.mockClear();
   await expect(Promise.resolve().then(() => f.reserve(initial.ref))).rejects.toThrow(reason);
@@ -531,9 +622,13 @@ it('rechecks the policy when a new start is blocked during the locked assignment
     taskId: 'prior',
     backend: 'legacy' as const,
     cardName: 'prior.md',
-    origin: 'a'.repeat(64),
+    origin: digest('Prior card'),
   };
-  reserveTaskBackend(f.workspace, prior);
+  const priorCard = 'tasks/prior.md';
+  writeFileSync(join(f.workspace, priorCard), 'Prior card');
+  f.policy(1);
+  mkdirSync(join(f.home, 'backend-assignments/project'), { recursive: true });
+  writeFileSync(join(f.home, 'backend-assignments/project/prior.json'), JSON.stringify(prior));
   f.policy();
   const directory = join(f.home, 'backend-assignments/project'),
     existing = join(directory, 'prior.json'),
@@ -562,6 +657,15 @@ it('preserves a previously assigned schema2 route during a new-start block', asy
   f.policy(2, 'blocked');
   expect(await f.reserve(initial.ref)).toEqual(assigned);
   expect(readFileSync(path)).toEqual(bytes);
+  f.policy(2, 'temporal');
+  const start = vi.fn();
+  const client = { workflow: { start } } as unknown as Client;
+  bindTaskBackendClient(client, f.registration, f.authority);
+  await expect(startLocalTask(client, f.task(initial.ref), f.route.taskQueue)).rejects.toThrow(
+    'backend-registration-binding',
+  );
+  expect(start).not.toHaveBeenCalled();
+  expect(readFileSync(path)).toEqual(bytes);
 });
 it('starts v12 only through the bound port and refuses missing/degraded input before SDK RPC', async () => {
   const f = fixture(),
@@ -570,9 +674,14 @@ it('starts v12 only through the bound port and refuses missing/degraded input be
   f.policy();
   const handle = { query: vi.fn(async () => input) },
     start = vi.fn(async (_name: string, _options: unknown) => handle),
-    client = { workflow: { start } } as unknown as Client;
+    client = {
+      workflow: { start },
+      connection: { options: { address: f.route.address } },
+      options: { namespace: f.route.namespace },
+    } as unknown as Client;
   bindTaskBackendClient(client, f.registration, f.authority);
   await reserveNewTaskBackend(client, f.input, initial.ref);
+  expect(() => reserveNewTaskBackend(client, f.input)).toThrow('task-start-admission-required');
   const { startAdmission: _ref, ...missing } = input;
   await expect(startLocalTask(client, missing, 'queue')).rejects.toThrow();
   await expect(startLocalTask(client, { ...missing, schemaVersion: 11 }, 'queue')).rejects.toThrow(
@@ -582,6 +691,27 @@ it('starts v12 only through the bound port and refuses missing/degraded input be
   expect(await startLocalTask(client, input, 'queue')).toBe(handle);
   expect(start).toHaveBeenCalledTimes(1);
   expect(start.mock.calls[0]?.[1]).toMatchObject({ args: [parseLocalTask(input)] });
+});
+it('rejects a replaced assignment after awaiting principal verification and before SDK RPC', async () => {
+  const f = fixture();
+  const initial = await f.prepare();
+  f.policy();
+  const start = vi.fn();
+  const client = {
+    workflow: { start },
+    connection: { options: { address: f.route.address } },
+    options: { namespace: f.route.namespace },
+  } as unknown as Client;
+  bindTaskBackendClient(client, f.registration, f.authority);
+  const assigned = await reserveNewTaskBackend(client, f.input, initial.ref);
+  const path = join(f.home, 'backend-assignments/project/task.json');
+  f.authority.verify.mockImplementationOnce(async () => {
+    writeFileSync(path, JSON.stringify({ ...assigned, origin: '7'.repeat(64) }));
+  });
+  await expect(startLocalTask(client, f.task(initial.ref), 'queue')).rejects.toThrow(
+    'backend-assignment-binding-conflict',
+  );
+  expect(start).not.toHaveBeenCalled();
 });
 it('detects workspace replacement during a historical principal check, even for retained reads', async () => {
   const f = fixture(),
@@ -629,7 +759,7 @@ it('requires the configured issuance port before new policy2 reservation', async
     bindTaskBackendClient({} as Client, registrationWithoutArtifactRoot, f.authority),
   ).toThrow('task-start-artifact-root-required');
 });
-it('keeps the old policy1 start and missing future artifact-root behavior unchanged', async () => {
+it('refuses a new policy1 start without allocating the future artifact root', async () => {
   const f = fixture(),
     initial = await f.prepare(),
     { startAdmission: _ref, ...fields } = f.task(initial.ref),
@@ -637,16 +767,23 @@ it('keeps the old policy1 start and missing future artifact-root behavior unchan
   f.policy(1);
   const handle = { query: vi.fn(async () => input) },
     start = vi.fn(async () => handle),
-    client = { workflow: { start } } as unknown as Client;
+    client = {
+      workflow: { start },
+      connection: { options: { address: f.route.address } },
+      options: { namespace: f.route.namespace },
+    } as unknown as Client;
   bindTaskBackendClient(client, {
     ...f.registration,
     artifactRoot: join(f.root, 'not-yet-created'),
   });
-  expect(reserveNewTaskBackend(client, f.input).schemaVersion).toBe(1);
+  expect(() => reserveNewTaskBackend(client, f.input)).toThrow('backend-registration-binding');
   expect(() => reserveNewTaskBackend(client, f.input, initial.ref)).toThrow(
     'task-start-policy-required',
   );
-  expect(await startLocalTask(client, input, 'queue')).toBe(handle);
+  await expect(startLocalTask(client, input, 'queue')).rejects.toThrow(
+    'backend-assignment-required',
+  );
+  expect(start).not.toHaveBeenCalled();
   expect(existsSync(join(f.root, 'not-yet-created'))).toBe(false);
 });
 it('refuses external v12 continuation starts and substituted admission hashes before RPC', async () => {
@@ -655,7 +792,11 @@ it('refuses external v12 continuation starts and substituted admission hashes be
     input = f.task(initial.ref);
   f.policy();
   const start = vi.fn(),
-    client = { workflow: { start } } as unknown as Client;
+    client = {
+      workflow: { start },
+      connection: { options: { address: f.route.address } },
+      options: { namespace: f.route.namespace },
+    } as unknown as Client;
   bindTaskBackendClient(client, f.registration, f.authority);
   await reserveNewTaskBackend(client, f.input, initial.ref);
   await expect(
@@ -683,8 +824,8 @@ it('does not publish a declaration after its trusted registration changes during
   expect(readdirSync(f.artifactRoot)).toEqual(before);
 });
 
-async function preparedStartFixture() {
-  const f = await preparedTaskCliFixture(card, human);
+async function preparedStartFixture(content = card) {
+  const f = await preparedTaskCliFixture(content, human);
   transport.lazy.mockReset().mockImplementation((options: unknown) => ({
     options,
     close: transport.close,
@@ -769,7 +910,7 @@ it('binds the start to the checked preview and leaves changed input unassigned',
   const options = { previewDigest: preview.previewDigest };
   await expect(
     startPreparedLocalTask(f.workspace, f.input, { ...f.config, taskQueue: 'changed' }, options),
-  ).rejects.toThrow('task-chat-temporal-preview-changed');
+  ).rejects.toThrow('backend-registration-binding');
   expect(existsSync(join(f.home, 'backend-assignments'))).toBe(false);
   transport.start.mockResolvedValue({ workflowId: preview.workflowId, query: async () => f.input });
   await expect(
@@ -799,6 +940,22 @@ it('records possible submission only once the client is about to call Temporal',
   ).rejects.toThrow('response-lost');
   expect(transport.start).toHaveBeenCalledOnce();
   expect(existsSync(join(f.home, 'backend-assignments/neutral/one.json'))).toBe(true);
+});
+
+it('binds a primary consent to the exact ordinary task and revision', async () => {
+  const f = await preparedStartFixture();
+  const { principal, previous, target, card: boundCard } = f.admitted.admission;
+  await expect(
+    f.verify(principal, { workspace: f.workspace, target, card: boundCard, previous }),
+  ).resolves.toBeUndefined();
+  await expect(
+    f.verify(principal, {
+      workspace: f.workspace,
+      target: { ...target, requirementsRevision: target.requirementsRevision + 1 },
+      card: boundCard,
+      previous,
+    }),
+  ).rejects.toThrow('task-start-consent');
 });
 
 async function preparedReadFixture() {
@@ -852,6 +1009,241 @@ async function preparedReadFixture() {
       readPreparedLocalTask(f.workspace, f.config, workflowId, action),
   };
 }
+
+async function dispatchedReadFixture() {
+  const f = await preparedReadFixture();
+  const input = parseLocalTask(f.input);
+  const path = taskDispatchOriginPath(f.workspace, f.workflowId);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const startNonce = 'retained-nonce';
+  const origin = {
+    config: f.config,
+    workflowId: f.workflowId,
+    argumentsHash: digest(JSON.stringify([input])),
+    startNonce,
+  };
+  writeFileSync(path + '.json', JSON.stringify(origin), { mode: 0o600 });
+  writeFileSync(path + '.run.json', JSON.stringify({ runId: f.runId }), { mode: 0o600 });
+  const fetchHistory = vi.fn(async () => ({
+    events: [
+      {
+        workflowExecutionStartedEventAttributes: {
+          firstExecutionRunId: f.runId,
+          workflowType: { name: 'LocalTaskWorkflow' },
+          taskQueue: { name: f.config.taskQueue },
+          memo: {
+            fields: { agentWorkflowDispatch: defaultPayloadConverter.toPayload(startNonce) },
+          },
+          input: { payloads: [defaultPayloadConverter.toPayload(input)] },
+        },
+      },
+    ],
+  }));
+  transport.handle.mockReturnValue({
+    describe: transport.describe,
+    fetchHistory,
+    query: transport.query,
+    result: transport.result,
+  });
+  const read = (action: 'status' | 'result' | 'start' = 'status') =>
+    readDispatchedLocalTask(f.workspace, f.config, f.workflowId, action);
+  return { ...f, path, read, origin, fetchHistory };
+}
+
+it('loads the pinned TLS identity for ordinary and archived status reads', async () => {
+  const f = await dispatchedReadFixture();
+  const tlsFile = join(f.root, 'read-tls');
+  const bytes = Buffer.from('registered TLS fixture');
+  writeFileSync(tlsFile, bytes, { mode: 0o600 });
+  const config = {
+    ...f.config,
+    registration: {
+      ...f.config.registration,
+      temporalReadTls: { ca: tlsFile, cert: tlsFile, key: tlsFile },
+    },
+  };
+  const expected = {
+    tls: { serverRootCACertificate: bytes, clientCertPair: { crt: bytes, key: bytes } },
+  };
+  rmSync(f.path + '.run.json');
+  rmSync(f.path + '.json');
+  f.pin(config);
+  expect(await readPreparedLocalTask(f.workspace, config, f.workflowId, 'status')).toMatchObject({
+    status: 'running',
+  });
+  expect(transport.lazy).toHaveBeenLastCalledWith(expect.objectContaining(expected));
+  writeFileSync(f.path + '.json', JSON.stringify({ ...f.origin, config }), { mode: 0o600 });
+  expect(await readDispatchedLocalTask(f.workspace, config, f.workflowId, 'status')).toMatchObject({
+    status: 'running',
+    runId: f.runId,
+  });
+  expect(transport.lazy).toHaveBeenLastCalledWith(expect.objectContaining(expected));
+});
+
+it('keeps the v2 preview read-only and requires a pinned registration for templates', async () => {
+  const f = await preparedStartFixture();
+  writeFileSync(
+    join(f.home, 'backend-policy.json'),
+    JSON.stringify({
+      schemaVersion: 2,
+      newTasks: 'temporal',
+      startAdmission: 'task-start-admission/1',
+    }),
+  );
+  await expect(previewPreparedLocalTask(f.workspace, f.input, f.config)).resolves.toMatchObject({
+    status: 'preview',
+  });
+  await expect(
+    previewPreparedLocalTask(
+      f.workspace,
+      {
+        schemaVersion: 1,
+        kind: 'templated-task-start',
+        input: f.input,
+        result: f.proof,
+      },
+      f.config,
+    ),
+  ).rejects.toThrow('backend-registration-binding');
+  expect(transport.start).not.toHaveBeenCalled();
+});
+
+it('requires a v3 binding even for an ordinary card when a catalog is configured', async () => {
+  const f = await templatedStartFixture(false);
+  writeFileSync(
+    join(f.home, 'backend-policy.json'),
+    JSON.stringify({
+      schemaVersion: 2,
+      newTasks: 'temporal',
+      startAdmission: 'task-start-admission/1',
+    }),
+  );
+  await expect(previewPreparedLocalTask(f.workspace, f.input, f.config)).rejects.toThrow(
+    'backend-registration-binding',
+  );
+  expect(transport.start).not.toHaveBeenCalled();
+});
+
+it('retains the archived route, distinguishes completed results, and returns UNKNOWN for damaged evidence', async () => {
+  const f = await dispatchedReadFixture();
+  expect(await f.read()).toMatchObject({
+    status: 'running',
+    workflowId: f.workflowId,
+    runId: f.runId,
+  });
+  const retry = vi.fn();
+  await expect(
+    startPreparedLocalTask(f.workspace, f.input, f.config, {
+      registrationPath: f.registrationPath,
+      checkFiles: retry,
+    }),
+  ).resolves.toMatchObject({ status: 'accepted', workflowId: f.workflowId });
+  expect(retry).toHaveBeenCalledOnce();
+  expect(transport.start).not.toHaveBeenCalled();
+  await expect(
+    readDispatchedLocalTask(f.workspace, f.config, f.workflowId, 'start', {
+      ...f.input,
+      startAdmission: f.proof,
+    }),
+  ).rejects.toThrow('backend-assignment-conflict');
+  transport.describe.mockResolvedValue(f.description('COMPLETED'));
+  transport.result.mockResolvedValue({
+    status: 'done',
+    result: f.proof,
+    projection: f.proof,
+    checkpoint: null,
+    history: [],
+    commands: [],
+  });
+  expect(await f.read('result')).toMatchObject({
+    status: 'done',
+    runId: f.runId,
+    evidence: { result: f.proof },
+  });
+  rmSync(f.path + '.json');
+  expect(await f.read()).toMatchObject({ status: 'unknown', workflowId: f.workflowId });
+  writeFileSync(f.path + '.json', '{', { mode: 0o600 });
+  expect(await f.read()).toMatchObject({ status: 'unknown', workflowId: f.workflowId });
+});
+
+it('observes an archived task through a bounded retry when the Run continues during a query', async () => {
+  const f = await dispatchedReadFixture();
+  transport.describe
+    .mockResolvedValueOnce(f.description('RUNNING'))
+    .mockResolvedValueOnce(f.description('CONTINUED_AS_NEW'))
+    .mockResolvedValueOnce(f.description('RUNNING'))
+    .mockResolvedValueOnce(f.description('CONTINUED_AS_NEW'));
+  transport.query
+    .mockRejectedValueOnce(new Error('old Run was closed'))
+    .mockResolvedValueOnce({ phase: 'baseline', runId: f.runId });
+  expect(await f.read()).toMatchObject({ status: 'unknown', workflowId: f.workflowId });
+  expect(transport.query).toHaveBeenCalledTimes(2);
+  transport.query.mockRejectedValueOnce(new Error('query failed without a successor'));
+  transport.close.mockRejectedValueOnce(new Error('close failed'));
+  expect(await f.read()).toMatchObject({ status: 'unknown', workflowId: f.workflowId });
+});
+
+it('does not reissue an archived SDK start with incomplete endpoint evidence', async () => {
+  const f = await dispatchedReadFixture();
+  const client = {
+    workflow: { start: transport.start },
+    connection: { options: { address: f.config.address } },
+    options: { namespace: f.config.namespace },
+  } as unknown as Client;
+  bindTaskBackendClient(client, f.config.registration, { verify: f.verify });
+  expect(requireClientTaskBackend(client, f.input.admission.preparation)?.schemaVersion).toBe(2);
+  transport.close.mockRejectedValueOnce(new Error('close also failed'));
+  await expect(startLocalTask(client, f.input, f.config.taskQueue)).rejects.toMatchObject({
+    message: 'task-start-origin-unknown',
+    status: 'unknown',
+    workflowId: f.workflowId,
+  });
+  expect(transport.start).not.toHaveBeenCalled();
+});
+
+it('retains the original SDK handle when archived receipt repair fails', async () => {
+  const f = await dispatchedReadFixture();
+  const config = {
+    ...f.config,
+    registration: {
+      ...f.config.registration,
+      taskDispatch: {
+        url: 'https://127.0.0.1:1/',
+        ca: '/unused',
+        cert: '/unused',
+        key: '/unused',
+        serverFingerprint: 'a'.repeat(64),
+      },
+    },
+  };
+  writeFileSync(
+    f.path + '.json',
+    JSON.stringify({ ...f.origin, config, optionsHash: 'a'.repeat(64) }),
+  );
+  rmSync(f.path + '.run.json');
+  const reconcile = vi.fn(async () => {
+    throw new Error('receipt store unavailable');
+  });
+  const sender = vi.spyOn(dispatchClient, 'connectTaskDispatch').mockReturnValue({
+    issue: vi.fn(),
+    send: vi.fn(),
+    reconcile,
+  });
+  const client = {
+    workflow: { start: transport.start },
+    connection: { options: { address: f.config.address } },
+    options: { namespace: f.config.namespace },
+  } as unknown as Client;
+  bindTaskBackendClient(client, f.config.registration, { verify: f.verify });
+  try {
+    const handle = await startLocalTask(client, f.input, 'changed-queue');
+    expect(handle.firstExecutionRunId).toBe(f.runId);
+    expect(reconcile).toHaveBeenCalledOnce();
+    expect(transport.start).not.toHaveBeenCalled();
+  } finally {
+    sender.mockRestore();
+  }
+});
 
 it('observes running and waiting phases and follows the current run without modifying the task', async () => {
   const f = await preparedReadFixture();
@@ -1076,7 +1468,7 @@ it('refuses to redirect an existing start to another address, namespace, or queu
   ]) {
     await expect(
       startPreparedLocalTask(f.workspace, f.input, { ...f.config, ...replacement }),
-    ).rejects.toThrow('backend-assignment-conflict');
+    ).rejects.toThrow('backend-registration-binding');
     const route = { ...f.config, ...replacement };
     const client = {
       workflow: { start: transport.start },
@@ -1098,13 +1490,10 @@ it.each([1, 2])(
   'refuses a plan removed during native proof verification %s without a new assignment or Workflow',
   async (verification) => {
     const f = await preparedStartFixture(),
-      plan = join(f.workspace, f.input.admission.plan.path),
-      read = artifactFiles.readPrivateFile;
+      plan = join(f.workspace, f.input.admission.plan.path);
     let verified = 0;
-    vi.spyOn(artifactFiles, 'readPrivateFile').mockImplementation((path) => {
-      const bytes = read(path);
-      if (path === f.transcript && ++verified === verification) rmSync(plan);
-      return bytes;
+    onJournalRead(f.transcript, () => {
+      if (++verified === verification) rmSync(plan);
     });
     const before = readdirSync(f.config.registration.artifactRoot);
     await expect(startPreparedLocalTask(f.workspace, f.input, f.config)).rejects.toThrow();
@@ -1148,4 +1537,902 @@ it.each([
   expect(transport.lazy).not.toHaveBeenCalled();
   expect(transport.client).not.toHaveBeenCalled();
   expect(transport.start).not.toHaveBeenCalled();
+});
+
+async function templatedStartFixture(
+  withTemplate = true,
+  publishCatalog = true,
+  alternate = false,
+) {
+  const selection = {
+    template: { name: 'api', version: 1 },
+    ...(alternate
+      ? {
+          route: { name: 'audit', version: 1 },
+          assignments: [{ role: 'reviewer', task: 'Audit API' }],
+        }
+      : {}),
+  };
+  const f = await preparedStartFixture(
+    withTemplate ? card + '\n```task-template\n' + JSON.stringify(selection) + '\n```\n' : card,
+  );
+  const { preparation } = f.input.admission;
+  const role = preparation.project.roles[0]!;
+  const templatePath = 'catalog/templates/api/1.json';
+  const routePath = 'catalog/routes/standard/1.json';
+  function writeDefinition(path: string, value: unknown) {
+    const file = join(f.workspace, path);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(value));
+  }
+  const definition = {
+    schemaVersion: 1,
+    projectId: preparation.project.projectId,
+    name: 'api',
+    version: 1,
+    routes: {
+      default: { name: 'standard', version: 1 },
+      alternatives: [{ name: 'audit', version: 1 }],
+    },
+    assignments: [{ role: role.id, task: 'Inspect API', allowedTasks: ['Audit API'] }],
+    checks: ['validate'],
+    criteria: [{ id: 'api', text: 'Preserve the public API' }],
+  };
+  writeDefinition(templatePath, definition);
+  const baseRoute = {
+    schemaVersion: 1,
+    projectId: preparation.project.projectId,
+    name: 'standard',
+    version: 1,
+    steps: [
+      {
+        id: 'inspect',
+        role: role.id,
+        phase: 'planning',
+        task: 'Inspect API',
+        optional: false,
+        outputs: [],
+        inputs: [],
+      },
+    ],
+  };
+  writeDefinition(routePath, baseRoute);
+  const auditPath = 'catalog/routes/audit/1.json';
+  writeDefinition(auditPath, {
+    ...baseRoute,
+    name: 'audit',
+    steps: baseRoute.steps.map((step) => ({ ...step, id: 'audit', task: 'Audit API' })),
+  });
+  const git = (args: string[]) =>
+    execFileSync('git', args, { cwd: f.workspace, encoding: 'utf8' }).trim();
+  git(['add', '--', templatePath, routePath, auditPath]);
+  git([
+    '-c',
+    'user.name=Template Test',
+    '-c',
+    'user.email=template@example.test',
+    'commit',
+    '-qm',
+    'Pin catalog',
+  ]);
+  const directory = realpathSync(mkdtempSync('/tmp/aw-approval-'));
+  roots.push(directory);
+  const socketPath = join(directory, 'socket');
+  const observer = generateKeyPairSync('ed25519');
+  const publisher = generateKeyPairSync('ed25519');
+  const encode = (pair: typeof observer) =>
+    pair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+  const initial = readFileSync(f.transcript);
+  const stat = lstatSync(f.transcript);
+  const approvals = {
+    socket: socketPath,
+    threadId: f.threadId,
+    observerKey: encode(observer),
+    publisherKey: encode(publisher),
+    journal: {
+      sessionsRoot: dirname(f.transcript),
+      path: f.transcript,
+      uid: stat.uid,
+      device: stat.dev,
+      inode: stat.ino,
+      prefix: { sha256: digest(initial), bytes: initial.length },
+    },
+  };
+  const config = {
+    ...f.config,
+    registration: {
+      ...f.config.registration,
+      taskTemplates: { path: 'catalog', commit: git(['rev-parse', 'HEAD']), approval: approvals },
+    },
+  };
+  const rejections: string[] = [];
+  const authority = nativeTaskSource(f.store, {
+    sessionsRoot: dirname(f.transcript),
+    chatWorkspace: f.workspace,
+    threadId: f.threadId,
+    owner: f.config.registration.owner,
+  });
+  const observationSocket = join(directory, 'observation.sock');
+  const desktop = createTemplateApprovalServer((request) =>
+    observeTemplateHost(
+      config.registration,
+      authority,
+      request,
+      observer.privateKey,
+      approvals.journal,
+    ),
+  );
+  desktop.listen(observationSocket);
+  await once(desktop, 'listening');
+  templateServers.push(desktop);
+  type ApprovalRequest = Parameters<typeof observeTemplateApproval>[2];
+  let controlled: ((request: ApprovalRequest) => Promise<unknown>) | undefined;
+  const issuer = createTemplateApprovalServer((request) =>
+    controlled !== undefined && request.kind === 'observe-template-approval'
+      ? controlled(request)
+      : publishTemplateApproval(
+          request,
+          observationSocket,
+          approvals.observerKey,
+          publisher.privateKey,
+          directory,
+          () => {},
+        ),
+  );
+  issuer.listen(socketPath);
+  await once(issuer, 'listening');
+  templateServers.push(issuer);
+  async function serveApproval<T>(
+    run: () => Promise<T>,
+    response: (signed: Awaited<ReturnType<typeof signObservedTemplateApproval>>) => unknown = (
+      signed,
+    ) => signed,
+    beforeSigning?: () => void,
+  ) {
+    controlled = async (request) => {
+      const observe = (input: ApprovalRequest) =>
+        observeTemplateApproval(
+          config.registration,
+          authority,
+          input,
+          observer.privateKey,
+          approvals.journal,
+        );
+      try {
+        const evidence = await observe(request);
+        beforeSigning?.();
+        return response(
+          await signObservedTemplateApproval(
+            evidence,
+            approvals.observerKey,
+            publisher.privateKey,
+            request,
+            directory,
+            observe,
+            () => {},
+          ),
+        );
+      } catch (failure) {
+        rejections.push(failure instanceof Error ? failure.message : String(failure));
+        throw failure;
+      }
+    };
+    try {
+      return await run();
+    } finally {
+      controlled = undefined;
+    }
+  }
+  const registrationPath = join(f.root, 'registration-v3.json');
+  const configBytes = Buffer.from(JSON.stringify(config));
+  writeFileSync(registrationPath, configBytes, { mode: 0o600 });
+  writeFileSync(
+    join(f.home, 'backend-policy.json'),
+    JSON.stringify({
+      schemaVersion: 3,
+      newTasks: 'temporal',
+      startAdmission: 'task-start-admission/1',
+      bindings: [
+        {
+          projectId: preparation.project.projectId,
+          workspaceId: preparation.project.workspaceId,
+          workspaceRoot: f.workspace,
+          taskId: preparation.taskId,
+          card: preparation.card,
+          registration: {
+            path: registrationPath,
+            sha256: digest(configBytes),
+            bytes: configBytes.length,
+          },
+        },
+      ],
+    }),
+    { mode: 0o600 },
+  );
+  const policyPath = join(f.home, 'backend-policy.json');
+  // Existing v2 policy fixtures are created with the process umask.
+  const { chmodSync } = await import('node:fs');
+  chmodSync(policyPath, 0o600);
+  if (publishCatalog)
+    publishTaskTemplateCatalog(config.registration, config.registration.taskTemplates);
+  function show(text: string, phase = 'final_answer') {
+    appendFileSync(
+      f.transcript,
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'item_completed',
+          thread_id: f.threadId,
+          turn_id: 'prepared-start-turn',
+          item: { type: 'AgentMessage', phase, content: [{ type: 'Text', text }] },
+        },
+      }) + '\n',
+    );
+  }
+  function agree(text: string, turnId = 'approval-turn') {
+    const row = (type: string, payload: unknown) => JSON.stringify({ type, payload }) + '\n';
+    const user = row('response_item', {
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_text', text }],
+      internal_chat_message_metadata_passthrough: {
+        turn_id: turnId,
+        create_time: 2,
+        content_item_kinds: ['user.text'],
+        content_item_metadata: [{ provenance: { type: 'user' } }],
+      },
+    });
+    const existing = readFileSync(f.transcript, 'utf8').split('\n').length - 1;
+    appendFileSync(
+      f.transcript,
+      row('event_msg', { type: 'task_started', turn_id: turnId }) +
+        row('turn_context', { turn_id: turnId, cwd: f.workspace }) +
+        user +
+        row('event_msg', {
+          type: 'item_completed',
+          thread_id: f.threadId,
+          turn_id: turnId,
+          item: { type: 'UserMessage', content: [{ type: 'text', text, text_elements: [] }] },
+        }),
+    );
+    return { transcript: f.transcript, turnId, user: { line: existing + 3, sha256: digest(user) } };
+  }
+  return {
+    ...f,
+    config,
+    registrationPath,
+    configBytes,
+    templatePath,
+    definition,
+    show,
+    agree,
+    git,
+    serveApproval,
+    rejections,
+  };
+}
+
+it('uses a pinned catalog, proves the shown summary and withholds all start effects', async () => {
+  const f = await templatedStartFixture();
+  const prepared = await prepareTemplatedLocalTask(f.workspace, f.input, f.config, {
+    registrationPath: f.registrationPath,
+  });
+  const preview = await previewPreparedLocalTask(f.workspace, prepared, f.config);
+  expect(preview.summary).toMatchObject({
+    taskTemplate: {
+      template: { name: 'api', version: 1 },
+      route: { name: 'standard', version: 1 },
+      assignments: [{ effective: { task: 'Inspect API' } }],
+    },
+  });
+  writeFileSync(join(f.workspace, f.templatePath), JSON.stringify({ ...f.definition, checks: [] }));
+  expect(await previewPreparedLocalTask(f.workspace, prepared, f.config)).toEqual(preview);
+  await expect(startPreparedLocalTask(f.workspace, prepared, f.config)).rejects.toThrow(
+    'task-template-approval-required',
+  );
+  const alternate = f.registrationPath + '.copy';
+  writeFileSync(alternate, f.configBytes, { mode: 0o600 });
+  await expect(
+    previewPreparedLocalTask(f.workspace, prepared, f.config, { registrationPath: alternate }),
+  ).rejects.toThrow('backend-registration-binding');
+  await expect(
+    previewPreparedLocalTask(f.workspace, prepared, { ...f.config, taskQueue: 'foreign' }),
+  ).rejects.toThrow('backend-registration-binding');
+
+  f.show(preview.publicationText!, 'commentary');
+  f.show(preview.publicationText!, 'unconfirmed');
+  await expect(
+    f.serveApproval(() =>
+      approveTemplatedLocalTask(f.workspace, prepared, f.config, f.agree('Да')),
+    ),
+  ).rejects.toThrow('task-template-approval-transport');
+  expect(f.rejections).toEqual(['task-template-approval-text']);
+  const source = f.agree(preview.approvalText!, 'correct-approval');
+  const approval = await approveTemplatedLocalTask(f.workspace, prepared, f.config, source);
+  const artifacts = readdirSync(f.config.registration.artifactRoot);
+  await expect(
+    startPreparedLocalTask(f.workspace, prepared, f.config, {
+      previewDigest: '0'.repeat(64),
+      templateApproval: approval,
+    }),
+  ).rejects.toThrow('task-chat-temporal-preview-changed');
+  await expect(
+    startPreparedLocalTask(f.workspace, prepared, f.config, {
+      templateApproval: approval,
+      previewDigest: preview.previewDigest,
+    }),
+  ).rejects.toThrow('template-route-execution-unavailable');
+  expect(readdirSync(f.config.registration.artifactRoot)).toEqual(artifacts);
+  expect(existsSync(join(f.home, 'backend-assignments'))).toBe(false);
+  expect(transport.lazy).not.toHaveBeenCalled();
+  expect(transport.start).not.toHaveBeenCalled();
+});
+
+it('prepares and previews two routes through the package CLI and verifies its shown text before start', async () => {
+  const exec = promisify(execFile);
+  const entry = fileURLToPath(new URL('../../cli/entry.mjs', import.meta.url));
+  async function run(
+    clone: Awaited<ReturnType<typeof templatedStartFixture>>,
+    args: string[],
+    status = 0,
+  ) {
+    const reply = await exec(process.execPath, [entry, 'task-chat', ...args], {
+      cwd: clone.workspace,
+      timeout: 10000,
+      env: { ...process.env, CODEX_HOME: clone.root, CODEX_THREAD_ID: clone.threadId },
+    }).then(
+      ({ stdout }) => ({ status: 0, stdout }),
+      ({ stdout, code }: { stdout: string; code: unknown }) => ({ status: code, stdout }),
+    );
+    expect(reply.status, reply.stdout).toBe(status);
+    return JSON.parse(reply.stdout) as Record<string, unknown>;
+  }
+  for (const alternate of [false, true]) {
+    const f = await templatedStartFixture(true, true, alternate);
+    const sourcePath = join(f.root, 'input.json');
+    const preparedPath = join(f.root, 'prepared.json');
+    writeFileSync(sourcePath, JSON.stringify(f.input), { mode: 0o600 });
+    const settings = ['--temporal-registration', f.registrationPath];
+    const prepared = await run(f, [
+      'prepare-template',
+      '--temporal-input',
+      sourcePath,
+      ...settings,
+    ]);
+    writeFileSync(preparedPath, JSON.stringify(prepared), { mode: 0o600 });
+    const flags = ['--temporal-input', preparedPath, ...settings];
+    const preview = await run(f, ['preview', ...flags]);
+    expect(preview).toMatchObject({
+      status: 'preview',
+      summary: {
+        taskTemplate: {
+          template: { name: 'api', version: 1 },
+          route: { name: alternate ? 'audit' : 'standard', version: 1 },
+          assignments: [{ effective: { task: alternate ? 'Audit API' : 'Inspect API' } }],
+        },
+      },
+    });
+    f.show(String(preview.publicationText));
+    const approval = await approveTemplatedLocalTask(
+      f.workspace,
+      prepared,
+      f.config,
+      f.agree(String(preview.approvalText)),
+    );
+    const receipt = join(f.root, 'approval.json');
+    writeFileSync(receipt, JSON.stringify(approval), { mode: 0o600 });
+    expect(
+      await run(
+        f,
+        [
+          'start',
+          ...flags,
+          '--preview-digest',
+          String(preview.previewDigest),
+          '--template-approval',
+          receipt,
+        ],
+        1,
+      ),
+    ).toMatchObject({ status: 'refused', reason: 'template-route-execution-unavailable' });
+    expect(existsSync(join(f.home, 'backend-assignments'))).toBe(false);
+  }
+}, 15000);
+
+it('rejects a forged publisher signature and replay of an older signed approval', async () => {
+  const f = await templatedStartFixture();
+  const prepared = await prepareTemplatedLocalTask(f.workspace, f.input, f.config);
+  const preview = await previewPreparedLocalTask(f.workspace, prepared, f.config);
+  f.show(preview.publicationText!);
+  const source = f.agree(preview.approvalText!);
+  const approve = () => approveTemplatedLocalTask(f.workspace, prepared, f.config, source);
+  await expect(f.serveApproval(approve, () => 'x'.repeat(1024 * 1024))).rejects.toThrow(
+    'task-template-approval-transport',
+  );
+  await expect(
+    f.serveApproval(approve, (receipt) => ({
+      ...receipt,
+      publisherSignature: 'A'.repeat(86) + '==',
+    })),
+  ).rejects.toThrow('task-template-publisher-signature');
+  const valid = await f.serveApproval(approve);
+  const old = JSON.parse(f.store.read(valid).toString('utf8')) as unknown;
+  await expect(f.serveApproval(approve, () => old)).rejects.toThrow(
+    'task-template-approval-mismatch',
+  );
+  await expect(
+    f.serveApproval(approve, (receipt) => {
+      const cardPath = join(f.workspace, f.input.admission.preparation.card);
+      appendFileSync(cardPath, '\nChanged while the issuer answered.\n');
+      return receipt;
+    }),
+  ).rejects.toThrow('substantial-source-changed');
+  expect(transport.start).not.toHaveBeenCalled();
+});
+
+it('rechecks current consent in the publisher after the observer has signed', async () => {
+  const f = await templatedStartFixture();
+  const prepared = await prepareTemplatedLocalTask(f.workspace, f.input, f.config);
+  const preview = await previewPreparedLocalTask(f.workspace, prepared, f.config);
+  f.show(preview.publicationText!);
+  const source = f.agree(preview.approvalText!);
+  await expect(
+    f.serveApproval(
+      () => approveTemplatedLocalTask(f.workspace, prepared, f.config, source),
+      undefined,
+      () => f.agree('Отзываю согласие', 'later-turn'),
+    ),
+  ).rejects.toThrow('task-template-approval-transport');
+  expect(f.rejections).toEqual(['task-template-approval-superseded']);
+});
+
+it('rejects a second Desktop journal and identical bytes on a replacement inode', async () => {
+  const f = await templatedStartFixture();
+  const prepared = await prepareTemplatedLocalTask(f.workspace, f.input, f.config);
+  const preview = await previewPreparedLocalTask(f.workspace, prepared, f.config);
+  f.show(preview.publicationText!);
+  const source = f.agree(preview.approvalText!);
+  const bytes = readFileSync(f.transcript);
+  const alternate = f.transcript + '.copy';
+  writeFileSync(alternate, bytes, { mode: 0o600 });
+  await expect(
+    f.serveApproval(() =>
+      approveTemplatedLocalTask(f.workspace, prepared, f.config, {
+        ...source,
+        transcript: alternate,
+      }),
+    ),
+  ).rejects.toThrow('task-template-approval-transport');
+  await expect(
+    f.serveApproval(
+      () => approveTemplatedLocalTask(f.workspace, prepared, f.config, source),
+      undefined,
+      () => {
+        renameSync(f.transcript, f.transcript + '.original');
+        renameSync(alternate, f.transcript);
+      },
+    ),
+  ).rejects.toThrow('task-template-approval-transport');
+  expect(f.rejections).toEqual([
+    'task-template-approval-journal',
+    'task-template-approval-journal',
+  ]);
+  expect(transport.start).not.toHaveBeenCalled();
+});
+
+it('parses catalog pins for read-only use without an approval endpoint', () => {
+  const pin = { path: 'catalog', commit: 'd'.repeat(40) };
+  expect(parseTaskTemplateCatalog(pin)).toEqual(pin);
+});
+
+it('drops an oversized, failed or idle approval connection before consulting the observer', () => {
+  const request = vi.fn(async () => {});
+  const server = createTemplateApprovalServer(request);
+  const socket = Object.assign(new EventEmitter(), { setTimeout: vi.fn(), destroy: vi.fn() });
+  server.emit('connection', socket);
+  const timeout = socket.setTimeout.mock.calls[0]?.[1] as () => void;
+  timeout();
+  socket.emit('error', new Error('test disconnect'));
+  socket.emit('data', Buffer.alloc(1024 * 1024 + 1));
+  expect(socket.destroy).toHaveBeenCalledTimes(3);
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('re-publishes a catalog without writing over existing version receipts', async () => {
+  const f = await templatedStartFixture();
+  const ledger = join(f.home, 'template-versions/neutral');
+  const template = join(ledger, 'template/api/1.json');
+  const route = join(ledger, 'route/standard/1.json');
+  const previous = [lstatSync(template), lstatSync(route)].map(({ ino, mtimeMs }) => ({
+    ino,
+    mtimeMs,
+  }));
+  publishTaskTemplateCatalog(f.config.registration, f.config.registration.taskTemplates);
+  expect(
+    [lstatSync(template), lstatSync(route)].map(({ ino, mtimeMs }) => ({ ino, mtimeMs })),
+  ).toEqual(previous);
+});
+
+it('rejects authentic consent without a prior publication and a correctly hashed modified result', async () => {
+  const f = await templatedStartFixture();
+  const prepared = await prepareTemplatedLocalTask(f.workspace, f.input, f.config);
+  const preview = await previewPreparedLocalTask(f.workspace, prepared, f.config);
+  const source = f.agree(preview.approvalText!);
+  await expect(
+    f.serveApproval(() => approveTemplatedLocalTask(f.workspace, prepared, f.config, source)),
+  ).rejects.toThrow('task-template-approval-transport');
+  expect(f.rejections).toEqual(['task-template-preview-publication']);
+  const result = JSON.parse(f.store.read(prepared.result).toString()) as Record<string, unknown>;
+  const forged = {
+    ...prepared,
+    result: f.store.publish(Buffer.from(JSON.stringify({ ...result, checks: [] }))),
+  };
+  const files = readdirSync(f.config.registration.artifactRoot);
+  await expect(previewPreparedLocalTask(f.workspace, forged, f.config)).rejects.toThrow(
+    'task-template-result-mismatch',
+  );
+  await expect(startPreparedLocalTask(f.workspace, forged, f.config)).rejects.toThrow(
+    'task-template-result-mismatch',
+  );
+  expect(readdirSync(f.config.registration.artifactRoot)).toEqual(files);
+  expect(existsSync(join(f.home, 'backend-assignments'))).toBe(false);
+  expect(transport.lazy).not.toHaveBeenCalled();
+});
+
+it('requires the pinned registration and route for ordinary v3 assignments', async () => {
+  const f = await templatedStartFixture(false);
+  await expect(prepareTemplatedLocalTask(f.workspace, f.input, f.config)).rejects.toThrow(
+    'task-template-selection-required',
+  );
+  const preparation = f.input.admission.preparation;
+  const route = {
+    address: f.config.address,
+    namespace: f.config.namespace,
+    taskQueue: f.config.taskQueue,
+  };
+  const context = {
+    registration: f.config.registration,
+    authority: { verify: f.verify },
+    preparation,
+  };
+  const assignment = {
+    schemaVersion: 2 as const,
+    projectId: preparation.project.projectId,
+    taskId: preparation.taskId,
+    backend: 'temporal' as const,
+    cardName: 'one.md',
+    origin: digest(card),
+    startAdmission: f.input.startAdmission,
+    route,
+  };
+  await expect(
+    reserveTaskBackendOnHost(
+      f.workspace,
+      { ...assignment, route: { ...route, taskQueue: 'other' } },
+      context,
+    ),
+  ).rejects.toThrow('task-start-route-conflict');
+  const alternateArtifacts = join(f.root, 'different-artifacts');
+  await expect(
+    reserveTaskBackendOnHost(f.workspace, assignment, {
+      ...context,
+      registration: { ...context.registration, artifactRoot: alternateArtifacts },
+    }),
+  ).rejects.toThrow();
+  expect(existsSync(join(f.home, 'backend-assignments'))).toBe(false);
+  transport.start.mockResolvedValueOnce({
+    workflowId: 'aw/task/neutral/one',
+    query: async () => f.input,
+  });
+  await expect(startPreparedLocalTask(f.workspace, f.input, f.config)).resolves.toMatchObject({
+    status: 'accepted',
+  });
+  expect(existsSync(join(f.home, 'backend-bindings/neutral/one.json'))).toBe(true);
+});
+
+it('rejects a non-commit Git pin before preparing a template', async () => {
+  const f = await templatedStartFixture();
+  const value = f.config.registration.taskTemplates;
+  value.commit = '0'.repeat(40);
+  const bytes = Buffer.from(JSON.stringify(f.config));
+  writeFileSync(f.registrationPath, bytes);
+  const policyPath = join(f.home, 'backend-policy.json');
+  const policy = JSON.parse(readFileSync(policyPath, 'utf8')) as {
+    bindings: { registration: Record<string, unknown> }[];
+  };
+  Object.assign(policy.bindings[0]!.registration, { sha256: digest(bytes), bytes: bytes.length });
+  writeFileSync(policyPath, JSON.stringify(policy));
+  await expect(prepareTemplatedLocalTask(f.workspace, f.input, f.config)).rejects.toThrow(
+    'task-template-git-commit',
+  );
+  expect(transport.start).not.toHaveBeenCalled();
+});
+
+it('refuses to reuse a published version with different Git bytes after a registration update', async () => {
+  const f = await templatedStartFixture();
+  const prepared = await prepareTemplatedLocalTask(f.workspace, f.input, f.config);
+  expect(await prepareTemplatedLocalTask(f.workspace, f.input, f.config)).toEqual(prepared);
+  writeFileSync(join(f.workspace, f.templatePath), JSON.stringify({ ...f.definition, checks: [] }));
+  f.git(['add', '--', f.templatePath]);
+  f.git([
+    '-c',
+    'user.name=Template Test',
+    '-c',
+    'user.email=template@example.test',
+    'commit',
+    '-qm',
+    'Change an existing version',
+  ]);
+  f.config.registration.taskTemplates.commit = f.git(['rev-parse', 'HEAD']);
+  const contents = Buffer.from(JSON.stringify(f.config));
+  writeFileSync(f.registrationPath, contents);
+  const path = join(f.home, 'backend-policy.json');
+  const policy = JSON.parse(readFileSync(path, 'utf8')) as {
+    bindings: { registration: Record<string, unknown> }[];
+  };
+  Object.assign(policy.bindings[0]!.registration, {
+    sha256: digest(contents),
+    bytes: contents.length,
+  });
+  writeFileSync(path, JSON.stringify(policy));
+  await expect(prepareTemplatedLocalTask(f.workspace, f.input, f.config)).rejects.toThrow(
+    'task-template-version-redefined',
+  );
+  expect(transport.start).not.toHaveBeenCalled();
+});
+
+it('requires a published version receipt and preserves the primary submission failure on close', async () => {
+  const f = await templatedStartFixture();
+  const prepared = await prepareTemplatedLocalTask(f.workspace, f.input, f.config);
+  const version = join(f.home, 'template-versions/neutral/route/standard/1.json');
+  unlinkSync(version);
+  await expect(previewPreparedLocalTask(f.workspace, prepared, f.config)).rejects.toThrow(
+    'task-template-version-not-published',
+  );
+
+  const ordinary = await preparedStartFixture();
+  transport.start.mockRejectedValueOnce(new Error('primary-submission-failure'));
+  transport.close.mockRejectedValueOnce(new Error('close-failure'));
+  await expect(
+    startPreparedLocalTask(ordinary.workspace, ordinary.input, ordinary.config),
+  ).rejects.toThrow('primary-submission-failure');
+  expect(transport.close).toHaveBeenCalledOnce();
+});
+
+it('leaves no result when the version ledger cannot publish and rereads the registration after native verification', async () => {
+  const f = await templatedStartFixture(true, false);
+  const files = readdirSync(f.config.registration.artifactRoot);
+  const publish = artifactFiles.publishFile;
+  const mock = vi.spyOn(artifactFiles, 'publishFile').mockImplementation((path, bytes) => {
+    if (path.includes('/template-versions/')) throw new Error('catalog-ledger-unavailable');
+    return publish(path, bytes);
+  });
+  expect(() =>
+    publishTaskTemplateCatalog(f.config.registration, f.config.registration.taskTemplates),
+  ).toThrow('catalog-ledger-unavailable');
+  await expect(prepareTemplatedLocalTask(f.workspace, f.input, f.config)).rejects.toThrow(
+    'task-template-version-not-published',
+  );
+  expect(readdirSync(f.config.registration.artifactRoot)).toEqual(files);
+  mock.mockRestore();
+  publishTaskTemplateCatalog(f.config.registration, f.config.registration.taskTemplates);
+
+  const read = onJournalRead(f.transcript, () => writeFileSync(f.registrationPath, '{}'));
+  await expect(
+    prepareTemplatedLocalTask(f.workspace, f.input, f.config, {
+      registrationPath: f.registrationPath,
+    }),
+  ).rejects.toThrow('backend-registration-changed');
+  expect(readdirSync(f.config.registration.artifactRoot)).toEqual(files);
+  read.mockRestore();
+});
+
+describe('task template resolution', () => {
+  const project = {
+    schemaVersion: 1 as const,
+    projectId: 'service',
+    workspaceId: 'main',
+    cardRoot: 'tasks',
+    rules: ['AGENTS.md'],
+    roles: ['analyst', 'tester', 'architect', 'reviewer'].map((id) => ({
+      id,
+      profile: 'roles/' + id + '.md',
+    })),
+    checks: ['validate', 'compat'],
+  };
+  const reference = (name: string, version = 1) => ({ name, version });
+  const output = { name: 'report', kind: 'review', version: 1 };
+  const consumes = (step: string) => ({ step, ...output });
+  const step = (id: string, role: string) => ({
+    id,
+    role,
+    phase: 'planning',
+    task: 'Выполнить ' + id,
+    optional: false,
+    outputs: [output],
+    inputs: [] as ReturnType<typeof consumes>[],
+  });
+  const fixture = () => ({
+    project,
+    availableChecks: ['validate', 'compat'],
+    selection: {
+      template: reference('api'),
+      route: reference('mobile'),
+      assignments: [{ role: 'analyst', task: 'Только мобильный клиент' }],
+      checks: ['compat'],
+      criteria: [{ id: 'legacy', text: 'Поддержать старую версию' }],
+      steps: [{ id: 'extra', enabled: false, reason: 'Карточка меняет только API' }],
+    },
+    template: {
+      schemaVersion: 1,
+      projectId: 'service',
+      ...reference('api'),
+      routes: { default: reference('default'), alternatives: [reference('mobile')] },
+      assignments: [
+        {
+          role: 'analyst',
+          task: 'Все клиенты',
+          allowedTasks: ['Только мобильный клиент'],
+        },
+      ],
+      checks: ['validate'],
+      criteria: [{ id: 'api', text: 'Сохранить совместимость API' }],
+    },
+    route: {
+      schemaVersion: 1,
+      projectId: 'service',
+      ...reference('mobile'),
+      steps: [
+        step('inspect', 'analyst'),
+        step('test', 'tester'),
+        { ...step('review', 'architect'), inputs: [consumes('inspect'), consumes('test')] },
+        { ...step('accept', 'reviewer'), phase: 'acceptance', inputs: [consumes('review')] },
+        { ...step('extra', 'reviewer'), optional: true },
+      ],
+    },
+  });
+
+  it('shows the selected versions, initial and effective values, reasons, and parallel inputs', () => {
+    const mobile = fixture();
+    const resolved = resolveTaskTemplate(mobile);
+    expect(resolved.route).toEqual(reference('mobile'));
+    expect(resolved.assignments).toEqual([
+      {
+        source: 'card',
+        initial: { role: 'analyst', task: 'Все клиенты' },
+        effective: { role: 'analyst', task: 'Только мобильный клиент' },
+      },
+    ]);
+    expect(resolved.checks.map((row) => [row.source, row.initial, row.effective])).toEqual([
+      ['template', 'validate', 'validate'],
+      ['card', null, 'compat'],
+    ]);
+    expect(resolved.criteria.at(-1)).toEqual({
+      source: 'card',
+      initial: null,
+      effective: { id: 'legacy', text: 'Поддержать старую версию' },
+    });
+    expect(resolved.steps.map(({ id, profile }) => [id, profile])).toEqual([
+      ['inspect', 'roles/analyst.md'],
+      ['test', 'roles/tester.md'],
+      ['review', 'roles/architect.md'],
+      ['accept', 'roles/reviewer.md'],
+    ]);
+    expect(resolved.steps[2]?.inputs).toEqual([consumes('inspect'), consumes('test')]);
+    expect(resolved.choices).toEqual([
+      {
+        source: 'card',
+        initial: true,
+        id: 'extra',
+        enabled: false,
+        reason: 'Карточка меняет только API',
+        affectedSteps: [],
+      },
+    ]);
+    const desktop = fixture();
+    const ordinary = resolveTaskTemplate({
+      ...desktop,
+      selection: { ...desktop.selection, route: reference('default'), assignments: [], steps: [] },
+      route: { ...desktop.route, name: 'default' },
+    });
+    expect(ordinary.template).toEqual(resolved.template);
+    expect(ordinary.route).toEqual(reference('default'));
+    expect(ordinary.assignments[0]?.effective.task).toBe('Все клиенты');
+    expect(ordinary.steps.map(({ id }) => id)).toContain('extra');
+  });
+
+  it('shows which other steps are affected by excluding optional work', () => {
+    const value = fixture();
+    value.route.steps.push({
+      ...step('extra-consumer', 'reviewer'),
+      optional: true,
+      inputs: [consumes('extra')],
+    });
+    value.selection.steps.push({
+      id: 'extra-consumer',
+      enabled: false,
+      reason: 'Дополнительный отчёт не нужен',
+    });
+    expect(resolveTaskTemplate(value).choices[0]?.affectedSteps).toEqual(['extra-consumer']);
+  });
+
+  it.each([
+    [
+      'version',
+      (f: ReturnType<typeof fixture>) => {
+        f.selection.template.version = 2;
+      },
+    ],
+    [
+      'route-not-allowed',
+      (f: ReturnType<typeof fixture>) => {
+        f.selection.route.name = 'unknown';
+      },
+    ],
+    [
+      'assignment-not-allowed',
+      (f: ReturnType<typeof fixture>) => {
+        f.selection.assignments[0]!.task = 'Удалить проверку';
+      },
+    ],
+    [
+      'check-not-allowed',
+      (f: ReturnType<typeof fixture>) => {
+        f.availableChecks.pop();
+      },
+    ],
+    [
+      'criterion-conflict',
+      (f: ReturnType<typeof fixture>) => {
+        f.selection.criteria[0]!.id = 'api';
+      },
+    ],
+    [
+      'unknown-role',
+      (f: ReturnType<typeof fixture>) => {
+        f.route.steps[0]!.role = 'foreign';
+      },
+    ],
+    [
+      'required-step',
+      (f: ReturnType<typeof fixture>) => {
+        f.selection.steps[0]!.id = 'inspect';
+      },
+    ],
+    [
+      'phase-order',
+      (f: ReturnType<typeof fixture>) => {
+        f.route.steps[3]!.inputs = [];
+        f.route.steps[0]!.inputs = [consumes('accept')];
+      },
+    ],
+    [
+      'cycle',
+      (f: ReturnType<typeof fixture>) => {
+        f.route.steps[0]!.inputs = [consumes('review')];
+      },
+    ],
+    [
+      'input-output',
+      (f: ReturnType<typeof fixture>) => {
+        f.route.steps[2]!.inputs[0]!.version = 2;
+      },
+    ],
+    [
+      'input-producer',
+      (f: ReturnType<typeof fixture>) => {
+        f.route.steps[2]!.inputs[0]!.step = 'missing';
+      },
+    ],
+    [
+      'input-producer',
+      (f: ReturnType<typeof fixture>) => {
+        f.route.steps[2]!.inputs.push(consumes('extra'));
+      },
+    ],
+  ] as const)('rejects %s', (error, corrupt) => {
+    const value = fixture();
+    corrupt(value);
+    expect(() => resolveTaskTemplate(value)).toThrow('task-template-' + error);
+  });
 });

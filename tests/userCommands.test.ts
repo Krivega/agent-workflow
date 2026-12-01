@@ -1,9 +1,11 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { digest } from '../src/adapters/artifacts/files.js';
 import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { declareBackendFixture } from './backendPolicyFixture.js';
 import { readdir } from 'node:fs/promises';
-import { reserveTaskBackend } from '../src/adapters/project/taskBackend.js';
-import { dirname, resolve } from 'node:path';
+import { taskBackendHome } from '../src/adapters/project/taskBackend.js';
+import { dirname, resolve, join } from 'node:path';
 import { NativeUserCommands, userCommandNotice } from '../adapters/codex/userCommands.js';
 import { localFixture } from './localFixtures.js';
 import { contentHash } from '../adapters/project/projectFiles.js';
@@ -43,14 +45,19 @@ it('requires the existing Legacy assignment before issuing a native user command
   const before = await readdir(external);
   await expect(commands.issue(request)).rejects.toThrow('backend-assignment-required');
   expect(await readdir(external)).toEqual(before);
-  reserveTaskBackend(f.root, {
-    schemaVersion: 1,
-    projectId: 'project',
-    taskId: 'task',
-    backend: 'legacy',
-    cardName: 'task.md',
-    origin: 'a'.repeat(64),
-  });
+  {
+    const assignment = {
+      schemaVersion: 1,
+      projectId: 'project',
+      taskId: 'task',
+      backend: 'legacy',
+      cardName: 'task.md',
+      origin: digest(await readFile(resolve(f.root, f.card.locator))),
+    };
+    const directory = join(taskBackendHome(f.root), 'backend-assignments', assignment.projectId);
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, assignment.taskId + '.json'), JSON.stringify(assignment));
+  }
   expect(typeof (await commands.issue(request)).user_command).toBe('string');
 });
 async function save() {

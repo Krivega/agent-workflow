@@ -1,4 +1,8 @@
-import { requireClientTaskBackend } from './taskBackend.js';
+import {
+  requireClientTaskBackend,
+  startOnTaskBackend,
+  withTaskBackendHandle,
+} from './taskBackend.js';
 import type { Client } from '@temporalio/client';
 import { WorkflowIdConflictPolicy, WorkflowIdReusePolicy } from '@temporalio/common';
 import type { ReaderInput } from '../contracts/reader.js';
@@ -19,8 +23,10 @@ export function makeReaderCommand(value: Omit<ReaderCommand, 'hash'>): ReaderCom
 }
 export async function startControlledReader(client: Client, value: unknown, taskQueue: string) {
   const input = parseReaderInput(value);
-  requireClientTaskBackend(client, input.preparation);
-  const handle = await client.workflow.start<typeof ControlledReaderWorkflow>(
+  requireClientTaskBackend(client, input.preparation, taskQueue, 'ControlledReaderWorkflow');
+  const handle = await startOnTaskBackend<typeof ControlledReaderWorkflow>(
+    client,
+    input.preparation,
     'ControlledReaderWorkflow',
     {
       args: [input],
@@ -44,12 +50,9 @@ export async function controlReader(
     command.target.workflowId === workflowId && digest(readerCommandText(command)) === command.hash,
     'reader-command-hash-invalid',
   );
-  requireClientTaskBackend(client, command.target);
-  const ack = await client.workflow
-    .getHandle(workflowId)
-    .executeUpdate<ReaderCommandAck, [ReaderCommand]>('readerControl', {
-      args: [command],
-    });
+  const ack = await withTaskBackendHandle(client, command.target, (handle) =>
+    handle.executeUpdate<ReaderCommandAck, [ReaderCommand]>('readerControl', { args: [command] }),
+  );
   requireContract(
     ack.commandId === command.commandId &&
       ack.hash === command.hash &&

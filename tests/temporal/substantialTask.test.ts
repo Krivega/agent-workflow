@@ -1,12 +1,5 @@
 import { basename, join } from 'node:path';
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  writeFileSync,
-} from 'node:fs';
+import { chmodSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { substantialTaskFixture } from './substantialTaskFixture.js';
 import { localTaskFixture } from './localTaskFixture.js';
@@ -24,9 +17,9 @@ import * as substantial from '../../src/activities/substantialTask.js';
 import { digest } from '../../src/adapters/artifacts/files.js';
 import { prepareTaskStartAdmission } from '../../src/adapters/project/taskStartAdmission.js';
 import { buildPreparedTaskPreview } from '../../src/client/taskStartPreview.js';
-import { reserveTaskBackend, taskBackendHome } from '../../src/adapters/project/taskBackend.js';
+import { reserveTaskBackendOnHost as reserveTaskBackend } from '../../src/adapters/project/taskBackend.js';
 import { localTaskActivities } from '../../src/activities/localTask.js';
-import { declareBackendFixture } from '../backendPolicyFixture.js';
+import { pinBackendFixture } from '../backendPolicyFixture.js';
 import type { HumanManagedTaskInput } from '../../src/contracts/localTask.js';
 import type { ArtifactRef } from '../../src/contracts/preparation.js';
 import type { SubstantialCriterionCheck } from '../../src/contracts/substantialTask.js';
@@ -264,16 +257,12 @@ describe('prepared task preview', () => {
       if (baselineFails) f.registration.commands.smoke.args[1] = 'missing.cjs';
       const { stages, effects } = f.preview().summary;
       const { preparation } = f.input.admission;
-      declareBackendFixture(f.workspace);
-      const home = taskBackendHome(f.workspace);
-      mkdirSync(home, { recursive: true });
-      writeFileSync(
-        join(home, 'backend-policy.json'),
-        JSON.stringify({
-          schemaVersion: 2,
-          newTasks: 'temporal',
-          startAdmission: 'task-start-admission/1',
-        }),
+      const route = { address: '127.0.0.1:7233', namespace: 'default', taskQueue: 'substantial' };
+      pinBackendFixture(
+        f.workspace,
+        join(f.root, 'backend-registration.json'),
+        { schemaVersion: 1, ...route, registration: f.registration },
+        preparation,
       );
       await reserveTaskBackend(
         f.workspace,
@@ -285,6 +274,7 @@ describe('prepared task preview', () => {
           cardName: basename(preparation.card),
           origin: f.admitted.admission.card.sha256,
           startAdmission: f.admitted.ref,
+          route,
         },
         { registration: f.registration, authority: f.startAuthority, preparation },
       );

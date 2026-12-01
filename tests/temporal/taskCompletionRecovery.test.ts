@@ -33,7 +33,7 @@ import { localTaskFixture } from './localTaskFixture.js';
 import { localTaskActivities } from '../../src/activities/localTask.js';
 import * as taskGates from '../../src/adapters/project/taskGate.js';
 import { taskFiles } from '../../src/adapters/project/taskFiles.js';
-import { taskBackendHome, reserveTaskBackend } from '../../src/adapters/project/taskBackend.js';
+import { taskBackendHome } from '../../src/adapters/project/taskBackend.js';
 import { declareBackendFixture } from '../backendPolicyFixture.js';
 import { recoverReaderHost } from '../../src/worker/readerRecovery.js';
 import * as taskRecovery from '../../src/worker/taskRecovery.js';
@@ -553,16 +553,25 @@ describe(
         join(home, 'backend-policy.json'),
         Buffer.from(JSON.stringify({ schemaVersion: 1, newTasks: 'temporal' })),
       );
-      reserveTaskBackend(ordinary.workspace, {
-        schemaVersion: 1,
-        projectId: project.projectId,
-        taskId: input.admission.preparation.taskId,
-        backend: 'temporal',
-        cardName: basename(input.admission.preparation.card),
-        origin: files.digest(
-          readFileSync(join(ordinary.workspace, input.admission.preparation.card)),
-        ),
-      });
+      {
+        const assignment = {
+          schemaVersion: 1,
+          projectId: project.projectId,
+          taskId: input.admission.preparation.taskId,
+          backend: 'temporal',
+          cardName: basename(input.admission.preparation.card),
+          origin: files.digest(
+            readFileSync(join(ordinary.workspace, input.admission.preparation.card)),
+          ),
+        };
+        const directory = join(
+          taskBackendHome(ordinary.workspace),
+          'backend-assignments',
+          assignment.projectId,
+        );
+        mkdirSync(directory, { recursive: true });
+        writeFileSync(join(directory, assignment.taskId + '.json'), JSON.stringify(assignment));
+      }
       files.privateDirectory(join(f.former.root, files.digest(project.projectId), 'permissions'));
       const owner = permission.taskHostPermissionOwner(
         f.former.root,

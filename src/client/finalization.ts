@@ -1,4 +1,8 @@
-import { requireClientTaskBackend } from './taskBackend.js';
+import {
+  replayTaskBackendStart,
+  requireClientTaskBackend,
+  startOnTaskBackend,
+} from './taskBackend.js';
 import type { Client } from '@temporalio/client';
 import { WorkflowIdConflictPolicy, WorkflowIdReusePolicy } from '@temporalio/common';
 import type { ArchiveCommand } from '../contracts/readerControl.js';
@@ -19,14 +23,28 @@ export async function startFinalization(client: Client, value: unknown, taskQueu
     digest(readerCommandText(input.command)) === input.command.hash,
     'archive-command-hash-invalid',
   );
-  requireClientTaskBackend(client, input.preparation);
-  const handle = await client.workflow.start<typeof FinalizationWorkflow>('FinalizationWorkflow', {
-    args: [input],
-    taskQueue,
-    workflowId: finalizationKey(input),
-    workflowIdConflictPolicy: WorkflowIdConflictPolicy.USE_EXISTING,
-    workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
-  });
+  const workflowId = finalizationKey(input);
+  const original = await replayTaskBackendStart<typeof FinalizationWorkflow>(
+    client,
+    input.preparation,
+    workflowId,
+    'FinalizationWorkflow',
+    [input],
+  );
+  if (original !== undefined) return original;
+  requireClientTaskBackend(client, input.preparation, taskQueue, 'FinalizationWorkflow');
+  const handle = await startOnTaskBackend<typeof FinalizationWorkflow>(
+    client,
+    input.preparation,
+    'FinalizationWorkflow',
+    {
+      args: [input],
+      taskQueue,
+      workflowId,
+      workflowIdConflictPolicy: WorkflowIdConflictPolicy.USE_EXISTING,
+      workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
+    },
+  );
   requireContract(
     JSON.stringify(
       parseFinalization(await handle.query<FinalizationInput>('finalizationInput')),

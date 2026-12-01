@@ -1,5 +1,8 @@
 import { execFileSync } from 'node:child_process';
+import * as child from 'node:child_process';
+import * as fs from 'node:fs';
 import {
+  chmodSync,
   existsSync,
   linkSync,
   mkdirSync,
@@ -19,17 +22,70 @@ import { declareBackendFixture } from '../backendPolicyFixture.js';
 import * as files from '../../src/adapters/artifacts/files.js';
 import {
   listTemporalTaskIds,
+  prepareBackendInventory,
+  privateBackendFileOwner,
   requireLegacyCardBackend,
   requireTaskBackend,
-  reserveTaskBackend,
+  requireTaskBackendBinding,
+  reserveTaskBackendOnHost as reserveTaskBackend,
+  reserveTaskBackend as reserveByPolicy,
   refuseUnroutedBackendConsumer,
   taskBackendHome,
   taskBackendGuard,
   taskBackendPolicy,
   type TaskBackendAssignment,
+  type TaskBackendAssignmentV2,
 } from '../../src/adapters/project/taskBackend.js';
+import type { TaskStartAdmissionContext } from '../../src/contracts/taskStartAdmission.js';
+import { reserveThroughTaskDispatch } from '../../src/adapters/project/taskDispatchTransport.js';
 
+vi.mock('node:fs', { spy: true });
+vi.mock('node:child_process', { spy: true });
+const realFs = await vi.importActual<typeof fs>('node:fs');
+const realChild = await vi.importActual<typeof child>('node:child_process');
 const roots: string[] = [];
+it('accepts a group-read policy only below root-owned non-writable parents', () => {
+  expect(privateBackendFileOwner('/sealed-policy.json', { uid: 0, mode: 0o440 })).toBe(true);
+  expect(privateBackendFileOwner('/usr/share/sealed-policy.json', { uid: 0, mode: 0o440 })).toBe(
+    true,
+  );
+  expect(privateBackendFileOwner('/sealed-policy.json', { uid: 0, mode: 0o460 })).toBe(false);
+  const writable = realpathSync(mkdtempSync(join(tmpdir(), 'aw-policy-parent-')));
+  roots.push(writable);
+  chmodSync(writable, 0o770);
+  expect(
+    privateBackendFileOwner(join(writable, 'sealed-policy.json'), { uid: 0, mode: 0o440 }),
+  ).toBe(false);
+});
+it('creates an inventory with group-read access under a protected shared home', () => {
+  const { root } = fixture();
+  const home = join(root, 'shared');
+  const parent = join(home, 'backend-starts');
+  const project = join(parent, 'project');
+  const templateInventory = join(home, 'template-versions');
+  mkdirSync(parent, { recursive: true, mode: 0o750 });
+  chmodSync(home, 0o3770);
+  const realStat = realFs.lstatSync;
+  const protectedPaths = new Set([home, parent, project, templateInventory]);
+  const stat = vi.spyOn(fs, 'lstatSync').mockImplementation(((
+    path: fs.PathLike,
+    ...args: unknown[]
+  ) => {
+    const observed = Reflect.apply(realStat, fs, [path, ...args]) as fs.Stats | undefined;
+    if (observed && protectedPaths.has(String(path))) observed.uid = 0;
+    return observed;
+  }) as typeof fs.lstatSync);
+  try {
+    expect(prepareBackendInventory(home, templateInventory)).toBe(0o640);
+    expect(prepareBackendInventory(home, project)).toBe(0o640);
+    expect(prepareBackendInventory(home, project)).toBe(0o640);
+    expect(realStat(project).mode & 0o777).toBe(0o750);
+    chmodSync(parent, 0o770);
+    expect(() => prepareBackendInventory(home, project)).toThrow('backend-inventory-protection');
+  } finally {
+    stat.mockRestore();
+  }
+});
 afterEach(() => {
   vi.restoreAllMocks();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -47,24 +103,164 @@ function fixture() {
       JSON.stringify({ schemaVersion: 1, newTasks }),
     );
   }
+  const card = 'tasks/one.md';
+  const alternate = 'tasks/two.md';
+  mkdirSync(join(root, 'tasks'));
+  writeFileSync(join(root, card), 'Initial card');
+  writeFileSync(join(root, alternate), 'Alternate card');
+  writeFileSync(join(root, 'tasks/renamed.md'), 'Initial card');
   const row: TaskBackendAssignment = {
     schemaVersion: 1,
     projectId: 'project',
     taskId: 'task',
     backend: 'legacy',
     cardName: 'one.md',
-    origin: 'a'.repeat(64),
+    origin: files.digest('Initial card'),
   };
-  return { root, home, row, policy, path: join(home, 'backend-assignments/project/task.json') };
+  function registration(projectId: string) {
+    return {
+      registration: {
+        workspaceRoot: root,
+        project: {
+          schemaVersion: 1,
+          projectId,
+          workspaceId: 'main',
+          rules: ['rules.md'],
+          cardRoot: 'tasks',
+          roles: [{ id: 'reviewer', profile: 'reviewer.md' }],
+          checks: ['validate'],
+        },
+      },
+    };
+  }
+  function qualify(
+    targets = [{ projectId: row.projectId, taskId: row.taskId, card }],
+    endpoint?: object,
+  ) {
+    policy();
+    const directory = realpathSync(mkdtempSync(join(tmpdir(), 'aw-backend-pin-')));
+    roots.push(directory);
+    const bindings = targets.map((target) => {
+      const current = registration(target.projectId);
+      const contents = Buffer.from(
+        JSON.stringify({
+          ...current,
+          registration: {
+            ...current.registration,
+            ...(endpoint === undefined ? {} : { taskDispatch: endpoint }),
+          },
+        }),
+      );
+      const path = join(directory, target.projectId + '.json');
+      writeFileSync(path, contents, { mode: 0o600 });
+      return {
+        ...target,
+        workspaceId: 'main',
+        workspaceRoot: root,
+        registration: { path, sha256: files.digest(contents), bytes: contents.length },
+      };
+    });
+    const declaration = join(home, 'backend-policy.json');
+    writeFileSync(
+      declaration,
+      JSON.stringify({
+        schemaVersion: 3,
+        newTasks: 'temporal',
+        bindings,
+      }),
+    );
+    chmodSync(declaration, 0o600);
+  }
+  return {
+    root,
+    home,
+    row,
+    policy,
+    qualify,
+    registration,
+    card,
+    alternate,
+    path: join(home, 'backend-assignments/project/task.json'),
+  };
 }
+it('uses the pinned synchronous reservation bridge and retains original v1 bytes', () => {
+  const f = fixture();
+  const endpoint = {
+    url: 'https://localhost:7443/',
+    ca: '/private/fixture/ca',
+    cert: '/private/fixture/cert',
+    key: '/private/fixture/key',
+    serverFingerprint: 'a'.repeat(64),
+  };
+  const value = { ...f.row, backend: 'temporal' as const };
+  f.qualify(undefined, endpoint);
+  const realExec = realChild.execFileSync;
+  const exec = vi.spyOn(child, 'execFileSync').mockImplementation(((
+    binary: string,
+    ...args: unknown[]
+  ) => {
+    if (binary !== process.execPath)
+      return Reflect.apply(realExec, child, [binary, ...args]) as Buffer;
+    return JSON.stringify({ receipt: value });
+  }) as typeof child.execFileSync);
+  try {
+    expect(reserveByPolicy(f.root, value, { card: f.card })).toEqual(value);
+    expect(exec).toHaveBeenCalledWith(
+      process.execPath,
+      expect.arrayContaining(['--eval']),
+      expect.objectContaining({
+        input: JSON.stringify({ endpoint, value: { card: f.card, assignment: value } }),
+      }),
+    );
+    expect(existsSync(f.path)).toBe(false);
+    reserveTaskBackend(f.root, value, { card: f.card });
+    expect(reserveByPolicy(f.root, value)).toEqual(value);
+    expect(() => reserveByPolicy(f.root, { ...value, origin: '0'.repeat(64) })).toThrow(
+      'backend-assignment-conflict',
+    );
+    exec.mockReturnValueOnce(JSON.stringify({ error: 'task-dispatch-not-authorized' }));
+    expect(() => reserveThroughTaskDispatch(endpoint, {})).toThrow('task-dispatch-not-authorized');
+    exec.mockImplementationOnce(() => {
+      throw new Error('bridge interrupted');
+    });
+    expect(() => reserveThroughTaskDispatch(endpoint, {})).toThrow(
+      'task-dispatch-reservation-unknown',
+    );
+  } finally {
+    exec.mockRestore();
+  }
+});
+
+it('refuses a first bound reservation when its trusted registration has no sender', () => {
+  const f = fixture();
+  f.qualify();
+  const v1 = { ...f.row, backend: 'temporal' as const };
+  const v2: TaskBackendAssignmentV2 = {
+    ...v1,
+    schemaVersion: 2,
+    startAdmission: { sha256: 'a'.repeat(64), bytes: 1 },
+  };
+  expect(() => reserveByPolicy(f.root, v1, { card: f.card })).toThrow(
+    'task-dispatch-not-configured',
+  );
+  const preparation = { card: f.card } as TaskStartAdmissionContext['preparation'];
+  const context = {
+    preparation,
+    registration: { workspaceRoot: f.root },
+  } as TaskStartAdmissionContext;
+  expect(() => reserveByPolicy(f.root, v2, context)).toThrow('task-dispatch-not-configured');
+  mkdirSync(dirname(f.path), { recursive: true });
+  writeFileSync(f.path, JSON.stringify(v2));
+  expect(() => reserveByPolicy(f.root, v2, context)).toThrow('task-start-policy-required');
+});
 describe('immutable task backend assignment', () => {
   it('lists canonical Temporal assignments only for the registered project and route', () => {
     const f = fixture();
-    f.policy();
+    f.qualify();
     const route = { address: 'localhost:7233', namespace: 'default', taskQueue: 'tasks' };
     const list = () => listTemporalTaskIds(f.root, 'project', route);
     expect(list()).toEqual([]);
-    reserveTaskBackend(f.root, f.row);
+    reserveTaskBackend(f.root, f.row, { card: f.card });
     expect(list()).toEqual([]);
     const row = {
       schemaVersion: 2,
@@ -112,8 +308,8 @@ describe('immutable task backend assignment', () => {
   });
   it('never falls back after observing activation, including a required restart after losing both declarations', () => {
     const f = fixture();
-    f.policy();
-    reserveTaskBackend(f.root, f.row);
+    f.qualify();
+    reserveTaskBackend(f.root, f.row, { card: f.card });
     const guard = taskBackendGuard(f.root);
     expect(guard.require('project', 'task', 'legacy', 'legacy')).toEqual(f.row);
     rmSync(f.home, { recursive: true });
@@ -171,8 +367,8 @@ describe('immutable task backend assignment', () => {
   });
   it('never reclassifies an inventoried old task after changing the new-task default', () => {
     const f = fixture();
-    reserveTaskBackend(f.root, f.row);
-    f.policy();
+    f.qualify();
+    reserveTaskBackend(f.root, f.row, { card: f.card });
     const bytes = readFileSync(f.path);
     expect(
       requireTaskBackend(f.root, 'project', 'task', 'legacy', 'legacy', 'verifying/one.md'),
@@ -205,7 +401,8 @@ describe('immutable task backend assignment', () => {
   });
   it('does not interpret a lost policy as permission to switch an assigned task', () => {
     const f = fixture();
-    reserveTaskBackend(f.root, f.row);
+    mkdirSync(dirname(f.path), { recursive: true });
+    writeFileSync(f.path, JSON.stringify(f.row));
     expect(() => taskBackendPolicy(f.root)).toThrow('backend-policy-required');
   });
   it.each([
@@ -230,13 +427,24 @@ describe('immutable task backend assignment', () => {
   });
   it('rejects the same card or original source copied under another task ID', () => {
     const f = fixture();
-    reserveTaskBackend(f.root, f.row);
-    f.policy();
-    expect(() => reserveTaskBackend(f.root, { ...f.row, taskId: 'clone' })).toThrow(
-      'backend-task-alias',
-    );
+    f.qualify([
+      { projectId: 'project', taskId: 'task', card: f.card },
+      { projectId: 'project', taskId: 'clone', card: f.card },
+    ]);
+    reserveTaskBackend(f.root, f.row, { card: f.card });
     expect(() =>
-      reserveTaskBackend(f.root, { ...f.row, taskId: 'clone', cardName: 'renamed.md' }),
+      reserveTaskBackend(f.root, { ...f.row, taskId: 'clone' }, { card: f.card }),
+    ).toThrow('backend-task-alias');
+    f.qualify([
+      { projectId: 'project', taskId: 'task', card: f.card },
+      { projectId: 'project', taskId: 'clone', card: 'tasks/renamed.md' },
+    ]);
+    expect(() =>
+      reserveTaskBackend(
+        f.root,
+        { ...f.row, taskId: 'clone', cardName: 'renamed.md' },
+        { card: 'tasks/renamed.md' },
+      ),
     ).toThrow('backend-task-alias');
     expect(existsSync(join(f.home, 'backend-assignments/project/assignment-lock'))).toBe(false);
     expect(() =>
@@ -245,17 +453,21 @@ describe('immutable task backend assignment', () => {
   });
   it('allows distinct new tasks and preserves project isolation', () => {
     const f = fixture();
-    reserveTaskBackend(f.root, f.row);
-    f.policy();
+    f.qualify([
+      { projectId: 'project', taskId: 'task', card: f.card },
+      { projectId: 'project', taskId: 'two', card: f.alternate },
+      { projectId: 'other', taskId: 'task', card: f.card },
+    ]);
+    reserveTaskBackend(f.root, f.row, { card: f.card });
     const other = {
       ...f.row,
       taskId: 'two',
       backend: 'temporal' as const,
       cardName: 'two.md',
-      origin: 'b'.repeat(64),
+      origin: files.digest('Alternate card'),
     };
-    reserveTaskBackend(f.root, other);
-    reserveTaskBackend(f.root, { ...f.row, projectId: 'other' });
+    reserveTaskBackend(f.root, other, { card: f.alternate });
+    reserveTaskBackend(f.root, { ...f.row, projectId: 'other' }, { card: f.card });
     expect(requireTaskBackend(f.root, 'project', 'two', 'temporal', 'worker')).toEqual(other);
     expect(() => requireLegacyCardBackend(f.root, 'project', 'one.md')).not.toThrow();
     expect(() => requireLegacyCardBackend(f.root, 'project', 'missing.md')).toThrow(
@@ -267,11 +479,12 @@ describe('immutable task backend assignment', () => {
   });
   it('retains unknown publication locks and rejects malformed assignments', () => {
     const f = fixture();
+    f.qualify();
     const directory = join(f.home, 'backend-assignments/project');
     mkdirSync(directory, { recursive: true });
     const lock = join(directory, 'assignment-lock');
     mkdirSync(lock);
-    expect(() => reserveTaskBackend(f.root, f.row)).toThrow('EEXIST');
+    expect(() => reserveTaskBackend(f.root, f.row, { card: f.card })).toThrow('EEXIST');
     expect(existsSync(lock)).toBe(true);
     rmSync(lock, { recursive: true });
     expect(() => reserveTaskBackend(f.root, { ...f.row, origin: 'unknown' })).toThrow(
@@ -286,8 +499,12 @@ describe('immutable task backend assignment', () => {
   });
   it('refuses corrupt, linked and misplaced records', () => {
     const f = fixture();
-    reserveTaskBackend(f.root, f.row);
-    f.policy();
+    f.qualify([
+      { projectId: 'project', taskId: 'task', card: f.card },
+      { projectId: 'project', taskId: 'two', card: f.alternate },
+      { projectId: 'other', taskId: 'task', card: f.card },
+    ]);
+    reserveTaskBackend(f.root, f.row, { card: f.card });
     writeFileSync(f.path, JSON.stringify(f.row, null, 2));
     expect(() => requireTaskBackend(f.root, 'project', 'task', 'legacy', 'legacy')).toThrow(
       'backend-assignment-noncanonical',
@@ -300,12 +517,16 @@ describe('immutable task backend assignment', () => {
     unlinkSync(join(f.home, 'linked'));
     writeFileSync(f.path, JSON.stringify({ ...f.row, projectId: 'foreign' }));
     expect(() =>
-      reserveTaskBackend(f.root, {
-        ...f.row,
-        taskId: 'two',
-        cardName: 'two.md',
-        origin: 'b'.repeat(64),
-      }),
+      reserveTaskBackend(
+        f.root,
+        {
+          ...f.row,
+          taskId: 'two',
+          cardName: 'two.md',
+          origin: files.digest('Alternate card'),
+        },
+        { card: f.alternate },
+      ),
     ).toThrow('backend-assignment-location');
     expect(() => requireTaskBackend(f.root, 'project', 'task', 'legacy', 'legacy')).toThrow(
       'backend-route-conflict',
@@ -313,21 +534,25 @@ describe('immutable task backend assignment', () => {
   });
   it('does not publish success after storage failure and releases only its own lock', () => {
     const f = fixture();
-    vi.spyOn(files, 'publishFile').mockImplementation(() => {
-      throw Object.assign(new Error('full'), { code: 'ENOSPC' });
+    f.qualify();
+    const publish = files.publishFile;
+    vi.spyOn(files, 'publishFile').mockImplementation((path, bytes) => {
+      if (path === f.path) throw Object.assign(new Error('full'), { code: 'ENOSPC' });
+      publish(path, bytes);
     });
-    expect(() => reserveTaskBackend(f.root, f.row)).toThrow('full');
+    expect(() => reserveTaskBackend(f.root, f.row, { card: f.card })).toThrow('full');
     expect(existsSync(f.path)).toBe(false);
     expect(existsSync(join(f.home, 'backend-assignments/project/assignment-lock'))).toBe(false);
   });
   it('reconciles an exact publication whose completion was lost', () => {
     const f = fixture();
+    f.qualify();
     const publish = files.publishFile;
     vi.spyOn(files, 'publishFile').mockImplementation((path, bytes) => {
       publish(path, bytes);
       throw Object.assign(new Error('already published'), { code: 'EEXIST' });
     });
-    expect(reserveTaskBackend(f.root, f.row)).toEqual(f.row);
+    expect(reserveTaskBackend(f.root, f.row, { card: f.card })).toEqual(f.row);
   });
   it('rejects inherited Git redirection and does not hide discovery failures', () => {
     const f = fixture(),
@@ -369,16 +594,127 @@ describe('immutable task backend assignment', () => {
   });
   it('does not confirm publication or remove a foreign lock after directory replacement', () => {
     const f = fixture();
+    f.qualify();
     const publish = files.publishFile;
     const directory = join(f.home, 'backend-assignments/project');
     vi.spyOn(files, 'publishFile').mockImplementation((path, bytes) => {
       publish(path, bytes);
+      if (path !== f.path) return;
       renameSync(directory, directory + '-old');
       mkdirSync(directory);
       writeFileSync(path, bytes);
       mkdirSync(join(directory, 'assignment-lock'));
     });
-    expect(() => reserveTaskBackend(f.root, f.row)).toThrow('backend-root-changed');
+    expect(() => reserveTaskBackend(f.root, f.row, { card: f.card })).toThrow(
+      'backend-root-changed',
+    );
     expect(existsSync(join(directory, 'assignment-lock'))).toBe(true);
+  });
+});
+
+describe('card-backed v1 reservations', () => {
+  it('requires a real card for a new record and returns historical bytes without a new context', () => {
+    const f = fixture();
+    expect(() => reserveTaskBackend(f.root, f.row, { card: f.card })).toThrow(
+      'backend-policy-required',
+    );
+    f.policy();
+    expect(() => reserveTaskBackend(f.root, f.row, { card: f.card })).toThrow(
+      'backend-registration-binding',
+    );
+    f.qualify([
+      { projectId: 'project', taskId: 'task', card: f.card },
+      { projectId: 'project', taskId: 'new-task', card: f.card },
+    ]);
+    expect(() => reserveTaskBackend(f.root, f.row)).toThrow('backend-card-context-required');
+    expect(() =>
+      reserveTaskBackend(f.root, { ...f.row, origin: files.digest('wrong') }, { card: f.card }),
+    ).toThrow('backend-card-conflict');
+    expect(existsSync(f.path)).toBe(false);
+    const created = reserveTaskBackend(f.root, f.row, { card: f.card });
+    const bytes = readFileSync(f.path);
+    unlinkSync(join(f.root, f.card));
+    expect(() =>
+      reserveTaskBackend(f.root, { ...f.row, taskId: 'new-task' }, { card: f.card }),
+    ).toThrow(/ENOENT/u);
+    f.policy('blocked');
+    expect(reserveTaskBackend(f.root, f.row)).toEqual(created);
+    expect(readFileSync(f.path)).toEqual(bytes);
+  });
+
+  it('checks the full binding rather than the basename and preserves the assignment under policy change', () => {
+    const f = fixture();
+    f.policy();
+    const directory = realpathSync(mkdtempSync(join(tmpdir(), 'aw-backend-pin-')));
+    roots.push(directory);
+    const config = f.registration(f.row.projectId);
+    const bytes = Buffer.from(JSON.stringify(config));
+    const registration = join(directory, 'registration.json');
+    writeFileSync(registration, bytes, { mode: 0o600 });
+    const binding = {
+      workspaceRoot: f.root,
+      workspaceId: 'main',
+      projectId: f.row.projectId,
+      taskId: f.row.taskId,
+      card: f.card,
+      registration: { path: registration, sha256: files.digest(bytes), bytes: bytes.length },
+    };
+    const policy = join(f.home, 'backend-policy.json');
+    const writePolicy = (bindings = [binding]) => {
+      writeFileSync(policy, JSON.stringify({ schemaVersion: 3, newTasks: 'temporal', bindings }));
+      chmodSync(policy, 0o600);
+    };
+    writePolicy([binding, binding]);
+    expect(() => taskBackendPolicy(f.root)).toThrow('backend-binding-duplicate');
+    writePolicy();
+    mkdirSync(join(f.root, 'other'));
+    const substituted = 'other/one.md';
+    writeFileSync(join(f.root, substituted), readFileSync(join(f.root, f.card)));
+    expect(() => reserveTaskBackend(f.root, f.row, { card: substituted })).toThrow(
+      'backend-registration-binding',
+    );
+    expect(existsSync(f.path)).toBe(false);
+    writePolicy([{ ...binding, card: substituted }]);
+    expect(() => reserveTaskBackend(f.root, f.row, { card: substituted })).toThrow(
+      'card-outside-root',
+    );
+    expect(existsSync(f.path)).toBe(false);
+    writePolicy();
+    const publish = files.publishFile;
+    const hook = vi.spyOn(files, 'publishFile');
+    hook.mockImplementationOnce(() => {
+      throw new Error('binding storage unavailable');
+    });
+    expect(() => reserveTaskBackend(f.root, f.row, { card: f.card })).toThrow(
+      'binding storage unavailable',
+    );
+    expect(existsSync(f.path)).toBe(false);
+    hook.mockImplementationOnce((file, bytes) => {
+      publish(file, bytes);
+      throw Object.assign(new Error('binding already published'), { code: 'EEXIST' });
+    });
+    expect(reserveTaskBackend(f.root, f.row, { card: f.card })).toEqual(f.row);
+    expect(requireTaskBackendBinding(taskBackendPolicy(f.root)!, f.root, binding, f.row)).toEqual(
+      config,
+    );
+    const original = readFileSync(f.path);
+    expect(() =>
+      requireTaskBackendBinding(taskBackendPolicy(f.root)!, f.root, binding, {
+        ...f.row,
+        origin: files.digest('different'),
+      }),
+    ).toThrow('backend-assignment-binding-conflict');
+    writePolicy([{ ...binding, card: substituted }]);
+    expect(() =>
+      requireTaskBackendBinding(
+        taskBackendPolicy(f.root)!,
+        f.root,
+        { ...binding, card: substituted },
+        f.row,
+      ),
+    ).toThrow('backend-assignment-binding-conflict');
+    f.policy('blocked');
+    expect(reserveTaskBackend(f.root, f.row)).toEqual(f.row);
+    expect(readFileSync(f.path)).toEqual(original);
   });
 });

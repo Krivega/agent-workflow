@@ -1,4 +1,4 @@
-import { requireClientTaskBackend } from './taskBackend.js';
+import { requireClientTaskBackend, startOnTaskBackend } from './taskBackend.js';
 import type { Client } from '@temporalio/client';
 import { WorkflowIdConflictPolicy, WorkflowIdReusePolicy } from '@temporalio/common';
 import type { LocalAdmissionInput } from '../contracts/localAdmission.js';
@@ -8,8 +8,10 @@ import { requireContract } from '../contracts/project.js';
 
 export async function startLocalAdmission(client: Client, value: unknown, taskQueue: string) {
   const input = parseLocalAdmission(value);
-  requireClientTaskBackend(client, input.preparation);
-  const handle = await client.workflow.start<typeof LocalAdmissionWorkflow>(
+  requireClientTaskBackend(client, input.preparation, taskQueue, 'LocalAdmissionWorkflow');
+  const handle = await startOnTaskBackend<typeof LocalAdmissionWorkflow>(
+    client,
+    input.preparation,
     'LocalAdmissionWorkflow',
     {
       args: [input],

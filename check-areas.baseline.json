@@ -911,6 +911,14 @@
       "project": "unit"
     },
     {
+      "path": "tests/temporal/taskDispatchCommand.test.ts",
+      "project": "unit"
+    },
+    {
+      "path": "tests/temporal/taskDispatchHandle.test.ts",
+      "project": "unit"
+    },
+    {
       "path": "tests/temporal/taskExecution.test.ts",
       "project": "unit"
     },

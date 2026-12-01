@@ -10,8 +10,11 @@ export interface TaskStartPrincipalBinding {
 }
 export interface TaskStartPrincipalAuthority {
   issue(): Promise<TaskStartPrincipalBinding>;
-  verify(principal: TaskStartPrincipalBinding): Promise<unknown>;
+  verify(principal: TaskStartPrincipalBinding, consent?: TaskStartConsent): Promise<unknown>;
 }
+export type TaskStartConsent = Pick<TaskStartAdmission, 'target' | 'card' | 'previous'> & {
+  workspace: string;
+};
 export interface TaskStartAdmissionContext {
   registration: TaskStartRegistration;
   authority: Pick<TaskStartPrincipalAuthority, 'verify'>;

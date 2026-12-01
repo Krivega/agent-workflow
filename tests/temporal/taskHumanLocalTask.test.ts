@@ -19,7 +19,7 @@ import * as artifacts from '../../src/adapters/artifacts/files.js';
 import { controlRef } from '../../src/policy/readerControl.js';
 import { taskControlTarget } from '../../src/policy/taskContinuation.js';
 import { makeTaskExecutionCommand } from '../../src/client/taskExecution.js';
-import { reserveTaskBackend, taskBackendHome } from '../../src/adapters/project/taskBackend.js';
+import { taskBackendHome } from '../../src/adapters/project/taskBackend.js';
 import { localTaskKey } from '../../src/policy/localTask.js';
 import { declareBackendFixture } from '../backendPolicyFixture.js';
 import { taskFiles } from '../../src/adapters/project/taskFiles.js';
@@ -278,14 +278,23 @@ describe('v12 local task admission and durable human completion', { timeout: 300
       mkdirSync(home, { recursive: true });
       const policy = join(home, 'backend-policy.json');
       writeFileSync(policy, JSON.stringify({ schemaVersion: 1, newTasks: 'temporal' }));
-      reserveTaskBackend(f.workspace, {
-        schemaVersion: 1,
-        projectId: input.admission.preparation.project.projectId,
-        taskId: input.admission.preparation.taskId,
-        backend: 'temporal',
-        cardName: basename(input.admission.preparation.card),
-        origin: digest(readFileSync(join(f.workspace, input.admission.preparation.card))),
-      });
+      {
+        const assignment = {
+          schemaVersion: 1,
+          projectId: input.admission.preparation.project.projectId,
+          taskId: input.admission.preparation.taskId,
+          backend: 'temporal',
+          cardName: basename(input.admission.preparation.card),
+          origin: digest(readFileSync(join(f.workspace, input.admission.preparation.card))),
+        };
+        const directory = join(
+          taskBackendHome(f.workspace),
+          'backend-assignments',
+          assignment.projectId,
+        );
+        mkdirSync(directory, { recursive: true });
+        writeFileSync(join(directory, assignment.taskId + '.json'), JSON.stringify(assignment));
+      }
       const authority = {
           verify: vi.fn(async () => ({
             origin: 'human' as const,

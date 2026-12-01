@@ -32,6 +32,8 @@ import {
 import { reviewKey } from '../policy/review.js';
 import { ReviewWorkflow } from './review.js';
 export { ReviewWorkflow, ControlledReaderWorkflow } from './review.js';
+export { PreparationWorkflow } from './preparation.js';
+export { LocalAdmissionWorkflow } from './localAdmission.js';
 import { supervisedPlanning, type PlanningAuditStatus } from './taskAudit.js';
 import { supervisedTaskStage, type StageAuditStatus } from './stageAudit.js';
 import type { TaskAuditStage } from '../contracts/localTask.js';
