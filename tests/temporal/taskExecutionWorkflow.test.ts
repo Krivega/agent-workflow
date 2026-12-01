@@ -1115,6 +1115,37 @@ describe('active task Workflow interruption and draining', () => {
     });
     expect(sdk.executeChild).not.toHaveBeenCalled();
   });
+  it.each([true, false])(
+    'reconciles an unknown held budget only with the recorded patch: %s',
+    async (patched) => {
+      const f = fixture();
+      sdk.patched = patched;
+      sdk.captureTaskExecutionBudget.mockRejectedValue(new Error('budget unavailable'));
+      const run = ManagedTaskWorkflow(f.input);
+      await until(() => f.status().waiting);
+      expect(f.status()).toMatchObject({
+        budget: null,
+        budgetFailure: 'Error: budget unavailable',
+      });
+      const originalWait = sdk.watches.at(-1);
+      const originalObservations = sdk.captureTaskExecutionBudget.mock.calls.length;
+      const recovered = { limit: 15, used: 2, manifest: f.proof };
+      sdk.captureTaskExecutionBudget.mockResolvedValue(recovered);
+      sdk.handlers.get('localTaskReconcile')!();
+      await until(() => sdk.watches.length > 0 && sdk.watches.at(-1) !== originalWait);
+      expect(sdk.captureTaskExecutionBudget).toHaveBeenCalledTimes(
+        originalObservations + Number(patched),
+      );
+      expect(f.status()).toMatchObject({
+        phase: 'waiting-human',
+        budget: patched ? recovered : null,
+        budgetFailure: patched ? '' : 'Error: budget unavailable',
+      });
+      await f.control(f.executionCommand('cancel', 0));
+      expect(await run).toMatchObject({ status: 'cancelled' });
+      expect(sdk.executeChild).not.toHaveBeenCalled();
+    },
+  );
   it('does not roll over a checkpoint snapshot superseded by an accepted RESUME during its save', async () => {
     const f = fixture(),
       saving = deferred<typeof f.proof>();
