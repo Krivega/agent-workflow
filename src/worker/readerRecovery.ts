@@ -351,15 +351,13 @@ export async function recoverReaderHost(
       const observed = [];
       for (const input of assigned) {
         checkRegistration(input.preparation, registration);
-        // Only the read-only recovery observation may follow the completed task's projection.
         const inspect = () =>
-          gate.inspect(
-            input,
-            (original, current) =>
+          gate.inspect(input, {
+            completedCard: (original, current) =>
               taskRecovery?.observed.some((observed) =>
                 matchesCompletedCard(store, observed, input, original, current),
               ) === true,
-          );
+          });
         const snapshot = inspect(),
           stamp = JSON.stringify(snapshot),
           sessions = new Map<string, Record<string, unknown>>();

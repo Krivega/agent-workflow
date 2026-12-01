@@ -14,6 +14,7 @@ import { parseReaderExecution } from '../../policy/readerExecution.js';
 import { exactFields, object, requireContract } from '../../contracts/project.js';
 import { controlRef, readerKey, readerTarget, scopedReader } from '../../policy/readerControl.js';
 import { parsePreparation } from '../../policy/preparation.js';
+import { parseReviewSnapshot } from '../../policy/review.js';
 import {
   digest,
   privateDirectory,
@@ -105,8 +106,8 @@ export function readerBoundary(
       rmdirSync(lock);
     }
   }
-  function state(input: ReaderInput, permit: ArtifactRef): Permission {
-    const raw = object(json(join(folder(input), 'permission.json')));
+  function state(input: ReaderInput, permit: ArtifactRef, retained?: unknown): Permission {
+    const raw = object(retained ?? json(join(folder(input), 'permission.json')));
     exactFields(raw, [
       'schemaVersion',
       'target',
@@ -303,26 +304,56 @@ export function readerBoundary(
   function jsonArtifact(ref: unknown): unknown {
     return JSON.parse(artifacts.read(ref as ArtifactRef).toString('utf8')) as unknown;
   }
+  function retainedClosedCard(input: ReaderInput, current: Permission, requests: ReaderDispatch[]) {
+    if (current.permission !== 'released' || current.stop === null || !scopedReader(input))
+      return false;
+    const review = parseReviewSnapshot(jsonArtifact(input.review), input);
+    const card = review.files.find((file) => file.path === input.preparation.card);
+    if (card?.sha256 !== current.cardHash) return false;
+    artifacts.read({ sha256: card.sha256, bytes: card.bytes });
+
+    const stop = object(jsonArtifact(current.stop));
+    requireContract(
+      stop.kind === 'reader-stop' &&
+        stop.confirmed === true &&
+        same(stop.target, current.target) &&
+        same(stop.permit, current.permit) &&
+        stop.minimumRevision === current.revision &&
+        same(stop.requests, requests) &&
+        Array.isArray(stop.observations),
+      'reader-recovery-stop-mismatch',
+    );
+    for (const ref of stop.observations) artifacts.read(controlRef(ref));
+    return true;
+  }
   return {
     boundary,
     execution: boundary.execution,
-    inspect(input: ReaderInput, completedCard?: (original: string, current: string) => boolean) {
-      const raw = object(json(join(folder(input), 'permission.json'))),
-        permit = controlRef(raw.permit);
-      const current = state(input, permit);
+    inspect(
+      input: ReaderInput,
+      recovery?: { completedCard(original: string, current: string): boolean },
+    ) {
+      const permissionBytes = readPrivateFile(join(folder(input), 'permission.json'));
+      const raw = object(JSON.parse(permissionBytes.toString('utf8')) as unknown);
+      const permit = controlRef(raw.permit);
+      const current = state(input, permit, raw);
       requireContract(same(readExecution(current), execution), 'reader-execution-changed');
       activeWorkspace(current);
       const cardHash = digest(readProjectFile(workspaceRoot, input.preparation.card));
+      const requests = recorded(input, current, current.revision);
       requireContract(
-        cardHash === current.cardHash || completedCard?.(current.cardHash, cardHash) === true,
+        cardHash === current.cardHash ||
+          recovery?.completedCard(current.cardHash, cardHash) === true ||
+          (recovery !== undefined && retainedClosedCard(input, current, requests)),
         'reader-card-changed',
       );
       return {
         cardHash,
         permit,
         permission: current.permission,
+        ...(recovery === undefined ? {} : { permissionHash: digest(permissionBytes) }),
         revision: current.revision,
-        requests: recorded(input, current, current.revision),
+        requests,
       };
     },
     install(input: ReaderInput): ArtifactRef {

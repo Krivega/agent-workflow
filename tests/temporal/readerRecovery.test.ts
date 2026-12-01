@@ -5,6 +5,8 @@ import { controlFixture } from './controlFixture.js';
 import { readerBoundary } from '../../src/adapters/codex/readerBoundary.js';
 import { readerExecution } from '../../src/policy/readerExecution.js';
 import { readerTarget, readerKey, parseReaderInput } from '../../src/policy/readerControl.js';
+import type { ReaderInput, ScopedReaderInput } from '../../src/contracts/reader.js';
+import { readerControlActivities } from '../../src/activities/readerControl.js';
 import { digest } from '../../src/adapters/artifacts/files.js';
 import * as files from '../../src/adapters/artifacts/files.js';
 import { recoverReaderHost } from '../../src/worker/readerRecovery.js';
@@ -13,17 +15,45 @@ import { localTaskFixture } from './localTaskFixture.js';
 afterEach(() => {
   vi.restoreAllMocks();
 });
-function fixture() {
+function fixture(cardSnapshot?: 'original' | 'other-card') {
   const f = controlFixture(),
     root = join(f.root, 'dead-host'),
     project = join(root, digest(f.input.preparation.project.projectId)),
     permissions = join(project, 'permissions'),
     admissions = join(root, 'admissions');
+  const card = f.input.preparation.card;
+  const cardRef = f.store.publish(readFileSync(join(f.workspace, card)));
+  const base = { ...f.input, schemaVersion: 2 as const, reviewId: cardRef.sha256 };
+  const input: ReaderInput =
+    cardSnapshot === undefined
+      ? f.input
+      : ({
+          ...base,
+          review: f.save({
+            schemaVersion: 1,
+            kind: 'reader-review',
+            input: base,
+            phase: 'planning',
+            scope: 'closed reader',
+            sharedPaths: [],
+            selection: {
+              roleId: f.input.roleId,
+              applies: true,
+              complete: true,
+              paths: [],
+              reason: 'Record the historical card',
+              attestedBy: 'test-reviewer',
+              discoveryRule: 'declared',
+              history: { complete: true, answers: [] },
+            },
+            files: [{ path: cardSnapshot === 'original' ? card : 'tasks/other.md', ...cardRef }],
+          }),
+        } satisfies ScopedReaderInput);
   mkdirSync(admissions, { recursive: true });
   const gate = readerBoundary(permissions, f.store, f.workspace, readerExecution(f.profile)),
-    permit = gate.install(f.input),
+    permit = gate.install(input),
     epoch = { permit, revision: 0, attempt: 0 };
-  const key = digest(JSON.stringify(readerTarget(f.input, readerKey(f.input)))),
+  const key = digest(JSON.stringify(readerTarget(input, readerKey(input)))),
     folder = join(permissions, key),
     ownerFile = join(root, 'host-owner');
   writeFileSync(ownerFile, JSON.stringify({ pid: 999999, id: 'dead-owner' }));
@@ -31,8 +61,8 @@ function fixture() {
     join(admissions, key),
     JSON.stringify({
       schemaVersion: 1,
-      target: readerTarget(f.input, readerKey(f.input)),
-      inputHash: digest(JSON.stringify(parseReaderInput(f.input))),
+      target: readerTarget(input, readerKey(input)),
+      inputHash: digest(JSON.stringify(parseReaderInput(input))),
       permit,
     }),
   );
@@ -40,13 +70,15 @@ function fixture() {
     throw Object.assign(new Error('dead'), { code: 'ESRCH' });
   });
   const projects = [{ registration: f.registration, rpc: f.rpc, authority: f.authority }];
-  const recover = () => recoverReaderHost(projects, root, f.profile, [f.input]);
+  const recover = () => recoverReaderHost(projects, root, f.profile, [input]);
   const create = () =>
-    gate.boundary.dispatch(f.input, epoch, 'create', 'thread/start', {}, async () =>
+    gate.boundary.dispatch(input, epoch, 'create', 'thread/start', {}, async () =>
       structuredClone(f.response),
     );
   return {
     ...f,
+    input,
+    cardRef,
     root,
     project,
     permissions,
@@ -70,6 +102,60 @@ describe('dead reader host recovery from primary evidence', () => {
     await expect(f.recover()).rejects.toThrow('reader-card-changed');
     expect(existsSync(f.ownerFile)).toBe(true);
   });
+  async function close(f: ReturnType<typeof fixture>) {
+    const controls = readerControlActivities(f.registration, f.rpc, f.gate, f.authority);
+    const revision = await controls.freezeReader(f.input, f.permit);
+    await controls.stopReader(f.input, f.permit, revision);
+  }
+
+  it('recovers a released reader from its unchanged archive after the card advances', async () => {
+    const f = fixture('original');
+    await f.create();
+    await close(f);
+    f.rpc.request.mockClear();
+    const permission = readFileSync(join(f.folder, 'permission.json'));
+    const admission = readFileSync(join(f.admissions, f.key));
+    writeFileSync(join(f.workspace, f.input.preparation.card), 'edited');
+
+    await expect(f.recover()).resolves.toMatchObject({ proofs: [{ projectId: 'neutral' }] });
+    expect(existsSync(f.ownerFile)).toBe(false);
+    expect(readFileSync(join(f.folder, 'permission.json'))).toEqual(permission);
+    expect(readFileSync(join(f.admissions, f.key))).toEqual(admission);
+    expect(f.rpc.request.mock.calls.map(([method]) => method)).toEqual(['thread/read']);
+  });
+
+  it.each([
+    'active',
+    'no-stop',
+    'no-snapshot',
+    'wrong-card',
+    'missing-bytes',
+    'foreign-stop',
+    'busy',
+  ])('keeps the previous owner when closed-card proof is insufficient (%s)', async (defect) => {
+    const f = fixture(
+      defect === 'no-snapshot' ? undefined : defect === 'wrong-card' ? 'other-card' : 'original',
+    );
+    await f.create();
+    if (defect === 'no-stop') f.gate.freeze(f.input, f.permit);
+    else if (defect !== 'active') await close(f);
+    const path = join(f.folder, 'permission.json');
+    if (defect === 'missing-bytes') rmSync(f.store.path(f.cardRef));
+    if (defect === 'foreign-stop') {
+      const journal = JSON.parse(readFileSync(path, 'utf8')) as { stop: typeof f.cardRef };
+      journal.stop = f.save({ kind: 'reader-stop', confirmed: true, permit: f.proof });
+      writeFileSync(path, JSON.stringify(journal));
+    }
+    if (defect === 'busy')
+      f.response.thread.turns = [{ id: 'foreign-active', status: 'inProgress' }];
+    const permission = readFileSync(path);
+    writeFileSync(join(f.workspace, f.input.preparation.card), 'edited');
+
+    await expect(f.recover()).rejects.toThrow();
+    expect(existsSync(f.ownerFile)).toBe(true);
+    expect(readFileSync(path)).toEqual(permission);
+  });
+
   it('accepts an empty task inventory for a reader-only host and refuses an undeclared task', async () => {
     const f = fixture(),
       permission = readFileSync(join(f.folder, 'permission.json'));
