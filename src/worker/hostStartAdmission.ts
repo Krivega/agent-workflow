@@ -24,7 +24,12 @@ import { controlRef } from '../policy/readerControl.js';
 import { parseTaskHumanTarget } from '../policy/taskHuman.js';
 import { checkTaskPolicyExtension } from '../adapters/project/taskBackend.js';
 import { inspectHostPreparation, type HostPreparation } from './hostStartPreparation.js';
-import { withAdmissionLock } from './taskDispatchLock.js';
+import { checkRegisteredTasks } from './hostTaskRegistration.js';
+import {
+  hasHostPreparation,
+  hostPreparationDirectory,
+  withAdmissionLock,
+} from './taskDispatchLock.js';
 
 type Source = ReturnType<typeof nativeTaskSource>;
 type Journal = ReturnType<Source['read']>;
@@ -44,9 +49,6 @@ type Checked = ReturnType<typeof inspectHostPreparation>;
 // binding still identifies a revocation, but cannot prove permission to act.
 const evidenceVersion = 2;
 type Evidence = Pick<Checked, 'policy'> & { version: number };
-function evidence(checked: Checked): Evidence {
-  return { version: evidenceVersion, policy: checked.currentPolicy() };
-}
 type State = {
   preparation?: Evidence;
   consent?: ReturnType<Checked['verify']>;
@@ -109,7 +111,7 @@ function history(directory: string) {
     renameSync(next, head);
     syncDirectory(dirname(head));
   }
-  return { read, append, timing, exists: () => [directory, head, next, timing].some(present) };
+  return { read, append, timing, exists: () => hasHostPreparation(directory) };
 }
 
 // The prohibition must survive an interrupted time measurement. Sample the
@@ -167,10 +169,7 @@ export function hostStartAdmission(settings: {
     conflict,
   );
   const root = privateDirectory(settings.directory);
-  const directory = join(
-    root,
-    'start-v2-' + digest(JSON.stringify([target.projectId, target.taskId])),
-  );
+  const directory = hostPreparationDirectory(root, target.projectId, target.taskId);
   const journal = history(directory);
   const { timing } = journal;
   const preview = revocationPreview(binding);
@@ -198,6 +197,11 @@ export function hostStartAdmission(settings: {
     return preparation === undefined
       ? state.preparation === undefined
       : state.preparation?.version === evidenceVersion;
+  }
+  function evidence(checked: Checked): Evidence {
+    const policy = checked.currentPolicy();
+    checkRegisteredTasks(root, policy);
+    return { version: evidenceVersion, policy };
   }
   function inspect(previous?: Evidence) {
     if (preparation === undefined) return;
@@ -259,10 +263,11 @@ export function hostStartAdmission(settings: {
         else {
           const checked = inspect();
           const observed = source.read(transcript);
+          const initial = checked === undefined ? {} : { preparation: evidence(checked) };
           mkdirSync(directory, { mode: 0o700 });
           syncDirectory(root);
           journal.append([], {
-            ...(checked === undefined ? {} : { preparation: evidence(checked) }),
+            ...initial,
             binding,
             transcript,
             identity: observed.identity,

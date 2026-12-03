@@ -59,6 +59,8 @@ import type {
 import {
   parseTaskStartAdmission,
   parseTaskStartPrincipal,
+  taskStartConsentText,
+  taskStartTarget,
 } from '../../src/policy/taskStartAdmission.js';
 import { taskHumanCanonical } from '../../src/policy/taskHuman.js';
 import { parseLocalTask } from '../../src/policy/localTask.js';
@@ -77,6 +79,7 @@ import { digest } from '../../src/adapters/artifacts/files.js';
 import * as artifactFiles from '../../src/adapters/artifacts/files.js';
 import { artifactStore } from '../../src/client/taskExecution.js';
 import {
+  requireTaskBackend,
   reserveTaskBackendOnHost,
   taskBackendHome,
   taskDispatchOriginPath,
@@ -101,6 +104,7 @@ import {
 } from '../../src/client/localTask.js';
 import { readPreparedLocalTask } from '../../src/client/localTaskRead.js';
 import * as dispatchClient from '../../src/client/taskDispatch.js';
+import { registerHostTask } from '../../src/worker/hostTaskRegistration.js';
 import { inspectHostPreparation } from '../../src/worker/hostStartPreparation.js';
 import { createTaskDispatchService, hostStartAdmission } from '../../src/worker/taskDispatch.js';
 import { parseTaskTemplateCatalog } from '../../src/policy/taskTemplates.js';
@@ -1955,6 +1959,7 @@ async function templatedStartFixture(
     agree,
     git,
     serveApproval,
+    ordinaryConfig: f.config,
     signOffline: async (
       preview: ApprovalRequest['preview'],
       source: ApprovalRequest['challenge']['source'],
@@ -1964,7 +1969,7 @@ async function templatedStartFixture(
         kind: 'observe-template-approval',
         preview,
         challenge: {
-          nonce: 'a'.repeat(64),
+          nonce: digest(preview.publicationText),
           previewDigest: preview.previewDigest,
           publicationDigest: digest(preview.publicationText),
           approvalDigest: digest(preview.approvalText),
@@ -3781,6 +3786,337 @@ describe('host preparation', () => {
       write,
     };
   }
+
+  function registration(test: Awaited<ReturnType<typeof setup>>) {
+    const { f, b, base } = test;
+    const { owner, hostId, generation } = f.config.registration;
+    const current = {
+      config: ('input' in test.value ? f.config : f.ordinaryConfig) as unknown,
+      policyOwner: owner,
+      actor: owner,
+      registrars: [] as string[],
+    };
+    mkdirSync(base.directory, { recursive: true, mode: 0o700 });
+    const host = { directory: base.directory, workspace: f.workspace, current: () => current };
+    const request = {
+      owner,
+      hostId,
+      generation,
+      projectId: b.projectId,
+      workspaceId: b.workspaceId,
+      workspaceRoot: f.workspace,
+      taskId: b.taskId,
+      card: b.card,
+      sha256: digest(readFileSync(join(f.workspace, b.card))),
+    };
+    const register = () => registerHostTask(host, request);
+    return { current, host, request, register };
+  }
+
+  it('keeps both v3 assignments readable and returns the original receipt after B is assigned', async () => {
+    const test = await setup(false);
+    const { f, base, a, b } = test;
+    const { address, namespace, taskQueue, registration: worker } = f.ordinaryConfig;
+    const route = { address, namespace, taskQueue };
+    const reserve = (preparation: PreparationInput, startAdmission: ArtifactRef) =>
+      reserveTaskBackendOnHost(
+        f.workspace,
+        {
+          schemaVersion: 2,
+          projectId: a.projectId,
+          taskId: preparation.taskId,
+          backend: 'temporal',
+          cardName: preparation.card.split('/').at(-1)!,
+          origin: digest(readFileSync(join(f.workspace, preparation.card))),
+          startAdmission,
+          route,
+        },
+        { registration: worker, authority: base.source, preparation },
+      );
+    const first = await reserve(f.input.admission.preparation, f.input.startAdmission);
+    const preparation = { ...f.input.admission.preparation, taskId: b.taskId, card: b.card };
+    const bytes = Buffer.from(card.replace('# Задача', '# Вторая задача'));
+    writeFileSync(join(f.workspace, b.card), bytes);
+    const { register } = registration(test);
+    const receipt = register();
+    // Exercise the unchanged v3 reader and its own, separate legacy consent contract.
+    const source = f.agree(
+      taskStartConsentText({
+        workspace: f.workspace,
+        target: taskStartTarget(preparation),
+        previous: null,
+        card: { path: b.card, sha256: digest(bytes), bytes: bytes.length },
+      }),
+      'second-admission',
+    );
+    const admitted = await prepareTaskStartAdmission(
+      worker,
+      { issue: () => base.source.issue(source), verify: f.verify },
+      { preparation, previous: null, human: [human], inapplicable: [] },
+    );
+    await expect(reserve(preparation, f.input.startAdmission)).rejects.toThrow(
+      'task-start-binding',
+    );
+    const second = await reserve(preparation, admitted.ref);
+    expect(register()).toEqual(receipt);
+    expect(
+      requireTaskBackend(f.workspace, a.projectId, a.taskId, 'temporal', 'sdk', a.card),
+    ).toEqual(first);
+    expect(
+      requireTaskBackend(f.workspace, b.projectId, b.taskId, 'temporal', 'sdk', b.card),
+    ).toEqual(second);
+  });
+
+  it('rechecks delegation at commit and refuses a damaged policy candidate', async () => {
+    const test = await setup(false);
+    const { host, current, register } = registration(test);
+    current.actor = 'delegate';
+    current.registrars.push(current.actor);
+    const original = readFileSync(test.file);
+    host.current = vi
+      .fn(() => current)
+      .mockImplementationOnce(() => current)
+      .mockImplementationOnce(() => ({ ...current, registrars: [] }));
+    expect(register).toThrow('backend-registration-denied');
+    const ledger = join(test.f.home, 'backend-registrations');
+    const next = join(ledger, readdirSync(ledger)[0]!, 'next');
+    appendFileSync(next, ' ');
+    expect(register).toThrow('backend-registration-unknown');
+    expect(readFileSync(test.file)).toEqual(original);
+  });
+
+  it('registers the next card once and refuses an unobserved rollback before sending A', async () => {
+    const test = await setup(false);
+    const { open, approve, file, policy, a, b, write } = test;
+    const { register, request } = registration(test);
+    open().registerPreparation();
+    await approve();
+    const nonce = open().reserve();
+    const receipt = register();
+    expect(receipt).toMatchObject({ request, binding: b });
+    expect(register()).toEqual(receipt);
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ ...policy, bindings: [a, b] });
+    const ledger = join(test.f.home, 'backend-registrations');
+    renameSync(ledger, ledger + '.lost');
+    expect(() => open().preview()).toThrow('backend-registration-unknown');
+    renameSync(ledger + '.lost', ledger);
+    write(policy);
+    expect(register).toThrow();
+    const send = vi.fn((_nonce: string, _ref: ArtifactRef) => undefined);
+    expect(() => open().send(nonce, send)).toThrow();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    'registers the next card for a separate preview and consent (template=%s)',
+    async (template) => {
+      const test = await setup(template);
+      const { f, a, b, open, base, approve } = test;
+      const content = readFileSync(join(f.workspace, a.card), 'utf8').replace(
+        '# Задача',
+        '# Вторая задача',
+      );
+      writeFileSync(join(f.workspace, b.card), content);
+      const { register } = registration(test);
+      const input = structuredClone(f.input);
+      const preparation = { ...input.admission.preparation, taskId: b.taskId, card: b.card };
+      const plan = Buffer.from(
+        JSON.stringify({ ...f.proposal, requirement: { locator: b.card, hash: digest(content) } }),
+      );
+      writeFileSync(join(f.workspace, 'two.json'), plan);
+      const review = {
+        ...f.request,
+        sharedPaths: f.request.sharedPaths.map((p) => (p === 'plan.json' ? 'two.json' : p)),
+      };
+      input.admission = {
+        ...input.admission,
+        preparation,
+        plan: { path: 'two.json', sha256: digest(plan) },
+        planning: f.save({ ...review, phase: 'planning' }),
+        acceptance: f.save(review),
+      };
+      const source = f.agree('Подготовить вторую карточку', 'prepare-two');
+      const admitted = await prepareTaskStartAdmission(
+        f.config.registration,
+        { issue: () => base.source.issue(source), verify: f.verify },
+        { preparation, previous: null, human: [human], inapplicable: [] },
+      );
+      input.startAdmission = admitted.ref;
+      const identity = {
+        target: admitted.admission.target,
+        preparationId: 'prep-B',
+        consentId: 'consent-B',
+        summaryRevision: 1,
+      };
+      const inspect = (value: unknown) =>
+        inspectHostPreparation(base.source, f.transcript, identity, value);
+      open().registerPreparation();
+      const old = await approve();
+      expect(() => inspect(input)).toThrow('backend-registration-binding');
+      const nonce = open().reserve();
+      register();
+      const send = vi.fn((_nonce: string, _ref: ArtifactRef) => undefined);
+      open().send(nonce, send);
+      const value = template
+        ? await prepareTemplatedLocalTask(f.workspace, input, f.config)
+        : input;
+      const { scope, preview } = inspect(value);
+      expect(preview.previewDigest).not.toEqual(test.preview.previewDigest);
+      let consent = old;
+      const gate = () =>
+        hostStartAdmission({
+          ...base,
+          scope,
+          authorize: () => admitted.ref,
+          preparation: { readInput: () => value, consent: () => consent },
+        });
+      gate().registerPreparation();
+      expect(gate().preview()).toMatchObject({ publicationText: preview.publicationText });
+      expect(() => gate().reserve()).toThrow('task-template-approval-text');
+      f.show(preview.publicationText);
+      const answer = f.agree(preview.approvalText, 'approve-two');
+      consent = {
+        source: answer,
+        ...(template ? { signature: await f.signOffline(preview, answer) } : {}),
+      };
+      const second = gate().reserve();
+      writeFileSync(join(f.workspace, b.card), readFileSync(join(f.workspace, a.card)));
+      expect(() => gate().send(second, send)).toThrow();
+      expect(send).toHaveBeenCalledTimes(1);
+      writeFileSync(join(f.workspace, b.card), content);
+      gate().send(second, send);
+      expect(() => gate().send(second, send)).toThrow();
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls.map((call) => call[1])).toEqual([
+        f.input.startAdmission,
+        admitted.ref,
+      ]);
+      expect(open().status(null)).toMatchObject({ mayHaveSent: true, startNonce: nonce });
+    },
+  );
+
+  it('registers the next card only with current independent project authority under the sender lock', async () => {
+    const test = await setup(false);
+    const { host, current, request, register } = registration(test);
+    const original = readFileSync(test.file);
+    current.actor = 'delegate';
+    expect(register).toThrow('backend-registration-denied');
+    expect(() =>
+      registerHostTask(host, { ...request, actor: current.policyOwner } as typeof request),
+    ).toThrow('unexpected-fields');
+    current.registrars.push(current.actor);
+    for (const patch of [
+      { owner: 'other' },
+      { generation: 2 + request.generation },
+      { hostId: 'other' },
+      { projectId: 'foreign' },
+      { workspaceId: 'other' },
+      { workspaceRoot: dirname(test.f.workspace) },
+      { sha256: 'wrong' },
+      { taskId: test.a.taskId },
+      { card: test.a.card, sha256: digest(readFileSync(join(test.f.workspace, test.a.card))) },
+      { card: 'proposal.md' },
+    ])
+      expect(() => registerHostTask(host, { ...request, ...patch })).toThrow();
+    const config = current.config;
+    current.config = { ...test.f.config, taskQueue: 'other' };
+    expect(register).toThrow();
+    current.config = config;
+    expect(readFileSync(test.file)).toEqual(original);
+    test.open().registerPreparation();
+    await test.approve();
+    test.authorize.mockImplementationOnce(() => {
+      const script = `
+        import { registerHostTask } from './src/worker/hostTaskRegistration.ts';
+        const [host,current,request]=JSON.parse(process.argv[1]);
+        try { registerHostTask({...host,current:()=>current},request); }
+        catch(error) { process.stdout.write(String(error.code)); }
+      `;
+      expect(
+        execFileSync(
+          process.execPath,
+          [
+            '--import',
+            'tsx',
+            '--input-type=module',
+            '-e',
+            script,
+            JSON.stringify([host, current, request]),
+          ],
+          {
+            cwd: fileURLToPath(new URL('../../', import.meta.url)),
+            encoding: 'utf8',
+          },
+        ),
+      ).toBe('EEXIST');
+      return test.f.input.startAdmission;
+    });
+    const nonce = test.open().reserve();
+    expect(register().actor).toBe('delegate');
+    current.registrars.length = 0;
+    expect(register).toThrow('backend-registration-denied');
+    expect(test.open().send(nonce, () => true)).toBe(true);
+  });
+
+  it('registers the next card after an interrupted commit only from the matching surviving intent', async () => {
+    const test = await setup(false);
+    const { host, request, register, current } = registration(test);
+    test.open().registerPreparation();
+    const original = readFileSync(test.file);
+    const rename = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (to === test.file) throw Error('interrupted');
+      realFs.renameSync(from, to);
+    });
+    expect(register).toThrow('interrupted');
+    rename.mockRestore();
+    expect(readFileSync(test.file)).toEqual(original);
+    expect(() => test.open().preview()).toThrow('backend-registration-unknown');
+    expect(() => registerHostTask(host, { ...request, taskId: 'other' })).toThrow();
+    current.actor = 'other';
+    expect(register).toThrow();
+    current.actor = current.policyOwner;
+    test.write({ ...test.policy, newTasks: 'blocked' });
+    const conflicting = readFileSync(test.file);
+    expect(register).toThrow();
+    expect(readFileSync(test.file)).toEqual(conflicting);
+    writeFileSync(test.file, original);
+    const receipt = register();
+    expect(register()).toEqual(receipt);
+    test.open().preview();
+    const card = 'tasks/third.md';
+    writeFileSync(join(test.f.workspace, card), 'third');
+    const third = registerHostTask(host, {
+      ...request,
+      card,
+      sha256: digest('third'),
+      taskId: 'third',
+    });
+    expect(third.previous).not.toBeNull();
+    expect(register()).toEqual(receipt);
+    const ledger = join(test.f.home, 'backend-registrations');
+    const folder = join(ledger, readdirSync(ledger).sort()[0]!);
+    appendFileSync(join(folder, 'receipt'), ' ');
+    expect(register).toThrow('backend-registration-unknown');
+    expect(() => test.open().preview()).toThrow();
+  });
+
+  it('registers the next card durably despite a lost reply and preserves a conflicting policy', async () => {
+    const test = await setup(false);
+    const { register } = registration(test);
+    const rename = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      realFs.renameSync(from, to);
+      if (to === test.file) throw Error('lost reply');
+    });
+    expect(register).toThrow('lost reply');
+    rename.mockRestore();
+    const bytes = readFileSync(test.file);
+    expect(register().after).toBe(digest(bytes));
+    expect(readFileSync(test.file)).toEqual(bytes);
+    test.write({ ...test.policy, newTasks: 'blocked' });
+    const blocked = readFileSync(test.file);
+    expect(register).toThrow();
+    expect(readFileSync(test.file)).toEqual(blocked);
+  });
 
   function historyDirectory(root: string) {
     return join(

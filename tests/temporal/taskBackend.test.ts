@@ -18,6 +18,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { registerHostTask } from '../../src/worker/hostTaskRegistration.js';
 import { declareBackendFixture } from '../backendPolicyFixture.js';
 import * as files from '../../src/adapters/artifacts/files.js';
 import {
@@ -740,6 +741,84 @@ describe('host preparation policy', () => {
     set([a]);
     return { f, a, b, set, read };
   }
+
+  it('retains real assignments and verifies the same registration after a second project', () => {
+    const { f, a, b } = setup();
+    function seed(projectId: string) {
+      const config = {
+        schemaVersion: 1,
+        address: 'localhost:7233',
+        namespace: 'local',
+        taskQueue: 'tasks',
+        registration: {
+          ...f.registration(projectId).registration,
+          hostId: 'host',
+          owner: 'owner',
+          generation: 1,
+          artifactRoot: f.home,
+          commands: {},
+          taskBackend: 'required',
+        },
+      };
+      const path = join(dirname(a.registration.path), projectId + '.json');
+      const bytes = Buffer.from(JSON.stringify(config));
+      writeFileSync(path, bytes, { mode: 0o600 });
+      const binding = {
+        ...a,
+        projectId,
+        registration: { path, sha256: files.digest(bytes), bytes: bytes.length },
+      };
+      const current = () => ({
+        actor: 'policy-owner',
+        policyOwner: 'policy-owner',
+        registrars: [],
+        config,
+      });
+      const host = { workspace: f.root, directory: join(f.home, 'dispatch'), current };
+      mkdirSync(host.directory, { recursive: true, mode: 0o700 });
+      const request = {
+        projectId,
+        workspaceId: a.workspaceId,
+        workspaceRoot: f.root,
+        owner: 'owner',
+        generation: 1,
+        hostId: 'host',
+        taskId: b.taskId,
+        card: b.card,
+        sha256: files.digest('Alternate card'),
+      };
+      return { binding, register: () => registerHostTask(host, request), host, request };
+    }
+    const first = seed('project'),
+      other = seed('other');
+    const policy = {
+      schemaVersion: 3,
+      newTasks: 'temporal',
+      bindings: [first.binding, other.binding],
+    };
+    const path = join(f.home, 'backend-policy.json');
+    writeFileSync(path, JSON.stringify(policy));
+    reserveTaskBackend(f.root, f.row, { card: f.card });
+    const original = readFileSync(f.path);
+    writeFileSync(path, JSON.stringify({ ...policy, startAdmission: 'task-start-admission/1' }));
+    expect(() =>
+      registerHostTask(first.host, {
+        ...first.request,
+        card: 'tasks/renamed.md',
+        sha256: f.row.origin,
+      }),
+    ).toThrow('backend-task-alias');
+    const receipt = first.register();
+    other.register();
+    expect(first.register()).toEqual(receipt);
+    expect(readFileSync(f.path)).toEqual(original);
+    expect(requireTaskBackend(f.root, a.projectId, a.taskId, 'legacy', 'sdk', a.card)).toEqual(
+      f.row,
+    );
+    unlinkSync(f.path);
+    unlinkSync(join(f.home, 'backend-bindings/project/task.json'));
+    expect(first.register).toThrow('backend-registration-conflict');
+  });
 
   it('checks project, copy and card root before reading any added card', () => {
     const { f, a, b, set, read } = setup();

@@ -971,7 +971,18 @@ function retainedBinding(home: string, row: AnyTaskBackendAssignment) {
 // Only the internal host preparation can tolerate additions. Existing SDK and
 // assignment checks still require their original policy in full.
 export function scopedTaskPolicy(workspace: string, projectId: string, taskId: string) {
-  const policy = taskBackendPolicy(workspace);
+  return inspectTaskBindings(taskBackendPolicy(workspace), workspace, projectId, taskId, false);
+}
+
+// The registrar checks the prospective full inventory before publishing it.
+// Only a verified repeat may refer to an already assigned task.
+export function inspectTaskBindings(
+  policy: TaskBackendPolicy | null,
+  workspace: string,
+  projectId: string,
+  taskId: string,
+  allowAssigned: boolean,
+) {
   requireContract(policy?.startAdmission !== undefined, 'task-start-policy-required');
   requireContract(policy.newTasks === 'temporal', 'backend-new-tasks-blocked');
   const { bindings, ...common } = policy;
@@ -1011,7 +1022,7 @@ export function scopedTaskPolicy(workspace: string, projectId: string, taskId: s
   const seals = new Set(projectRecords(dirname(bindingPath(policy.home, binding))));
   for (const name of projectRecords(directory)) {
     const prior = readProjectAssignment(directory, projectId, name);
-    requireContract(prior.taskId !== taskId, 'backend-assignment-conflict');
+    requireContract(allowAssigned || prior.taskId !== taskId, 'backend-assignment-conflict');
     const target = tasks.get(prior.taskId);
     requireContract(
       names.get(prior.cardName) === target?.taskId && origins.get(prior.origin) === target?.taskId,
