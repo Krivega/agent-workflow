@@ -3323,7 +3323,7 @@ describe('host revocation', () => {
       expect(preview.revoke).not.toContain(settings.transcript);
       expect(preview.warning).toContain('2');
       expect(a.status(75).message).toContain('75 мс');
-      expect(a.status(null).message).toContain('неизвест');
+      expect(a.status(null).message).toMatch(/неизвестна.*нет.*замера ожидания/i);
       const revoke = message(preview.revoke);
       const receipt = a.accept(revoke);
       expect(receipt).toMatchObject({
@@ -3449,7 +3449,7 @@ describe('host revocation', () => {
     });
     const request = message(a.registerPreparation().revoke);
     expect(a.accept(request)).toMatchObject({ delayMs: null });
-    expect(open().status(500).message).toContain('неизвестна');
+    expect(open().status(500).message).toMatch(/неизвестна.*нет подтверждённого замера/i);
     expect(() => open().reserve()).toThrow(/revoked/);
   });
   it('does not reopen a task on loss of mandatory history, a stale head or an incomplete advance', async () => {
@@ -3484,6 +3484,90 @@ describe('host revocation', () => {
     expect(() => open().registerPreparation()).toThrow(/unknown/);
     expect(send).not.toHaveBeenCalled();
   });
+  it.each(['.time', '.head.next'])(
+    'refuses a partial rollback with surviving %s evidence',
+    async (suffix) => {
+      const { settings, open, message } = await setup();
+      const a = open(),
+        preview = a.registerPreparation(),
+        nonce = a.reserve();
+      a.send(nonce, () => undefined);
+      const root = settings.directory;
+      const head = join(
+        root,
+        readdirSync(root).find((x) => x.endsWith('.head'))!,
+      );
+      const directory = head.slice(0, -5);
+      const before = readFileSync(head);
+      const request = message(preview.revoke);
+      a.accept(request);
+      const latest = readFileSync(head, 'utf8');
+      const timing = directory + '.time';
+      if (suffix === '.head.next') {
+        unlinkSync(timing);
+        expect(open().status(5)).toMatchObject({
+          hold: true,
+          unknown: false,
+          receipt: { source: request, delayMs: null },
+        });
+        expect(() => open().send(nonce, () => undefined)).toThrow(/revoked/);
+        writeFileSync(head + '.next', latest);
+      }
+      const surviving = directory + suffix;
+      const evidence = readFileSync(surviving);
+      unlinkSync(join(directory, latest));
+      writeFileSync(head, before);
+      const effect = vi.fn(() => undefined);
+      expect.soft(open().status(null)).toMatchObject({ hold: true, unknown: true });
+      expect.soft(() => open().beginEffect(nonce, effect)).toThrow(/unknown/);
+      expect.soft(effect).not.toHaveBeenCalled();
+      expect.soft(() => open().preview()).toThrow(/unknown/);
+      expect.soft(() => open().registerPreparation()).toThrow(/unknown/);
+      expect.soft(() => open().reserve()).toThrow(/unknown/);
+      expect.soft(() => open().send(nonce, effect)).toThrow(/unknown/);
+      expect.soft(() => open().accept(request)).toThrow(/unknown/);
+      rmSync(directory, { recursive: true });
+      unlinkSync(head);
+      expect(() => open().registerPreparation()).toThrow(/unknown/);
+      expect(readFileSync(surviving)).toEqual(evidence);
+      expect(existsSync(directory)).toBe(false);
+    },
+  );
+
+  it('blocks a mixed restore with a genuine preparation snapshot from another task', async () => {
+    const { settings, open } = await setup();
+    const a = open();
+    a.registerPreparation();
+    const nonce = a.reserve();
+    const root = settings.directory;
+    const dirA = join(
+      root,
+      readdirSync(root).find((name) => !name.endsWith('.head'))!,
+    );
+    const target = { ...settings.scope.target, taskId: 'two', workflowId: 'aw/task/neutral/two' };
+    const b = open({
+      scope: { ...settings.scope, target, consentId: 'consent-B', preparationId: 'prep-B' },
+    });
+    b.registerPreparation();
+    const dirB = join(
+      root,
+      readdirSync(root).find((name) => !name.endsWith('.head') && join(root, name) !== dirA)!,
+    );
+    const firstB = readdirSync(dirB)[0]!;
+    unlinkSync(
+      join(
+        dirA,
+        readdirSync(dirA).find((name) => name.startsWith('0-'))!,
+      ),
+    );
+    writeFileSync(join(dirA, firstB), readFileSync(join(dirB, firstB)));
+    const send = vi.fn(() => undefined);
+    expect.soft(() => open().send(nonce, send)).toThrow(/unknown/);
+    expect.soft(send).not.toHaveBeenCalled();
+    expect(open().status(null)).toMatchObject({ unknown: true, hold: true });
+    expect(b.reserve()).toBeTruthy();
+  });
+
   it('detects a replaced primary journal and requires an authorized owner and exact revision', async () => {
     const { settings, open, f, message } = await setup();
     const a = open(),
@@ -3568,7 +3652,7 @@ describe('host revocation', () => {
     const request = message(a.registerPreparation().revoke);
     message('unrelated private text');
     expect(a.accept(request)).toMatchObject({ delayMs: null });
-    expect(a.status(-10).message).toContain('неизвестна');
+    expect(a.status(-10).message).toMatch(/неизвестна.*нет сопоставимых отметок/i);
     for (const entry of readdirSync(settings.directory, { recursive: true, encoding: 'utf8' })) {
       const file = join(settings.directory, entry);
       if (lstatSync(file).isFile())

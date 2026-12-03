@@ -20,14 +20,23 @@ export function revocationPreview(binding: StartScope & { threadId: string; work
 }
 
 export function revocationMessage(
-  receipt: { delayMs: number | null; mayHaveSent: boolean; startNonce: string | null } | null,
+  receipt: {
+    acceptedAtMs: number | null;
+    delayMs: number | null;
+    mayHaveSent: boolean;
+    startNonce: string | null;
+  } | null,
   waitedMs: number | null,
 ) {
   const duration = receipt === null ? waitedMs : receipt.delayMs;
   const delay =
     duration !== null && Number.isSafeInteger(duration) && duration >= 0
       ? `${duration} мс`
-      : 'неизвестна';
+      : receipt === null
+        ? 'неизвестна, нет местного замера ожидания'
+        : receipt.acceptedAtMs === null
+          ? 'неизвестна, нет подтверждённого замера при приёме'
+          : 'неизвестна, нет сопоставимых отметок времени сообщения и приёма';
   if (receipt === null)
     return `Приём отзыва хостом не подтверждён. Длительность ожидания ${delay}. Запуск ещё возможен.`;
   const action = receipt.mayHaveSent

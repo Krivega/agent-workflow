@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import type {
@@ -58,6 +58,10 @@ function stamp(bytes: Buffer) {
 // missing evidence must never fall back to an earlier permission to send.
 function history(directory: string) {
   const head = directory + '.head';
+  const next = head + '.next';
+  const timing = directory + '.time';
+  // A surviving side file is evidence even if it is unreadable or a broken link.
+  const present = (path: string) => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
   function read() {
     try {
       const names = readdirSync(directory).sort();
@@ -68,26 +72,29 @@ function history(directory: string) {
       const snapshots = names.map((name, index) => {
         const bytes = readPrivateFile(join(directory, name));
         requireContract(name === index + '-' + digest(bytes), unknown);
-        return bytes;
+        const snapshot = object(JSON.parse(bytes.toString()) as unknown);
+        requireContract(snapshot.previous === (names[index - 1] ?? null), unknown);
+        return snapshot.state;
       });
       syncDirectory(dirname(head));
       // Only the host writes the bounded sequence (prepare, reserve, send, revoke).
-      // Verify every immutable byte string against its position before decoding.
-      return { count: names.length, state: JSON.parse(snapshots.at(-1)!.toString()) as State };
+      // Each verified name commits to the exact predecessor, including its hash.
+      const state = snapshots.at(-1) as State;
+      requireContract(!present(next) && (state.receipt !== null || !present(timing)), unknown);
+      return { names, state };
     } catch (cause) {
       throw new Error(unknown, { cause });
     }
   }
-  function append(count: number, state: State) {
-    const bytes = Buffer.from(JSON.stringify(state));
-    const name = count + '-' + digest(bytes);
+  function append(names: string[], state: State) {
+    const bytes = Buffer.from(JSON.stringify({ previous: names.at(-1) ?? null, state }));
+    const name = names.length + '-' + digest(bytes);
     publishFile(join(directory, name), bytes);
-    const next = head + '.next';
     publishFile(next, Buffer.from(name));
     renameSync(next, head);
     syncDirectory(dirname(head));
   }
-  return { read, append, exists: () => existsSync(directory) || existsSync(head) };
+  return { read, append, timing, exists: () => [directory, head, next, timing].some(present) };
 }
 
 // The prohibition must survive an interrupted time measurement. Sample the
@@ -149,7 +156,7 @@ export function hostStartAdmission(settings: {
     'start-v2-' + digest(JSON.stringify([target.projectId, target.taskId])),
   );
   const journal = history(directory);
-  const timing = directory + '.time';
+  const { timing } = journal;
   const preview = revocationPreview(binding);
   function locked<T>(run: () => T) {
     return withAdmissionLock(root, run);
@@ -195,7 +202,7 @@ export function hostStartAdmission(settings: {
           const observed = source.read(transcript);
           mkdirSync(directory, { mode: 0o700 });
           syncDirectory(root);
-          journal.append(0, {
+          journal.append([], {
             binding,
             transcript,
             identity: observed.identity,
@@ -216,20 +223,20 @@ export function hostStartAdmission(settings: {
     },
     reserve() {
       return locked(() => {
-        const { count, state } = load();
+        const { names, state } = load();
         const admission = check(state);
         if (state.reservation !== null) return state.reservation.startNonce;
         const startNonce = randomBytes(32).toString('hex');
-        journal.append(count, { ...state, reservation: { startNonce, admission } });
+        journal.append(names, { ...state, reservation: { startNonce, admission } });
         return startNonce;
       });
     },
     send<T>(startNonce: string, send: (nonce: string, admission: ArtifactRef) => T) {
       const admission = locked(() => {
-        const { count, state } = load();
+        const { names, state } = load();
         const checked = check(state);
         requireContract(state.reservation?.startNonce === startNonce, conflict);
-        journal.append(count, { ...state, mayHaveSent: true });
+        journal.append(names, { ...state, mayHaveSent: true });
         return checked;
       });
       // Only this caller crossed the durable boundary. Never await transport under the lock.
@@ -249,7 +256,7 @@ export function hostStartAdmission(settings: {
     },
     accept(request: NativeTaskPrimarySource) {
       return locked(() => {
-        const { count, state } = load();
+        const { names, state } = load();
         if (state.receipt !== null) {
           requireContract(same(state.receipt.source, request), conflict);
           return timedReceipt(timing, state.receipt);
@@ -279,7 +286,7 @@ export function hostStartAdmission(settings: {
           startNonce: state.reservation?.startNonce ?? null,
           mayHaveSent: state.mayHaveSent,
         };
-        journal.append(count, { ...state, receipt });
+        journal.append(names, { ...state, receipt });
         try {
           const acceptedAtMs = Date.now();
           const created = object(selected.internal_chat_message_metadata_passthrough).create_time;
