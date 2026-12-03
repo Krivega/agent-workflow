@@ -691,6 +691,10 @@
       "owner": "workflow"
     },
     {
+      "path": "tests/temporal/agentAutonomyBaseline.test.ts",
+      "owner": "workflow"
+    },
+    {
       "path": "tests/temporal/arbitration.test.ts",
       "owner": "workflow"
     },

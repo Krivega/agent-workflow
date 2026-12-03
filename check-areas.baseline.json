@@ -679,6 +679,10 @@
       "project": "unit"
     },
     {
+      "path": "tests/temporal/agentAutonomyBaseline.test.ts",
+      "project": "unit"
+    },
+    {
       "path": "tests/temporal/arbitration.test.ts",
       "project": "unit"
     },
