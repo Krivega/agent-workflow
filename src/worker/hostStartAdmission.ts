@@ -390,21 +390,29 @@ export function hostStartAdmission(settings: {
           const { state } = load();
           const receipt = state.receipt === null ? null : timedReceipt(timing, state.receipt);
           const unsupported = !supported(state);
+          const obsolete =
+            state.preparation !== undefined && state.preparation.version !== evidenceVersion;
+          const restriction = obsolete
+            ? ' Доказательство подготовки устарело. Новые действия запрещены.'
+            : unsupported
+              ? ' В этом режиме отправитель не может начать новые действия.'
+              : '';
+          const pendingAction = state.mayHaveSent
+            ? 'Отправка уже допущена. Сверьте исход ' +
+              state.reservation!.startNonce +
+              ' без повтора.'
+            : obsolete
+              ? 'Отправка не допущена.'
+              : unsupported
+                ? 'В совместимом режиме запуск ещё возможен.'
+                : undefined;
           return {
             unknown: false,
             receipt,
             hold: receipt !== null || unsupported,
             mayHaveSent: state.mayHaveSent,
             startNonce: state.reservation?.startNonce ?? null,
-            message:
-              (unsupported && receipt === null
-                ? 'Доказательство подготовки несовместимо. Новые действия запрещены. Приём отзыва не подтверждён.'
-                : revocationMessage(receipt, waitedMs)) +
-              (receipt === null && state.mayHaveSent
-                ? ' Отправка уже допущена. Сверьте исход ' +
-                  state.reservation!.startNonce +
-                  ' без повтора.'
-                : ''),
+            message: revocationMessage(receipt, waitedMs, pendingAction) + restriction,
           };
         });
       } catch {

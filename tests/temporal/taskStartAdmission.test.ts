@@ -3823,6 +3823,16 @@ describe('host preparation', () => {
         receipt: null,
         message: expect.stringMatching(/подготовк/) as unknown,
       });
+
+      for (const gate of [open(), hostStartAdmission(base)]) {
+        const waiting = gate.status(81).message;
+        expect.soft(waiting).toMatch(/приём отзыва хостом не подтверждён/i);
+        expect.soft(waiting).toContain('81 мс');
+        expect.soft(waiting).toMatch(/доказательство подготовки устарело/i);
+        expect.soft(waiting).not.toMatch(/запуск ещё возможен/i);
+        expect.soft(gate.status(null).message).toMatch(/неизвестна.*нет местного замера ожидания/i);
+        if (sent) expect.soft(waiting).toContain(nonce);
+      }
       const effect = vi.fn(() => undefined);
       expect(() => open().registerPreparation()).toThrow();
       expect(() => open().preview()).toThrow();
@@ -3841,6 +3851,44 @@ describe('host preparation', () => {
       expect(open().accept(request)).toEqual(receipt);
     },
   );
+
+  it('warns that a compatible sender can still start while the wrong mode waits for revocation', async () => {
+    const { open, base, approve, f } = await setup(false);
+    const { revoke } = open().registerPreparation();
+    await approve();
+    const nonce = open().reserve();
+    const wrong = hostStartAdmission(base);
+    const pending = wrong.status(94);
+    expect(pending).toMatchObject({
+      hold: true,
+      unknown: false,
+      receipt: null,
+      mayHaveSent: false,
+      startNonce: nonce,
+    });
+    expect.soft(pending.message).toMatch(/приём отзыва хостом не подтверждён/i);
+    expect.soft(pending.message).toContain('94 мс');
+    expect.soft(pending.message).toMatch(/в этом режиме/i);
+    expect.soft(pending.message).toMatch(/запуск ещё возможен/i);
+    expect.soft(pending.message).not.toMatch(/устарело/i);
+    expect.soft(wrong.status(null).message).toMatch(/неизвестна.*нет местного замера ожидания/i);
+    const send = vi.fn(() => undefined);
+    expect(() => wrong.send(nonce, send)).toThrow();
+    expect(open().status(null).hold).toBe(false);
+    open().send(nonce, send);
+    expect(send).toHaveBeenCalledTimes(1);
+    const sent = wrong.status(103);
+    expect(sent).toMatchObject({ hold: true, mayHaveSent: true, startNonce: nonce });
+    expect(sent.message).toContain('103 мс');
+    expect(sent.message).toContain(nonce);
+    expect(sent.message).toMatch(/без повтора/i);
+    const receipt = wrong.accept(f.agree(revoke, 'revoke'));
+    const accepted = wrong.status(104);
+    expect(accepted).toMatchObject({ hold: true, mayHaveSent: true, startNonce: nonce, receipt });
+    expect(accepted.message).toMatch(/хост принял отзыв/i);
+    expect(accepted.message).not.toMatch(/запуск ещё возможен|104 мс/i);
+    expect(open().status(null).receipt).toEqual(receipt);
+  });
   it.each(['preview', 'registerPreparation', 'reserve'] as const)(
     'retains B across reopening after a repeated %s',
     async (action) => {
