@@ -639,7 +639,35 @@ export function requireUnpreparedTask(
   }
 }
 
+// Compare existing directory identities, including equality and aliases on
+// case-insensitive filesystems. A future inventory may not exist at enrollment.
+function containsDirectory(parent: string, child: string) {
+  const stat = (path: string) => lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  const root = stat(parent);
+  if (root === undefined) return false;
+  for (let path = child; ; path = dirname(path)) {
+    const current = stat(path);
+    if (current?.dev === root.dev && current.ino === root.ino) return true;
+    if (dirname(path) === path) return false;
+  }
+}
+
+function separate(left: string, right: string) {
+  return !containsDirectory(left, right) && !containsDirectory(right, left);
+}
+
+export function checkPreparedStorage(home: string, owner: PreparedOwner) {
+  const sender = dirname(owner.directory);
+  const common = dirname(home);
+  const outside = external(owner.registrationDirectory);
+  requireContract(
+    separate(sender, common) && separate(sender, outside) && separate(common, outside),
+    preparedUnknown,
+  );
+}
+
 function ownerDirectories(home: string, owner: PreparedOwner) {
+  checkPreparedStorage(home, owner);
   const directory = owner.registrationDirectory;
   const common = dirname(home);
   requireContract(directory !== common && !directory.startsWith(common + sep), preparedUnknown);
@@ -755,7 +783,9 @@ export function independentTaskHold(
         requireContract(readPrivateFile(marker).toString() === hash, preparedUnknown);
       }
       syncDirectory(directory);
-      confirmed = true;
+      // A mark inside the sender rollback is still a prohibition, but cannot
+      // protect against losing that sender. Re-evaluate even old receipts.
+      if (separate(dirname(owner.directory), dirname(dirname(directory)))) confirmed = true;
     } catch {
       // Keep checking the other keys. The sender's prohibition stands even
       // when no independent copy can be confirmed.

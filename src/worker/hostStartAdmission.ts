@@ -25,6 +25,7 @@ import { parseTaskHumanTarget } from '../policy/taskHuman.js';
 import {
   checkTaskPolicyExtension,
   checkPreparedTask,
+  checkPreparedStorage,
   independentTaskHold,
   pinPreparedTask,
   requireUnpreparedTask,
@@ -417,7 +418,9 @@ export function hostStartAdmission(settings: {
         else {
           const checked = inspect();
           const observed = source.read(transcript);
-          const initial = checked === undefined ? {} : { preparation: evidence(checked) };
+          const initial = checked === undefined ? undefined : evidence(checked);
+          if (initial !== undefined)
+            checkPreparedStorage(initial.policy.policy.home, ownerOf(initial));
           requireUnpreparedTask(
             taskBackendHome(binding.workspace),
             target.projectId,
@@ -429,7 +432,7 @@ export function hostStartAdmission(settings: {
           mkdirSync(directory, { mode: 0o700 });
           syncDirectory(root);
           append([], {
-            ...initial,
+            ...(initial === undefined ? {} : { preparation: initial }),
             binding,
             transcript,
             identity: observed.identity,

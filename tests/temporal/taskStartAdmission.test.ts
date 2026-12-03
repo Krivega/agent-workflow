@@ -4295,6 +4295,95 @@ describe('host preparation', () => {
     },
   );
 
+  async function nestedSender(layout: 'registration' | 'equal' | 'git') {
+    const test = await setup(false);
+    const { f, base, policy, a, value } = test;
+    const sender = layout === 'git' ? f.workspace : join(f.root, 'nested-sender');
+    const registration =
+      layout === 'git' ? f.root : layout === 'equal' ? sender : join(sender, 'registered');
+    if (layout !== 'git') {
+      mkdirSync(registration, { recursive: true, mode: 0o700 });
+      const path = join(registration, 'worker.json');
+      cpSync(a.registration.path, path);
+      test.write({ ...policy, bindings: [{ ...a, registration: { ...a.registration, path } }] });
+    }
+    const { scope } = test.inspect();
+    const open = (directory: string) =>
+      hostStartAdmission({
+        ...base,
+        directory,
+        scope,
+        preparation: {
+          readInput: () => value,
+          consent: () => {
+            throw Error('no consent');
+          },
+        },
+      });
+    const git = join(f.home, 'backend-assignments');
+    const external = join(registration, '.agent-workflow-preparations');
+    return {
+      f,
+      sender,
+      original: base.directory,
+      open,
+      git,
+      external,
+      outside: layout === 'git' ? external : git,
+    };
+  }
+
+  it.each(['registration', 'equal', 'git'] as const)(
+    'refuses nested sender storage before enrollment (%s)',
+    async (layout) => {
+      const { sender, open, git, external } = await nestedSender(layout);
+      expect(() => open(sender).registerPreparation()).toThrow('backend-prepared-unknown');
+      expect(readdirSync(sender).some((name) => name.startsWith('start-v2-'))).toBe(false);
+      expect(existsSync(git)).toBe(false);
+      expect(existsSync(external)).toBe(false);
+    },
+  );
+
+  it.each([
+    ['registration', false],
+    ['equal', true],
+    ['git', false],
+    ['git', true],
+  ] as const)(
+    'keeps old nested sender prohibitions but counts only surviving independent marks (%s, prior receipt %s)',
+    async (layout, prior) => {
+      const { f, sender, original, open, git, external, outside } = await nestedSender(layout);
+      const { revoke } = open(original).registerPreparation();
+      const request = f.agree(revoke, 'withdraw');
+      if (prior) expect(open(original).accept(request)).toMatchObject({ independentHold: true });
+      // Recreate the previous layout. Only the owner's references store the
+      // sender path. Keep the real snapshots, timing and their hashes intact.
+      const journal = historyDirectory(original);
+      for (const name of readdirSync(original))
+        renameSync(join(original, name), join(sender, name));
+      for (const root of [git, external]) {
+        for (const name of readdirSync(root, { recursive: true, encoding: 'utf8' })) {
+          const path = join(root, name);
+          if (!lstatSync(path).isFile()) continue;
+          const row = JSON.parse(readFileSync(path, 'utf8')) as { owner: { directory: string } };
+          expect(row.owner.directory).toBe(journal);
+          row.owner.directory = join(sender, journal.slice(original.length + 1));
+          writeFileSync(path, JSON.stringify(row));
+        }
+      }
+      const failed = outside + '.unavailable';
+      renameSync(outside, failed);
+      const receipt = open(sender).accept(request);
+      expect(receipt).toMatchObject({ independentHold: false, mayHaveSent: null });
+      expect(open(sender).status(null)).toMatchObject({ unknown: true, hold: true, receipt });
+      expect(open(sender).status(null).message).toMatch(/восстановлен/);
+      expect(open(sender).accept(request)).toEqual(receipt);
+      renameSync(failed, outside);
+      expect(open(sender).accept(request)).toEqual({ ...receipt, independentHold: true });
+      expect(open(sender).status(null)).toMatchObject({ unknown: true, hold: true });
+    },
+  );
+
   it('publishes the locator only after reserving A externally and preserves independent B on interruption', async () => {
     const test = await setup(false);
     const { f, a, b, write, add, open } = test;
