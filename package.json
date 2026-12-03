@@ -67,6 +67,8 @@
     "examples/temporal-host/tnas-tunnel.example.plist",
     "examples/neutral/**/*.md",
     "examples/neutral/**/*.json",
+    "examples/task-templates/*.md",
+    "examples/task-templates/catalog/**/*.json",
     "docs/current-chat/*.md",
     "docs/design/api-contract.md",
     "docs/quality/agent-workflow-contracts.md",

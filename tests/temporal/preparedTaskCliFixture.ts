@@ -10,8 +10,13 @@ import { pinBackendFixture } from '../backendPolicyFixture.js';
 import { taskStartConsentText, taskStartTarget } from '../../src/policy/taskStartAdmission.js';
 import { substantialTaskFixture } from './substantialTaskFixture.js';
 
-export async function preparedTaskCliFixture(card: string, human: string, taskId = 'one') {
-  const f = substantialTaskFixture(),
+export async function preparedTaskCliFixture(
+  card: string,
+  human: string,
+  taskId = 'one',
+  extraRoles: readonly string[] = [],
+) {
+  const f = substantialTaskFixture(extraRoles),
     declaration = f.substantialInput.admission,
     preparation = declaration.preparation,
     registration = {

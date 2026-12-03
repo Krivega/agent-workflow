@@ -8,6 +8,9 @@
 вход SDK версии 12 и регистрацию Worker. Запускайте их из корня зарегистрированной рабочей
 копии. Синтаксис команд доступен через `agent-workflow task-chat --help`.
 
+Для карточки с блоком `task-template` сначала [подготовьте шаблон и согласуйте маршрут](docs/temporal-sdk.md#шаблон-изменения-api-и-два-маршрута).
+Команды ниже показывают запуск обычной карточки.
+
 ```sh
 agent-workflow task-chat preview --temporal-input input12.json --temporal-registration "$AW_REGISTRATION"
 ```

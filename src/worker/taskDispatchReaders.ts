@@ -13,9 +13,15 @@ function command(binary: string, args: string[]) {
   });
 }
 
-type ReaderProcess = { pid: number; cwd?: string; argv: string[]; startedAt?: number };
+type ReaderProcess = {
+  pid: number;
+  cwd?: string;
+  argv: string[];
+  mac?: { second: number; observedAt: number };
+};
 
 function* macReaders(): Generator<ReaderProcess> {
+  const observedAt = Date.now();
   const directories = new Map<number, string>();
   let pid = 0;
   for (const line of command('/usr/sbin/lsof', ['-nP', '-d', 'cwd', '-Fpn']).split('\n')) {
@@ -42,7 +48,7 @@ function* macReaders(): Generator<ReaderProcess> {
       pid,
       ...(cwd === undefined ? {} : { cwd }),
       argv: [process[3]!],
-      startedAt: Date.parse(process[2]!),
+      mac: { second: Date.parse(process[2]!), observedAt },
     };
   }
 }
@@ -90,6 +96,51 @@ function linuxStartedAt(pid: number) {
   return Number(boot[1]) * 1000 + (ticks * 1000) / frequency;
 }
 
+// Darwin sys/proc_info.h: PROC_PIDTBSDINFO (3), struct proc_bsdinfo.
+// Validate the returned size and PID before using the final timeval fields.
+const macStartQuery = `
+import ctypes, struct, sys
+pid = int(sys.argv[1])
+layout = struct.Struct("=12I48s6IQQ")
+info = ctypes.create_string_buffer(layout.size)
+query = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo
+query.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+if query(pid, 3, 0, info, layout.size) != layout.size:
+    sys.exit(1)
+fields = layout.unpack(info.raw)
+seconds, micros = fields[-2:]
+if fields[3] != pid or micros >= 1000000:
+    sys.exit(1)
+print(seconds * 1000000 + micros)
+`;
+
+function registrationPredatesStart(reader: ReaderProcess, changed: bigint) {
+  if (reader.mac === undefined) {
+    const start = linuxStartedAt(reader.pid);
+    return Number.isFinite(start) && changed <= BigInt(Math.floor(start * 1000)) * 1000n;
+  }
+  const { second, observedAt } = reader.mac;
+  if (!Number.isFinite(second)) return false;
+  const lower = BigInt(second) * 1_000_000n;
+  if (changed <= lower) return true;
+  const upper = lower + 1_000_000_000n;
+  if (changed >= upper) return false;
+  try {
+    const value = command('/usr/bin/python3', [
+      '-I',
+      '-S',
+      '-c',
+      macStartQuery,
+      String(reader.pid),
+    ]).trim();
+    const start = BigInt(value) * 1000n;
+    // A replacement PID created during the inventory cannot establish the original start.
+    return changed <= start && start < upper && start < BigInt(observedAt) * 1_000_000n;
+  } catch {
+    return false;
+  }
+}
+
 function workerRegistrationPaths(process: ReaderProcess, inScope: (path: string) => boolean) {
   const command = process.argv.join(' ');
   const worker =
@@ -97,20 +148,21 @@ function workerRegistrationPaths(process: ReaderProcess, inScope: (path: string)
   if (worker === null) return false;
   const root = text(worker[1]).replace(/^(['"])(.*)\1$/u, '$2');
   requireContract(isAbsolute(root), 'task-dispatch-policy-reader-observer');
-  const times: number[] = [];
+  let changed = 0n;
   function readConfig(path: string) {
-    const before = lstatSync(path);
+    const before = lstatSync(path, { bigint: true });
     requireContract(before.isFile(), 'task-dispatch-policy-reader-observer');
     const content = object(JSON.parse(readFileSync(path, 'utf8')) as unknown);
-    const after = lstatSync(path);
+    const after = lstatSync(path, { bigint: true });
     requireContract(
       before.ino === after.ino &&
         before.dev === after.dev &&
-        before.ctimeMs === after.ctimeMs &&
-        before.mtimeMs === after.mtimeMs,
+        before.ctimeNs === after.ctimeNs &&
+        before.mtimeNs === after.mtimeNs,
       'task-dispatch-policy-reader-observer',
     );
-    times.push(after.ctimeMs, after.mtimeMs);
+    if (after.ctimeNs > changed) changed = after.ctimeNs;
+    if (after.mtimeNs > changed) changed = after.mtimeNs;
     return content;
   }
   const settings = readConfig(join(root, 'worker.json'));
@@ -122,9 +174,8 @@ function workerRegistrationPaths(process: ReaderProcess, inScope: (path: string)
     return text(object(config.registration).workspaceRoot);
   });
   if (paths.some(inScope)) return true;
-  const start = process.startedAt ?? linuxStartedAt(process.pid);
   requireContract(
-    Number.isFinite(start) && times.every((changed) => changed <= start),
+    registrationPredatesStart(process, changed),
     'task-dispatch-policy-reader-observer',
   );
   return false;

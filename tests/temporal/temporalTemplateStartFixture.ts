@@ -19,90 +19,48 @@ import {
   publishTaskTemplateCatalog,
   publishTemplateApproval,
 } from '../../src/adapters/project/taskTemplates.js';
-import type { RouteStep } from '../../src/contracts/taskTemplates.js';
+import { parseRouteDefinition, parseTemplateDefinition } from '../../src/policy/taskTemplates.js';
 import { preparedTaskCliFixture } from './preparedTaskCliFixture.js';
 
 export async function temporalTemplateStartFixture(
-  card: string,
   human: string,
   name: 'standard' | 'audit',
   directories: string[],
 ) {
-  const selection = { template: { name: 'api', version: 1 }, route: { name, version: 1 } };
-  const f = await preparedTaskCliFixture(
-    card + '\n```task-template\n' + JSON.stringify(selection) + '\n```\n',
-    human,
-    name,
-  );
-  const { project } = f.input.admission.preparation;
-  const role = project.roles[0]!.id;
-  const output = { name: 'findings', kind: 'review-findings', version: 1 };
-  const routes = ['standard', 'audit'].map((name) => {
-    const planning = name === 'standard' ? 'inspect' : 'compare';
-    const steps: RouteStep[] = [
-      {
-        id: planning,
-        role,
-        phase: 'planning',
-        task: planning,
-        optional: false,
-        outputs: [output],
-        inputs: [],
-      },
-      {
-        id: 'verify',
-        role: project.roles[1]!.id,
-        phase: 'planning',
-        task: 'Verify the expected checks',
-        optional: false,
-        outputs: [output],
-        inputs: [],
-      },
-      {
-        id: 'check',
-        role,
-        phase: 'acceptance',
-        task: 'Check the findings',
-        optional: false,
-        outputs: [],
-        inputs: [planning, 'verify'].map((step) => ({ step, ...output })),
-      },
-    ];
-    return { schemaVersion: 1, projectId: project.projectId, name, version: 1, steps };
-  });
-  const template = {
-    schemaVersion: 1,
-    projectId: project.projectId,
-    ...selection.template,
-    routes: {
-      default: { name: 'standard', version: 1 },
-      alternatives: [{ name: 'audit', version: 1 }],
-    },
-    assignments: [{ role, task: 'Review the API', allowedTasks: [] }],
-    checks: ['validate'],
-    criteria: [],
-  };
-  for (const [path, value] of [
-    ['catalog/templates/api/1.json', template],
-    ...routes.map((route) => ['catalog/routes/' + route.name + '/1.json', route] as const),
-  ] as const) {
+  const example = (path: string) =>
+    readFileSync(new URL('../../examples/task-templates/' + path, import.meta.url), 'utf8');
+  const f = await preparedTaskCliFixture(example(name + '.md'), human, name, [
+    'architect',
+    'auditor',
+  ]);
+  const paths = [
+    'catalog/templates/api/1.json',
+    'catalog/routes/standard/1.json',
+    'catalog/routes/audit/1.json',
+  ];
+  const routes = paths.slice(1).map((path) => parseRouteDefinition(JSON.parse(example(path))));
+  for (const path of paths) {
     const file = join(f.workspace, path);
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify(value));
+    writeFileSync(file, example(path));
   }
   const git = (...args: string[]) =>
     execFileSync('git', args, { cwd: f.workspace, encoding: 'utf8' }).trim();
-  git('add', '--', 'catalog');
-  git(
-    '-c',
-    'user.name=Template Test',
-    '-c',
-    'user.email=template@example.test',
-    'commit',
-    '-qm',
-    'Pin route catalog',
-  );
+  function commitCatalog() {
+    git('add', '--', 'catalog');
+    git(
+      '-c',
+      'user.name=Template Test',
+      '-c',
+      'user.email=template@example.test',
+      'commit',
+      '-qm',
+      'Pin route catalog',
+    );
 
+    return git('rev-parse', 'HEAD');
+  }
+  const commit = commitCatalog();
   const directory = realpathSync(mkdtempSync('/tmp/aw-route-approval-'));
   directories.push(directory);
   const observationSocket = join(directory, 'observer.sock');
@@ -126,7 +84,7 @@ export async function temporalTemplateStartFixture(
       prefix: { sha256: digest(initial), bytes: initial.length },
     },
   };
-  const taskTemplates = { path: 'catalog', commit: git('rev-parse', 'HEAD'), approval };
+  const taskTemplates = { path: 'catalog', commit, approval };
   const registration = { ...f.config.registration, taskTemplates };
   publishTaskTemplateCatalog(registration, taskTemplates);
   const native = nativeTaskSource(f.store, {
@@ -193,6 +151,30 @@ export async function temporalTemplateStartFixture(
     registration,
     routes,
     confirm,
+    publishNextVersion() {
+      const template = parseTemplateDefinition(JSON.parse(example('catalog/templates/api/1.json')));
+      const route = routes.find((row) => row.name === name)!;
+      const next = {
+        ...route,
+        version: 2,
+        steps: route.steps.map((step) =>
+          step.id === 'check' ? { ...step, role: 'reviewer' } : step,
+        ),
+      };
+      writeFileSync(join(f.workspace, 'catalog/routes', name, '2.json'), JSON.stringify(next));
+      writeFileSync(
+        join(f.workspace, 'catalog/templates/api/2.json'),
+        JSON.stringify({
+          ...template,
+          version: 2,
+          routes: { default: { name, version: 2 }, alternatives: [] },
+        }),
+      );
+      const catalog = { ...taskTemplates, commit: commitCatalog() };
+      const updated = { ...registration, taskTemplates: catalog };
+      publishTaskTemplateCatalog(updated, catalog);
+      return updated;
+    },
     async withApproval<T>(run: () => Promise<T>) {
       desktop.listen(observationSocket);
       await once(desktop, 'listening');

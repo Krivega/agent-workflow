@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "projectId": "neutral",
+  "name": "api",
+  "version": 1,
+  "routes": {
+    "default": {
+      "name": "standard",
+      "version": 1
+    },
+    "alternatives": [
+      {
+        "name": "audit",
+        "version": 1
+      }
+    ]
+  },
+  "assignments": [
+    {
+      "role": "reviewer",
+      "task": "Все клиенты",
+      "allowedTasks": [
+        "Мобильные клиенты",
+        "Настольные клиенты"
+      ]
+    }
+  ],
+  "checks": [
+    "validate"
+  ],
+  "criteria": []
+}

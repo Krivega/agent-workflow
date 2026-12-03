@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "projectId": "neutral",
+  "name": "audit",
+  "version": 1,
+  "steps": [
+    {
+      "id": "compare",
+      "role": "reviewer",
+      "phase": "planning",
+      "task": "Перечислите затронутые версии клиентов и методы API в выбранной области.",
+      "optional": false,
+      "outputs": [
+        {
+          "name": "findings",
+          "kind": "review-findings",
+          "version": 1
+        }
+      ],
+      "inputs": []
+    },
+    {
+      "id": "verify",
+      "role": "auditor",
+      "phase": "planning",
+      "task": "Проверьте тесты совместимости с прежними версиями API.",
+      "optional": false,
+      "outputs": [
+        {
+          "name": "findings",
+          "kind": "review-findings",
+          "version": 1
+        }
+      ],
+      "inputs": []
+    },
+    {
+      "id": "check",
+      "role": "architect",
+      "phase": "acceptance",
+      "task": "Сопоставьте список клиентов и покрытие. Оцените риск несовместимости.",
+      "optional": false,
+      "outputs": [],
+      "inputs": [
+        {
+          "step": "compare",
+          "name": "findings",
+          "kind": "review-findings",
+          "version": 1
+        },
+        {
+          "step": "verify",
+          "name": "findings",
+          "kind": "review-findings",
+          "version": 1
+        }
+      ]
+    }
+  ]
+}

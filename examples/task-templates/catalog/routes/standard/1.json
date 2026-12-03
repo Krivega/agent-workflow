@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "projectId": "neutral",
+  "name": "standard",
+  "version": 1,
+  "steps": [
+    {
+      "id": "inspect",
+      "role": "reviewer",
+      "phase": "planning",
+      "task": "Перечислите затронутые версии клиентов и методы API в выбранной области.",
+      "optional": false,
+      "outputs": [
+        {
+          "name": "findings",
+          "kind": "review-findings",
+          "version": 1
+        }
+      ],
+      "inputs": []
+    },
+    {
+      "id": "verify",
+      "role": "tester",
+      "phase": "planning",
+      "task": "Сверьте покрытие методов API тестами.",
+      "optional": false,
+      "outputs": [
+        {
+          "name": "findings",
+          "kind": "review-findings",
+          "version": 1
+        }
+      ],
+      "inputs": []
+    },
+    {
+      "id": "check",
+      "role": "architect",
+      "phase": "acceptance",
+      "task": "Сопоставьте список клиентов и покрытие. Оцените риск несовместимости.",
+      "optional": false,
+      "outputs": [],
+      "inputs": [
+        {
+          "step": "inspect",
+          "name": "findings",
+          "kind": "review-findings",
+          "version": 1
+        },
+        {
+          "step": "verify",
+          "name": "findings",
+          "kind": "review-findings",
+          "version": 1
+        }
+      ]
+    }
+  ]
+}

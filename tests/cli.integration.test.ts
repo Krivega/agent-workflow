@@ -83,7 +83,7 @@ import { startPreparation } from '../src/client/preparation.js';
 import { startReview } from '../src/client/review.js';
 import { startAudit } from '../src/client/audit.js';
 import { controlReader, makeReaderCommand, startControlledReader } from '../src/client/reader.js';
-import { readerTarget } from '../src/policy/readerControl.js';
+import { controlRef, readerTarget } from '../src/policy/readerControl.js';
 import { startLocalAdmission } from '../src/client/localAdmission.js';
 import { makeArchiveCommand, startFinalization } from '../src/client/finalization.js';
 import { finalizationTarget } from '../src/policy/finalization.js';
@@ -2181,7 +2181,7 @@ it.each([
 ] as const)(
   'starts and completes a protected schema 12 template route through the %s',
   async (caller, route, planningStep) => {
-    const fixture = await temporalTemplateStartFixture(card, human, route, directories);
+    const fixture = await temporalTemplateStartFixture(human, route, directories);
     const { f } = fixture;
     const credentials = dispatchCertificates(f.root);
     const environment = await TestWorkflowEnvironment.createLocal({
@@ -2382,10 +2382,11 @@ it.each([
           finishTaskHuman: () => ({ status: 'done', result: ref, projection: ref }),
         },
       });
+      const workflowBundle = await bundleWorkflowCode({ workflowsPath });
       const main = await Worker.create({
         connection: environment.nativeConnection,
         taskQueue,
-        workflowBundle: await bundleWorkflowCode({ workflowsPath }),
+        workflowBundle,
         maxCachedWorkflows: 0,
         activities: {
           ...routes,
@@ -2422,7 +2423,55 @@ it.each([
                 : await previewPreparedLocalTask(f.workspace, prepared, settings);
             expect(preview).toMatchObject({
               status: 'preview',
-              summary: { taskTemplate: { route: { name: route, version: 1 } } },
+              summary: {
+                taskTemplate: {
+                  template: { name: 'api', version: 1 },
+                  routeSelection: {
+                    source: caller === 'CLI' ? 'template' : 'card',
+                    initial: { name: 'standard', version: 1 },
+                    effective: { name: route, version: 1 },
+                  },
+                  assignments: [
+                    {
+                      source: 'card',
+                      initial: { role: 'reviewer', task: 'Все клиенты' },
+                      effective: {
+                        role: 'reviewer',
+                        task: caller === 'CLI' ? 'Мобильные клиенты' : 'Настольные клиенты',
+                      },
+                    },
+                  ],
+                  criteria: [
+                    {
+                      source: 'card',
+                      initial: null,
+                      effective: {
+                        id: 'K1',
+                        text:
+                          caller === 'CLI'
+                            ? 'Старая версия приложения совместима'
+                            : 'Настольный клиент сохраняет совместимость',
+                      },
+                    },
+                  ],
+                  checks: [{ source: 'template', initial: 'validate', effective: 'validate' }],
+                  steps: [
+                    { id: planningStep, role: 'reviewer', inputs: [] },
+                    { id: 'verify', role: caller === 'CLI' ? 'tester' : 'auditor', inputs: [] },
+                    {
+                      id: 'check',
+                      role: 'architect',
+                      profile: 'architect.md',
+                      inputs: producers.map((step) => ({
+                        step,
+                        name: 'findings',
+                        kind: 'review-findings',
+                        version: 1,
+                      })),
+                    },
+                  ],
+                },
+              },
             });
             const previewDigest = String(preview.previewDigest);
             const publication = fixture.confirm(
@@ -2474,6 +2523,14 @@ it.each([
               const held = await historyOf(handle);
               expect(scheduled(held, 'prepareTaskTemplateStep', 'check')).toHaveLength(0);
               expect(scheduled(held, 'verifyTaskTemplateStepOutput', planningStep)).toHaveLength(1);
+              const updated = fixture.publishNextVersion();
+              const { sha256, bytes } = f.admitted.admission.card;
+              expect(
+                readRetainedTaskTemplate(updated, p, controlRef(prepared.result), {
+                  sha256,
+                  bytes,
+                }),
+              ).toEqual((preview.summary as { taskTemplate: unknown }).taskTemplate);
               ledgerAvailable = true;
               await bounded(() => handle.signal('localTaskReconcile'));
             }
@@ -2575,6 +2632,11 @@ it.each([
             const prior = completed(events, second, confirmation);
             expect(prior).toBeGreaterThan(completed(events, first));
             expect(events.indexOf(consumer!)).toBeGreaterThan(prior);
+            await Worker.runReplayHistory(
+              { workflowBundle },
+              await handle.fetchHistory(),
+              workflowId,
+            );
             expect(events.at(-1)?.workflowExecutionCompletedEventAttributes).toBeDefined();
           }),
         ),

@@ -5,7 +5,7 @@ import type { SubstantialPlan } from '../../src/contracts/substantialTask.js';
 import type { ReviewRequest } from '../../src/contracts/review.js';
 import { localTaskFixture } from './localTaskFixture.js';
 import { digest } from '../../src/adapters/artifacts/files.js';
-export function substantialTaskFixture() {
+export function substantialTaskFixture(extraRoles: readonly string[] = []) {
   const f = localTaskFixture();
   writeFileSync(
     join(f.workspace, 'tasks/one.md'),
@@ -24,6 +24,11 @@ export function substantialTaskFixture() {
     'Independently assess the proposed criteria and eventual actual checks.\n',
   );
   f.registration.project.roles.push({ id: 'tester', profile: 'tester.md' });
+  for (const id of extraRoles) {
+    const profile = id + '.md';
+    writeFileSync(join(f.workspace, profile), 'Review API compatibility as ' + id + '.\n');
+    f.registration.project.roles.push({ id, profile });
+  }
   const ref = (locator: string) => ({
     locator,
     hash: digest(readFileSync(join(f.workspace, locator))),

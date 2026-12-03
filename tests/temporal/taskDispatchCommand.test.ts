@@ -270,8 +270,8 @@ describe('host observations before policy publication', () => {
             isFile: () => true,
             dev: 1,
             ino: 2,
-            ctimeMs: state.configTime,
-            mtimeMs: state.configTime,
+            ctimeNs: BigInt(state.configTime) * 1_000_000n,
+            mtimeNs: BigInt(state.configTime) * 1_000_000n,
           }
         : (Reflect.apply(realStat, fs, [path, ...args]) as fs.Stats)) as typeof fs.lstatSync);
     const directories = vi
@@ -331,14 +331,19 @@ describe('host observations before policy publication', () => {
     });
   });
 
-  function macOS(inspect: (state: { lsof: string; ps: string; psError?: Error }) => void) {
+  type MacState = { lsof: string; ps: string; psError?: Error; precise?: string | Error };
+  function macOS(inspect: (state: MacState) => void) {
     const saved = Object.getOwnPropertyDescriptor(process, 'platform')!;
-    const state: { lsof: string; ps: string; psError?: Error } = { lsof: '', ps: '' };
+    const state: MacState = { lsof: '', ps: '' };
     const exec = vi.spyOn(child, 'execFileSync').mockImplementation(((binary: string) => {
       if (binary === '/usr/sbin/lsof') return state.lsof;
       if (binary === '/bin/ps') {
         if (state.psError) throw state.psError;
         return state.ps;
+      }
+      if (binary === '/usr/bin/python3') {
+        if (state.precise instanceof Error) throw state.precise;
+        return state.precise;
       }
       throw new Error('unexpected command: ' + binary);
     }) as typeof child.execFileSync);
@@ -363,7 +368,7 @@ describe('host observations before policy publication', () => {
     }
   }
 
-  const macStart = 'Wed Dec  2 09:00:00 2026';
+  const macStart = 'Wed Dec  2 09:00:00 2020';
 
   it('correlates macOS process paths by PID and aborts when ps fails', () => {
     macOS((state) => {
@@ -401,14 +406,15 @@ describe('host observations before policy publication', () => {
     const registration = join(root, 'external.json');
     fs.writeFileSync(settings, JSON.stringify({ projects: [{ file: registration }] }));
     fs.writeFileSync(registration, JSON.stringify({ registration: { workspaceRoot: workspace } }));
-    let mtimeMs = Date.parse(macStart);
+    const second = BigInt(Date.parse(macStart)) * 1_000_000n;
+    let changed = second;
     const stat = vi.spyOn(fs, 'lstatSync').mockImplementation(((
       path: string,
       ...args: unknown[]
     ) => {
       const result = Reflect.apply(realFs.lstatSync, fs, [path, ...args]) as fs.Stats;
       return path === settings || path === registration
-        ? Object.assign(result, { ctimeMs: mtimeMs, mtimeMs })
+        ? Object.assign(result, { ctimeNs: changed - 1n, mtimeNs: changed })
         : result;
     }) as typeof fs.lstatSync);
     try {
@@ -422,8 +428,30 @@ describe('host observations before policy publication', () => {
           JSON.stringify({ registration: { workspaceRoot: '/outside' } }),
         );
         expect(observed).not.toThrow();
-        mtimeMs += 1;
-        expect(observed).toThrow('task-dispatch-policy-reader-observer');
+        const refused = 'task-dispatch-policy-reader-observer';
+        const start = second / 1000n + 209722n;
+        state.precise = String(start) + '\n';
+        changed = start * 1000n - 1n;
+        expect(observed).not.toThrow();
+        changed = start * 1000n + 1n;
+        expect(observed).toThrow(refused);
+        changed = second + 208000000n;
+        for (const invalid of ['bad', String(start + 1000000n), new Error('unavailable')]) {
+          state.precise = invalid;
+          expect(observed).toThrow(refused);
+        }
+        state.precise = String(start);
+        const now = vi.spyOn(Date, 'now').mockReturnValue(Number(second / 1000000n) + 209);
+        try {
+          expect(observed).toThrow(refused);
+        } finally {
+          now.mockRestore();
+        }
+        state.ps = state.ps.replace(macStart, 'Wed Xxx  2 09:00:00 2020');
+        expect(observed).toThrow(refused);
+        state.ps = state.ps.replace('Wed Xxx  2 09:00:00 2020', macStart);
+        changed = second + 1000000000n;
+        expect(observed).toThrow(refused);
       });
     } finally {
       stat.mockRestore();
