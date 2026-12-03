@@ -125,7 +125,14 @@ export interface TaskSnapshotFields {
   tree: TaskTree;
   commands: Record<
     string,
-    { executable: string; args: readonly string[]; timeoutMs: number; sha256: string }
+    {
+      executable: string;
+      args: readonly string[];
+      timeoutMs: number;
+      sha256: string;
+      definitionFiles?: readonly string[];
+      packageScript?: string;
+    }
   >;
 }
 export type TaskSnapshot = TaskSnapshotFields &

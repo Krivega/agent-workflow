@@ -12,6 +12,13 @@ import type { LocalTaskInput } from '../contracts/localTask.js';
 import { taskTokenUsage } from '../policy/taskTokenUsage.js';
 import { readTaskTokenUsage } from './taskTokenEvidence.js';
 
+// A later phase can retain a previous hold. Only expose the current hold for a result read.
+export function heldTaskEvidence(action: 'status' | 'result', phase: string, held: unknown) {
+  if (action !== 'result' || phase !== 'waiting-human' || held === null || held === undefined)
+    return {};
+  return { evidence: { held: controlRef(held) } };
+}
+
 type UsageContext = { root: string; initial: LocalTaskInput };
 function usage(
   context: UsageContext | undefined,

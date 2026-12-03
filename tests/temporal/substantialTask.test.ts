@@ -254,7 +254,8 @@ describe('prepared task preview', () => {
     'matches previewed commands and write conditions to retained Activity evidence (baseline failure %s)',
     async (baselineFails) => {
       const f = await previewFixture();
-      if (baselineFails) f.registration.commands.smoke.args[1] = 'missing.cjs';
+      // Missing definitions now fail preview. This real check fails on the unmodified source.
+      if (baselineFails) f.registration.commands.smoke.args[1] = 'validate.cjs';
       const { stages, effects } = f.preview().summary;
       const { preparation } = f.input.admission;
       const route = { address: '127.0.0.1:7233', namespace: 'default', taskQueue: 'substantial' };
@@ -335,6 +336,26 @@ describe('prepared task preview', () => {
 });
 
 describe('read-only substantial start checks', () => {
+  it('checks the selected Yarn script against the admitted tree during read-only preview', () => {
+    const f = startFixture();
+    Object.assign(f.registration.commands.validate, { executable: 'yarn', args: ['validate'] });
+    const check = () => substantial.checkSubstantialStartInputs(f.registration, f.input);
+    expect(check).toThrow('task-check-definition-missing');
+    writeFileSync(
+      join(f.workspace, 'package.json'),
+      JSON.stringify({ scripts: { validate: 'node validate.cjs' } }),
+    );
+    f.input.admission.acceptance = f.save({
+      ...f.request,
+      sharedPaths: [...f.request.sharedPaths, 'package.json'],
+    });
+    const before = readdirSync(f.registration.artifactRoot).sort();
+    expect(check().commands.validate).toMatchObject({
+      packageScript: 'validate',
+      definitionFiles: ['package.json'],
+    });
+    expect(readdirSync(f.registration.artifactRoot).sort()).toEqual(before);
+  });
   it('accepts a complete start and an explicitly declared future acceptance file without writing', () => {
     const f = startFixture();
     const { input, registration, workspace } = f;

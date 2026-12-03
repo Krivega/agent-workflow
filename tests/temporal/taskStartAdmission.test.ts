@@ -1322,6 +1322,54 @@ it('observes running and waiting phases and follows the current run without modi
   expect(transport.result).not.toHaveBeenCalled();
 });
 
+it.each(['direct', 'archived'] as const)(
+  'exposes the held receipt only in the waiting result through the %s SDK and CLI',
+  async (route) => {
+    const f = route === 'direct' ? await preparedReadFixture() : await dispatchedReadFixture();
+    const check = f.save({ kind: 'task-checks', status: 'FAIL' });
+    const held = f.save({
+      kind: 'task-execution-held',
+      input: f.input,
+      progress: { phase: 'candidate-checks', records: [check] },
+    });
+    const state = { phase: 'waiting-human', runId: f.runId, held };
+    transport.query.mockResolvedValue(state);
+    const result = await f.read('result');
+    expect(result).toMatchObject({
+      status: 'pending',
+      reason: 'task-execution-held',
+      evidence: { held },
+    });
+    expect(await f.read('status')).not.toHaveProperty('evidence');
+    const lines: string[] = [];
+    expect(
+      await runTemporalTaskChat(
+        ['result', '--workflow-id', f.workflowId, '--temporal-registration', f.registrationPath],
+        f.workspace,
+        (line) => lines.push(line),
+        (line) => {
+          throw new Error(line);
+        },
+      ),
+    ).toBe(0);
+    expect(JSON.parse(lines[0]!)).toMatchObject(result!);
+    for (const other of [
+      { ...state, held: null },
+      { phase: state.phase, runId: f.runId },
+      { ...state, phase: 'waiting-human-gates' },
+    ]) {
+      transport.query.mockResolvedValue(other);
+      expect(await f.read('result')).not.toHaveProperty('evidence');
+    }
+    transport.query.mockResolvedValue({ ...state, held: { ...held, sha256: 'invalid' } });
+    if (route === 'direct')
+      await expect(f.read('result')).rejects.toThrow('reader-control-proof-invalid');
+    else expect(await f.read('result')).toMatchObject({ status: 'unknown' });
+    expect(transport.result).not.toHaveBeenCalled();
+    expect(transport.start).not.toHaveBeenCalled();
+  },
+);
+
 it('returns the same retained token report through direct SDK and CLI result reads only', async () => {
   const f = await preparedReadFixture();
   const result = tokenEvidence(f.input, f.save).result();
@@ -3174,4 +3222,25 @@ describe('stored task template route outputs', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+});
+
+it('preserves registered definition files and rejects untrusted derived command fields', async () => {
+  const { parsePreparedTaskRegistration } = await import('../../src/client/localTask.js');
+  const f = await preparedStartFixture();
+  const parse = (extra: object) =>
+    parsePreparedTaskRegistration(
+      {
+        ...f.config,
+        registration: {
+          ...f.config.registration,
+          commands: { validate: { executable: 'yarn', args: ['validate'], ...extra } },
+        },
+      },
+      f.workspace,
+    ).registration.commands.validate;
+  expect(parse({ definitionFiles: ['scripts/check.mjs'] })).toMatchObject({
+    definitionFiles: ['scripts/check.mjs'],
+  });
+  expect(() => parse({ definitionFiles: ['../outside'] })).toThrow('invalid-relative-path');
+  expect(() => parse({ packageScript: 'other' })).toThrow('unexpected-fields');
 });

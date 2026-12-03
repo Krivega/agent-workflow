@@ -26,7 +26,7 @@ import type {
 import type { LocalTaskWorkflow } from '../workflows/localTask.js';
 import { localTaskKey, parseLocalTask } from '../policy/localTask.js';
 import { checkRegistration } from '../policy/preparation.js';
-import { finishedTask } from './localTaskResult.js';
+import { finishedTask, heldTaskEvidence } from './localTaskResult.js';
 import {
   exactFields,
   identifier,
@@ -48,6 +48,7 @@ import {
   temporalClientTls,
 } from './taskDispatch.js';
 import { controlRef } from '../policy/readerControl.js';
+import { parseDefinitionFiles } from '../adapters/project/preparation.js';
 import { artifactStore, digest, readPrivateFile } from '../adapters/artifacts/files.js';
 import {
   taskBackendPolicy,
@@ -137,6 +138,7 @@ function preparedRegistration(value: unknown, workspace: string): LocalProjectRe
         'executable',
         'args',
         ...(timeoutMs === undefined ? [] : ['timeoutMs']),
+        ...(command.definitionFiles === undefined ? [] : ['definitionFiles']),
       ]);
       requireContract(
         Array.isArray(command.args) &&
@@ -151,6 +153,9 @@ function preparedRegistration(value: unknown, workspace: string): LocalProjectRe
           executable: text(command.executable),
           args: command.args as string[],
           ...(timeoutMs === undefined ? {} : { timeoutMs }),
+          ...(command.definitionFiles === undefined
+            ? {}
+            : { definitionFiles: parseDefinitionFiles(command.definitionFiles) }),
         },
       ];
     }),
@@ -756,6 +761,7 @@ export async function readDispatchedLocalTask(
             null;
           return {
             ...execution,
+            ...heldTaskEvidence(action, phase, state.held),
             status: action === 'result' ? 'pending' : 'running',
             phase,
             reason,

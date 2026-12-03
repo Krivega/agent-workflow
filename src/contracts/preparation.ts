@@ -79,5 +79,13 @@ export interface LocalProjectRegistration {
   generation: number;
   workspaceRoot: string;
   artifactRoot: string;
-  commands: Record<string, { executable: string; args: readonly string[]; timeoutMs?: number }>;
+  commands: Record<
+    string,
+    {
+      executable: string;
+      args: readonly string[];
+      timeoutMs?: number;
+      definitionFiles?: readonly string[];
+    }
+  >;
 }

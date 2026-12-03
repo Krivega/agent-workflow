@@ -521,6 +521,57 @@ describe('B1 repeated effects, failed proofs and completion boundary', { timeout
       smoke: { executable, timeoutMs: 3000, sha256: digest(content) },
     });
   });
+  it('refuses an undeclared tree input as a trusted check definition before copying', async () => {
+    const f = fixture();
+    Object.assign(f.registration.commands.validate, { definitionFiles: ['outside-plan.cjs'] });
+    writeFileSync(join(f.workspace, 'outside-plan.cjs'), '');
+    f.service = f.makeService();
+    await expect(f.service.activities.prepareLocalTask(f.input)).rejects.toThrow(
+      'task-check-definition-missing',
+    );
+    expect(f.state.starts).toBe(0);
+  });
+  it('binds the actual Node check to the original script and detects mutation during execution', async () => {
+    const f = fixture();
+    const original = readFileSync(join(f.workspace, 'smoke.cjs'));
+    const run = vi.fn<ReturnType<typeof checks.taskChecks>['run']>(async (cwd, command) => {
+      writeFileSync(join(cwd, 'smoke.cjs'), 'changed');
+      return {
+        command,
+        code: 0,
+        signal: null,
+        error: null,
+        stop: { confirmed: true as const, processes: [] },
+        elapsedMs: 1,
+        log: '',
+      };
+    });
+    vi.mocked(checks.taskChecks).mockReturnValue({ run, stop: async () => [] });
+    f.service = f.makeService();
+    const a = f.service.activities,
+      ref = await a.prepareLocalTask(f.input);
+    const result = await a.checkLocalTask(f.input, ref, 'baseline', null, null);
+    expect(result.status).toBe('FAIL');
+    const proof = f.read((f.read(result.manifest).outcomes as { proof: ArtifactRef }[])[0]!.proof);
+    const version = {
+      files: [{ path: 'smoke.cjs', version: { content: { sha256: digest(original) } } }],
+      script: null,
+    };
+    expect(proof).toMatchObject({
+      code: 0,
+      status: 'FAIL',
+      provenance: {
+        schemaVersion: 1,
+        snapshot: ref,
+        trusted: version,
+        observed: version,
+        executed: version,
+        after: {
+          files: [{ path: 'smoke.cjs', version: { content: { sha256: digest('changed') } } }],
+        },
+      },
+    });
+  });
   it('rejects an executable modified since preparation', async () => {
     const f = fixture();
     const executable = join(f.root, 'trusted-check');
@@ -578,7 +629,7 @@ describe('B1 repeated effects, failed proofs and completion boundary', { timeout
       a.checkLocalTask(f.input, ref, 'candidate', { ...writer, tree: f.save({}) }, null),
     ).rejects.toThrow('task-copy-after-stop');
   });
-  it('requires a nonempty result and an exact candidate tree', async () => {
+  it('rejects a failed check relabelled as a pass before integration', async () => {
     const f = fixture();
     f.state.write = false;
     const { a, ref, writer } = await candidate(f);
@@ -586,8 +637,51 @@ describe('B1 repeated effects, failed proofs and completion boundary', { timeout
     expect(checks.status).toBe('FAIL');
     const pass = f.save({ ...f.read(checks.manifest), status: 'PASS' });
     await expect(a.planLocalIntegration(f.input, ref, writer, pass)).rejects.toThrow(
-      'task-result-empty',
+      'task-checks-unconfirmed',
     );
+  });
+  it('revalidates the retained candidate proof before resuming an integration intent', async () => {
+    const f = fixture(),
+      { a, ref, writer } = await candidate(f);
+    const result = await a.checkLocalTask(f.input, ref, 'candidate', writer, null);
+    const intent = await a.planLocalIntegration(f.input, ref, writer, result.manifest);
+    const manifest = f.read(result.manifest);
+    const outcomes = (manifest.outcomes as { proof: ArtifactRef }[]).map((row) => ({
+      ...row,
+      proof: f.save({ ...f.read(row.proof), provenance: null }),
+    }));
+    writeFileSync(
+      join(directory(f), 'checks-candidate.json'),
+      JSON.stringify({ status: 'PASS', manifest: f.save({ ...manifest, outcomes }) }),
+    );
+    const source = join(f.workspace, 'owner.cjs'),
+      before = readFileSync(source);
+    await expect(a.integrateLocalTask(f.input, ref, intent)).rejects.toThrow(
+      'task-checks-unconfirmed',
+    );
+    expect(readFileSync(source)).toEqual(before);
+    expect(existsSync(join(directory(f), 'integration-receipt.json'))).toBe(false);
+  });
+  it('refuses a substituted success log when building the acceptance packet', async () => {
+    const f = fixture(),
+      run = await throughIntegration(f);
+    const manifest = f.read(run.checked.manifest);
+    const outcomes = (manifest.outcomes as { proof: ArtifactRef }[]).map((row) => ({
+      ...row,
+      proof: f.save({ ...f.read(row.proof), log: 'different log' }),
+    }));
+    await expect(
+      run.a.prepareLocalAcceptance(
+        f.input,
+        run.snapshot,
+        run.writer,
+        run.candidate.manifest,
+        run.intent,
+        run.integration,
+        f.save({ ...manifest, outcomes }),
+        run.baseline.manifest,
+      ),
+    ).rejects.toThrow('task-checks-unconfirmed');
   });
   it('binds integration intent and receipt and retries exactly once without rewriting source', async () => {
     const f = fixture(),
@@ -738,5 +832,211 @@ describe('B1 repeated effects, failed proofs and completion boundary', { timeout
     );
     expect(existsSync(join(root, 'stopped.json'))).toBe(false);
     expect(existsSync(reservation)).toBe(true);
+  });
+});
+
+describe('registered Yarn check definitions', { timeout: 15000 }, () => {
+  const script = 'node validate.cjs';
+  const pkg = (validate: string) => JSON.stringify({ private: true, scripts: { validate } });
+  function project(declareHelper = false) {
+    vi.stubEnv('YARN_OFFLINE', 'true');
+    vi.stubEnv('YARN_DISABLE_SELF_UPDATE_CHECK', 'true');
+    const f = fixture();
+    writeFileSync(join(f.workspace, 'package.json'), pkg(script));
+    f.plan.paths.push('package.json', 'validate.cjs');
+    // Node itself rejects malformed package metadata before smoke can start.
+    f.plan.checks = ['validate', 'smoke'];
+    const plan = JSON.stringify(f.plan);
+    writeFileSync(join(f.workspace, 'plan.json'), plan);
+    f.input.admission.plan.sha256 = digest(plan);
+    Object.assign(f.registration.commands.validate, {
+      executable: 'yarn',
+      args: ['validate'],
+      ...(declareHelper ? { definitionFiles: ['validate.cjs'] } : {}),
+    });
+    f.service = f.makeService();
+    return f;
+  }
+  it.each(['{}', pkg('   ')])(
+    'refuses preparation without the trusted script in %s',
+    async (manifest) => {
+      const f = project();
+      writeFileSync(join(f.workspace, 'package.json'), manifest);
+      await expect(f.service.activities.prepareLocalTask(f.input)).rejects.toThrow(
+        'task-check-definition-missing',
+      );
+      expect(f.state.starts).toBe(0);
+    },
+  );
+  it('uses declared helper files for scripts with flags and lifecycle hooks', async () => {
+    const f = project(true);
+    const scripts = { prevalidate: 'node smoke.cjs', validate: 'node --no-warnings validate.cjs' };
+    writeFileSync(join(f.workspace, 'package.json'), JSON.stringify({ private: true, scripts }));
+    const { a, ref, writer } = await candidate(f);
+    const result = await a.checkLocalTask(f.input, ref, 'candidate', writer, null);
+    expect(result.status).toBe('PASS');
+    const row = (f.read(result.manifest).outcomes as { proof: ArtifactRef }[])[0]!;
+    expect(f.read(row.proof)).toMatchObject({
+      provenance: {
+        executed: {
+          script: scripts.validate,
+          files: [{ path: 'package.json' }, { path: 'smoke.cjs' }, { path: 'validate.cjs' }],
+        },
+      },
+    });
+  });
+  it('requires explicit definitions for an opaque Yarn script', async () => {
+    const f = project();
+    writeFileSync(join(f.workspace, 'package.json'), pkg('node --no-warnings validate.cjs'));
+    await expect(f.service.activities.prepareLocalTask(f.input)).rejects.toThrow(
+      'task-check-definition-files-required',
+    );
+  });
+  it('does not let local Yarn configuration outside the admitted tree redirect a check', async () => {
+    const f = project();
+    writeFileSync(join(f.workspace, '.yarnrc'), '');
+    await expect(f.service.activities.prepareLocalTask(f.input)).rejects.toThrow(
+      'task-check-launcher-config',
+    );
+  });
+  it('detects a new Yarn configuration and retains a quoted Node entry point', async () => {
+    const f = project();
+    writeFileSync(join(f.workspace, 'package.json'), pkg('node "validate.cjs"'));
+    f.plan.paths.push('.yarnrc.yml');
+    const plan = JSON.stringify(f.plan);
+    writeFileSync(join(f.workspace, 'plan.json'), plan);
+    f.input.admission.plan.sha256 = digest(plan);
+    f.host.createRuntime = (root) => {
+      f.state.beforeImplement = () => writeFileSync(join(root, '.yarnrc.yml'), '');
+      return f.createRuntime(root);
+    };
+    const { a, ref, writer } = await candidate(f);
+    const result = await a.checkLocalTask(f.input, ref, 'candidate', writer, null);
+    expect(result.status).toBe('FAIL');
+    const row = (f.read(result.manifest).outcomes as { proof: ArtifactRef }[])[0]!;
+    expect(f.read(row.proof)).toMatchObject({
+      execution: 'not-started',
+      provenance: {
+        trusted: { files: files(f.read(ref).tree) },
+        observed: { unsupportedConfig: ['.yarnrc.yml'] },
+        executed: null,
+      },
+    });
+  });
+  function files(tree: unknown) {
+    return ['package.json', 'validate.cjs'].map((path) => ({
+      path,
+      version:
+        (tree as { files: { path: string; version: unknown }[] }).files.find(
+          (file) => file.path === path,
+        )?.version ?? null,
+    }));
+  }
+  it.each([
+    'replace script',
+    'delete manifest',
+    'break manifest',
+    'delete script',
+    'replace helper',
+    'delete helper',
+  ] as const)('blocks before running when the writer can %s', async (change) => {
+    const f = project(change.endsWith('helper'));
+    const marker = join(f.root, 'changed-check-ran');
+    const weakened = "require('node:fs').writeFileSync(" + JSON.stringify(marker) + ",'ran')";
+    const replacement = 'node -e ' + JSON.stringify(weakened);
+    const runtime = f.createRuntime;
+    f.host.createRuntime = (root) => {
+      f.state.beforeImplement = () => {
+        if (change === 'replace script')
+          writeFileSync(join(root, 'package.json'), pkg(replacement));
+        else if (change === 'delete manifest') unlinkSync(join(root, 'package.json'));
+        else if (change === 'break manifest') writeFileSync(join(root, 'package.json'), '{');
+        else if (change === 'delete script') writeFileSync(join(root, 'package.json'), pkg(''));
+        else if (change === 'replace helper') writeFileSync(join(root, 'validate.cjs'), weakened);
+        else unlinkSync(join(root, 'validate.cjs'));
+      };
+      return runtime(root);
+    };
+    const { a, ref, writer } = await candidate(f);
+    const check = () => a.checkLocalTask(f.input, ref, 'candidate', writer, null);
+    const result = await check();
+    expect(result.status).toBe('FAIL');
+    expect(existsSync(marker)).toBe(false);
+    const manifest = f.read(result.manifest);
+    const row = (manifest.outcomes as { name: string; status: string; proof: ArtifactRef }[]).at(
+      -1,
+    )!;
+    expect(row).toMatchObject({ name: 'validate', status: 'FAIL' });
+    const trusted = { files: files(f.read(ref).tree), script };
+    const observed = {
+      files: files(f.read(writer.tree)),
+      script: change === 'replace script' ? replacement : change.endsWith('helper') ? script : null,
+    };
+    expect(observed).not.toEqual(trusted);
+    expect(f.read(row.proof)).toMatchObject({
+      kind: 'task-check',
+      status: 'FAIL',
+      code: null,
+      error: 'task-check-definition-changed',
+      provenance: { schemaVersion: 1, snapshot: ref, trusted, observed, executed: null },
+    });
+    expect(await check()).toEqual(result);
+    await expect(a.planLocalIntegration(f.input, ref, writer, result.manifest)).rejects.toThrow(
+      'task-checks-unconfirmed',
+    );
+    expect(existsSync(marker)).toBe(false);
+    expect(readFileSync(join(f.workspace, 'package.json'), 'utf8')).toBe(pkg(script));
+    expect(readFileSync(join(f.workspace, 'owner.cjs'), 'utf8')).toContain('name => name;');
+  });
+  it('does not reuse an integrated pass after local Yarn settings appear outside the snapshot', async () => {
+    const f = project(),
+      run = await throughIntegration(f);
+    writeFileSync(join(f.workspace, '.yarnrc'), '');
+    await expect(
+      run.a.prepareLocalAcceptance(
+        f.input,
+        run.snapshot,
+        run.writer,
+        run.candidate.manifest,
+        run.intent,
+        run.integration,
+        run.checked.manifest,
+        run.baseline.manifest,
+      ),
+    ).rejects.toThrow('task-check-launcher-config');
+  });
+  it('reports the exact executed Yarn definition for the candidate and integrated trees in acceptance', async () => {
+    const f = project(),
+      run = await throughIntegration(f);
+    const request = f.read(run.packet.request);
+    const packet = f.read((request.evidence as ArtifactRef[]).at(-1)!);
+    const trusted = { files: files(f.read(run.snapshot).tree), script };
+    const logs = (packet.logs as Record<string, unknown>[]).filter(
+      (row) => row.name === 'validate',
+    );
+    expect(logs.map((row) => row.stage)).toEqual(['candidate', 'integrated']);
+    for (const log of logs) {
+      expect(log.log).toContain('real validate PASS');
+      expect(log).toMatchObject({
+        status: 'PASS',
+        code: 0,
+        provenance: {
+          schemaVersion: 1,
+          snapshot: run.snapshot,
+          authority: {
+            hostId: f.registration.hostId,
+            owner: f.registration.owner,
+            generation: f.registration.generation,
+            projectId: f.registration.project.projectId,
+            plan: f.input.admission.plan,
+            admission: f.read(run.snapshot).admission,
+          },
+          trusted,
+          observed: trusted,
+          executed: trusted,
+          after: trusted,
+        },
+      });
+    }
   });
 });

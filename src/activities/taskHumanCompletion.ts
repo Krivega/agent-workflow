@@ -18,6 +18,11 @@ import { taskControlTarget } from '../policy/taskContinuation.js';
 import { artifactStore, digest, readPrivateFile } from '../adapters/artifacts/files.js';
 import { taskBackendHome } from '../adapters/project/taskBackend.js';
 import { taskGateBinding } from '../adapters/project/taskGate.js';
+import {
+  requireSupportedLauncher,
+  verifyCheckProofs,
+} from '../adapters/project/taskCheckDefinitions.js';
+import { resolveRegisteredCommands } from '../adapters/project/preparation.js';
 import { taskFiles } from '../adapters/project/taskFiles.js';
 import { inspectStoppedTask } from '../adapters/project/stoppedTask.js';
 
@@ -152,6 +157,14 @@ export async function inspectTaskHumanTechnical(
       same(final.snapshot, technical.snapshot),
     'human-technical-checks',
   );
+  requireContract(
+    same(
+      snapshot.commands,
+      resolveRegisteredCommands(registration, [input.baseline, ...snapshot.plan.checks]),
+    ),
+    'task-check-registration-changed',
+  );
+  verifyCheckProofs(snapshot, technical.snapshot, 'integrated', final, store.read);
   store.read(controlRef(snapshot.admission));
   store.read(packet.request);
   for (const ref of technical.records) store.read(controlRef(ref));
@@ -167,11 +180,13 @@ export async function inspectTaskHumanTechnical(
     store.read(technical.snapshot);
     store.read(technical.acceptance);
     store.read(technical.stopped);
-    for (const command of Object.values(snapshot.commands))
+    for (const command of Object.values(snapshot.commands)) {
+      requireSupportedLauncher(snapshot.source.root, command);
       requireContract(
         digest(readFileSync(command.executable)) === command.sha256,
         'task-check-runtime-changed',
       );
+    }
   }
   assertBindings();
   const retained = await inspectStoppedTask({

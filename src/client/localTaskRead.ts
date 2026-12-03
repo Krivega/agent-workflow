@@ -16,7 +16,7 @@ import { checkRegistration } from '../policy/preparation.js';
 import { parseTaskStartAdmission, taskStartTarget } from '../policy/taskStartAdmission.js';
 import { parsePreparedTaskRegistration, verifyPreparedTaskAdmission } from './localTask.js';
 import { temporalClientTls } from './taskDispatch.js';
-import { finishedTask } from './localTaskResult.js';
+import { finishedTask, heldTaskEvidence } from './localTaskResult.js';
 
 function localAssignment(
   guard: ReturnType<typeof taskBackendGuard>,
@@ -169,6 +169,7 @@ export async function readPreparedLocalTask(
         null;
       return {
         ...execution,
+        ...heldTaskEvidence(action, state.phase, state.held),
         status: action === 'result' ? ('pending' as const) : ('running' as const),
         phase: state.phase,
         reason,

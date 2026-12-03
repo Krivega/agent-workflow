@@ -104,6 +104,12 @@ import { effectJournal } from '../adapters/artifacts/effects.js';
 import { taskCardProjection, taskFiles } from '../adapters/project/taskFiles.js';
 import { taskGate, taskGateBinding } from '../adapters/project/taskGate.js';
 import { inspectStoppedTask } from '../adapters/project/stoppedTask.js';
+import {
+  checkAuthority,
+  checkDefinitions,
+  requireSupportedLauncher,
+  verifyCheckProofs,
+} from '../adapters/project/taskCheckDefinitions.js';
 import { taskChecks } from '../adapters/project/taskChecks.js';
 import { taskWriter } from '../adapters/codex/taskWriter.js';
 import { NativeWriterProcesses } from '../adapters/codex/writerProcesses.js';
@@ -713,6 +719,35 @@ export function localTaskActivities(
     }
     throw new Error('task-result-empty');
   }
+  function currentCommands(body: TaskSnapshot) {
+    requireContract(
+      same(
+        body.commands,
+        resolveRegisteredCommands(registration, [body.input.baseline, ...body.plan.checks]),
+      ),
+      'task-check-registration-changed',
+    );
+  }
+  function issued(
+    entry: ReturnType<typeof snapshot>,
+    stage: string,
+    tree: TaskTree,
+    requested?: ArtifactRef,
+    recheck?: ArtifactRef,
+  ) {
+    const stem = recheck ? 'recheck-' + recheck.sha256 : 'checks-' + stage;
+    const pointer = object(
+      JSON.parse(readPrivateFile(join(entry.gate.directory, stem + '.json')).toString()),
+    );
+    const ref = controlRef(pointer.manifest);
+    requireContract(
+      pointer.status === 'PASS' && (requested === undefined || same(requested, ref)),
+      'task-checks-unconfirmed',
+    );
+    const record = checked(ref, entry.body, stage);
+    requireContract(same(record.tree, tree), 'task-checks-unconfirmed');
+    return record;
+  }
   function checked(ref: ArtifactRef, body: TaskSnapshot, stage: string) {
     const record = read(ref);
     requireContract(
@@ -723,6 +758,10 @@ export function localTaskActivities(
         same(record.input, body.input),
       'task-checks-unconfirmed',
     );
+    currentCommands(body);
+    for (const command of Object.values(body.commands))
+      requireSupportedLauncher(body.source.root, command);
+    verifyCheckProofs(body, controlRef(record.snapshot), stage, record, store.read);
     return record;
   }
   async function failedAcceptance(
@@ -1314,6 +1353,7 @@ export function localTaskActivities(
           ])
         : files.tree(cwd);
     requireContract(same(observed().files, expected.files), 'task-check-input-changed');
+    currentCommands(body);
     const stem = retry ? 'recheck-' + retry.authorization.sha256 : 'checks-' + stage;
     const retained = join(entry.gate.directory, stem + '.json'),
       request = { snapshot: ref, stage, result, integration };
@@ -1324,10 +1364,12 @@ export function localTaskActivities(
         'task-check-request-conflict',
       );
       requireContract(existsSync(retained), 'task-check-outcome-unknown');
-      return JSON.parse(readPrivateFile(retained).toString()) as {
+      const previous = JSON.parse(readPrivateFile(retained).toString()) as {
         status: 'PASS' | 'FAIL';
         manifest: ArtifactRef;
       };
+      if (previous.status === 'PASS') checked(previous.manifest, body, stage);
+      return previous;
     }
     publishFile(pending, Buffer.from(JSON.stringify(request)));
     const outcomes = [];
@@ -1339,10 +1381,26 @@ export function localTaskActivities(
         digest(readFileSync(command.executable)) === command.sha256,
         'task-check-runtime-changed',
       );
-      const outcome = await entry.checks.run(cwd, command);
-      const after = observed();
+      const definitions = checkDefinitions(body.tree, command, store.read);
+      const trusted = definitions.trusted,
+        observedDefinition = definitions.observe(before, cwd);
+      const allowed = same(trusted, observedDefinition) && same(before.files, expected.files);
+      const outcome = allowed
+        ? await entry.checks.run(cwd, command)
+        : {
+            command,
+            code: null,
+            signal: null,
+            error: 'task-check-definition-changed',
+            elapsedMs: 0,
+            log: '',
+            stop: { confirmed: true, processes: [] },
+          };
+      const after = observed(),
+        afterDefinition = definitions.observe(after, cwd);
       const status =
         digest(readFileSync(command.executable)) === command.sha256 &&
+        same(afterDefinition, trusted) &&
         outcome.code === 0 &&
         outcome.signal === null &&
         outcome.error === null &&
@@ -1357,6 +1415,16 @@ export function localTaskActivities(
         before,
         after,
         ...outcome,
+        execution: !allowed ? 'not-started' : outcome.error === null ? 'finished' : 'unconfirmed',
+        provenance: {
+          schemaVersion: 1,
+          snapshot: ref,
+          authority: checkAuthority(body),
+          trusted,
+          observed: observedDefinition,
+          executed: outcome.error === null ? observedDefinition : null,
+          after: afterDefinition,
+        },
         status,
       });
       outcomes.push({ name, status, proof });
@@ -1393,9 +1461,10 @@ export function localTaskActivities(
     const entry = snapshot(input, ref, retry?.permit),
       body = entry.body;
     await confirmStopped(body, result);
-    checked(baseline, body, 'baseline');
-    checked(candidateChecks, body, 'candidate');
-    const final = checked(finalChecks, body, 'integrated');
+    const candidateTree = read(result.tree) as unknown as TaskTree;
+    issued(entry, 'baseline', body.tree, baseline);
+    issued(entry, 'candidate', candidateTree, candidateChecks);
+    const final = issued(entry, 'integrated', candidateTree, finalChecks, retry?.authorization);
     const transfer = read(intent) as unknown as TaskIntegration;
     files.sourceCurrent(body, transfer);
     requireContract(
@@ -2172,6 +2241,10 @@ export function localTaskActivities(
           'task-executor-profile-changed',
         );
       }
+      for (const command of Object.values(commands)) {
+        requireSupportedLauncher(source.root, command);
+        checkDefinitions(tree, command, store.read);
+      }
       const copied = files.copy(source, tree, privateDirectory(copyRoot(input, 0)));
       const fields = {
         admission: admitted.manifest,
@@ -2318,7 +2391,7 @@ export function localTaskActivities(
       const entry = snapshot(input, ref),
         body = entry.body;
       await confirmStopped(body, result);
-      checked(checks, body, 'candidate');
+      issued(entry, 'candidate', read(result.tree) as unknown as TaskTree, checks);
       files.sourceCurrent(body);
       const current = files.candidate(body),
         expected = read(result.tree) as unknown as TaskTree;
@@ -2358,6 +2431,7 @@ export function localTaskActivities(
           same(intent.previousIntegration, await previousIntegration(input, entry.body)),
           'task-previous-integration-binding',
         );
+      issued(entry, 'candidate', read(intent.candidate) as unknown as TaskTree);
       await files.integration(entry.body, intent, entry.gate.exclusive);
       const receipt = save({ kind: 'task-integrated', input, snapshot: ref, intent: intentRef });
       try {

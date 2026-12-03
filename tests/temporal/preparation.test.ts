@@ -5,10 +5,11 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Client } from '@temporalio/client';
 import type { NativeConnection } from '@temporalio/worker';
@@ -19,7 +20,11 @@ import { startPreparation } from '../../src/client/preparation.js';
 import { bindTaskBackendClient } from '../../src/client/taskBackend.js';
 import { createPreparationWorker } from '../../src/worker/host.js';
 import { PreparationWorkflow } from '../../src/workflows/preparation.js';
-import { captureRegistration } from '../../src/adapters/project/preparation.js';
+import {
+  captureRegistration,
+  resolveRegisteredCommands,
+  implicitNodeDefinition,
+} from '../../src/adapters/project/preparation.js';
 
 const sdk = vi.hoisted(() => ({
   prepareProject: vi.fn(),
@@ -72,6 +77,7 @@ function fixture() {
 }
 afterEach(() => {
   vi.clearAllMocks();
+  vi.unstubAllEnvs();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -189,5 +195,115 @@ describe('Temporal preparation boundary', () => {
         maxConcurrentActivityTaskExecutions: 1,
       }),
     );
+  });
+});
+
+describe('registered check definitions', () => {
+  it('recognizes direct Node scripts without treating options or arbitrary programs as file names', () => {
+    expect(implicitNodeDefinition(process.execPath, ['./scripts/check.mjs', 'extra'])).toEqual([
+      'scripts/check.mjs',
+    ]);
+    expect(implicitNodeDefinition('/usr/bin/env', ['node', 'check.js'])).toEqual(['check.js']);
+    expect(implicitNodeDefinition('/usr/bin/env', [process.execPath, 'check.cjs'])).toEqual([
+      'check.cjs',
+    ]);
+    expect(implicitNodeDefinition('env', [])).toEqual([]);
+    expect(implicitNodeDefinition('other', ['check.js'])).toEqual([]);
+    expect(implicitNodeDefinition('node', [])).toEqual([]);
+    expect(implicitNodeDefinition('node', ['--require=check.js'])).toEqual([]);
+    expect(implicitNodeDefinition('node', ['file.txt'])).toEqual([]);
+    for (const path of ['../check.js', '/check.js', './dir/../../check.js', '.git/hooks/check.js'])
+      expect(() => implicitNodeDefinition('node', [path])).toThrow();
+  });
+  it('retains declared paths for direct commands and rejects ambiguous declarations', () => {
+    const f = fixture();
+    const resolve = (definitionFiles: unknown) =>
+      resolveRegisteredCommands(
+        {
+          ...f,
+          commands: {
+            syntax: { ...f.commands.syntax, definitionFiles: definitionFiles as string[] },
+          },
+        },
+        ['syntax'],
+      ).syntax!;
+    expect(resolveRegisteredCommands(f, ['syntax']).syntax).not.toHaveProperty('definitionFiles');
+    expect(resolve(['checks/rules.js']).definitionFiles).toEqual(['checks/rules.js']);
+    for (const files of [
+      null,
+      [],
+      'rules.js',
+      ['a', 'a'],
+      ['../rules.js'],
+      ['/rules.js'],
+      ['.git/config'],
+    ])
+      expect(() => resolve(files)).toThrow();
+  });
+
+  it('pins Yarn itself, the root manifest and declared delegates for direct and env launches', () => {
+    const f = fixture();
+    const yarn = join(f.workspaceRoot, 'yarn.js');
+    writeFileSync(yarn, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+    const alias = join(f.workspaceRoot, 'tool');
+    symlinkSync(yarn, alias);
+    const resolve = (executable: string, args: string[], definitionFiles?: string[]) =>
+      resolveRegisteredCommands(
+        {
+          ...f,
+          commands: {
+            syntax: { executable, args, ...(definitionFiles ? { definitionFiles } : {}) },
+          },
+        },
+        ['syntax'],
+      ).syntax!;
+    expect(resolve(alias, ['validate'])).toMatchObject({
+      executable: yarn,
+      args: ['validate'],
+      definitionFiles: ['package.json'],
+      packageScript: 'validate',
+    });
+    const explicit = resolve(
+      '/usr/bin/env',
+      [yarn, 'run', 'verify:all'],
+      ['scripts/check.mjs', 'package.json'],
+    );
+    expect(explicit).toMatchObject({
+      executable: yarn,
+      args: ['run', 'verify:all'],
+      definitionFiles: ['package.json', 'scripts/check.mjs'],
+      packageScript: 'verify:all',
+    });
+    expect(explicit).toEqual(resolve(yarn, ['run', 'verify:all'], ['scripts/check.mjs']));
+    symlinkSync(yarn, join(f.workspaceRoot, 'yarn'));
+    vi.stubEnv('PATH', f.workspaceRoot + delimiter + process.env.PATH);
+    const installed = resolve('yarn', ['validate']);
+    expect(installed.executable).toBe(yarn);
+    expect(resolve('/usr/bin/env', ['yarn', 'validate'])).toEqual(installed);
+    expect(resolve('/usr/bin/env', ['./local-helper']).args).toEqual(['./local-helper']);
+    expect(() => resolve('/usr/bin/env', ['./yarn', 'validate'])).toThrow(
+      'task-yarn-command-unsupported',
+    );
+    const wrapper = join(f.workspaceRoot, 'env');
+    writeFileSync(wrapper, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+    expect(() => resolve(wrapper, [yarn, 'validate'])).toThrow('task-yarn-command-unsupported');
+    const named = join(f.workspaceRoot, 'yarnpkg');
+    symlinkSync(process.execPath, named);
+    expect(resolve(named, ['validate']).packageScript).toBe('validate');
+    for (const args of [
+      [],
+      ['run'],
+      ['install'],
+      ['run', '--cwd'],
+      ['validate', '--cwd', 'elsewhere'],
+      ['--cwd', 'elsewhere', 'run', 'validate'],
+    ])
+      expect(() => resolve(yarn, args)).toThrow('task-yarn-command-unsupported');
+    for (const [bin, args] of [
+      ['/usr/bin/env', ['FLAG=true', yarn, 'validate']],
+      ['/usr/bin/env', ['-S', 'yarn validate']],
+      [process.execPath, [yarn, 'validate']],
+    ] as const)
+      expect(() => resolve(bin, [...args])).toThrow('task-yarn-command-unsupported');
   });
 });

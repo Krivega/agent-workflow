@@ -26,6 +26,10 @@ import { object, requireContract } from '../contracts/project.js';
 import { controlRef } from '../policy/readerControl.js';
 import { digest, readProjectFile } from '../adapters/artifacts/files.js';
 import { resolveRegisteredCommands } from '../adapters/project/preparation.js';
+import {
+  checkDefinitions,
+  requireSupportedLauncher,
+} from '../adapters/project/taskCheckDefinitions.js';
 import { taskFiles } from '../adapters/project/taskFiles.js';
 
 type Input =
@@ -242,6 +246,18 @@ export function checkSubstantialStartInputs(
         declaredOutput(path) || same(present.get(path), { sha256, bytes }),
         'substantial-acceptance-expected-input-changed',
       );
+  // Preview cannot publish artifacts. Read the selected manifest from the same observed version.
+  for (const command of Object.values(commands)) {
+    requireSupportedLauncher(registration.workspaceRoot, command);
+    checkDefinitions(tree, command, (ref) => {
+      const bytes = readProjectFile(registration.workspaceRoot, 'package.json');
+      requireContract(
+        bytes.length === ref.bytes && digest(bytes) === ref.sha256,
+        'substantial-planning-input-changed',
+      );
+      return bytes;
+    });
+  }
   return { plan: inspected.plan, commands, request, acceptance, tree };
 }
 

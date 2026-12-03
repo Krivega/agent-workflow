@@ -93,6 +93,14 @@ async function fixture() {
   writeFileSync(join(copyRoot, 'candidate.txt'), 'Synthetic retained candidate bytes.\n');
   const binary = join(f.workspace, 'synthetic-check');
   writeFileSync(binary, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const command = {
+    executable: binary,
+    args: [],
+    timeoutMs: 1000,
+    sha256: digest(readFileSync(binary)),
+  };
+  for (const registered of Object.values(f.registration.commands))
+    Object.assign(registered, { executable: binary, args: [], timeoutMs: 1000 });
   const tree = files.tree(copyRoot),
     body: TaskSnapshot = {
       schemaVersion: 3,
@@ -104,14 +112,7 @@ async function fixture() {
       source,
       copy: files.binding(copyRoot),
       tree,
-      commands: {
-        unit: {
-          executable: binary,
-          args: [],
-          timeoutMs: 1000,
-          sha256: digest(readFileSync(binary)),
-        },
-      },
+      commands: Object.fromEntries(f.proposal.checks.map((name) => [name, command])),
       plan: f.proposal,
       planning: { accepted: f.proof, sessions: [] },
     },
@@ -136,12 +137,42 @@ async function fixture() {
       reviewId: 'unit-review',
       request: f.save(f.request),
     },
-    check = f.save({
-      kind: 'task-check',
-      input,
-      stage: 'integrated',
-      stop: { confirmed: true, processes: [] },
-    }),
+    definition = { files: [], script: null },
+    outcomes = f.proposal.checks.map((name) => ({
+      name,
+      status: 'PASS',
+      proof: f.save({
+        kind: 'task-check',
+        input,
+        stage: 'integrated',
+        name,
+        status: 'PASS',
+        command,
+        code: 0,
+        signal: null,
+        error: null,
+        before: tree,
+        after: tree,
+        execution: 'finished',
+        provenance: {
+          schemaVersion: 1,
+          snapshot,
+          authority: {
+            hostId: f.registration.hostId,
+            owner: f.registration.owner,
+            generation: f.registration.generation,
+            projectId: f.registration.project.projectId,
+            plan: input.admission.plan,
+            admission: body.admission,
+          },
+          trusted: definition,
+          observed: definition,
+          executed: definition,
+          after: definition,
+        },
+        stop: { confirmed: true, processes: [] },
+      }),
+    })),
     final = f.save({
       kind: 'task-checks',
       status: 'PASS',
@@ -149,7 +180,7 @@ async function fixture() {
       input,
       snapshot,
       tree,
-      outcomes: [{ proof: check }],
+      outcomes,
     }),
     accepted = {
       review: packet,
@@ -357,6 +388,7 @@ describe('readonly retained technical and human completion issuance boundaries',
     'packet',
     'failed-review',
     'failed-checks',
+    'unverified-checks',
     'writer-stop',
     'binary',
     'copy',
@@ -374,8 +406,16 @@ describe('readonly retained technical and human completion issuance boundaries',
     if (kind === 'packet') f.technical.packet = { ...f.packet, reviewId: 'foreign' };
     if (kind === 'failed-review')
       f.technical.acceptance = f.save({ ...f.read(f.acceptance), complete: false });
-    if (kind === 'failed-checks') {
-      const failed = f.save({ ...f.read(f.final), status: 'FAIL' }),
+    if (kind === 'failed-checks' || kind === 'unverified-checks') {
+      const original = f.read(f.final);
+      const outcomes = (original.outcomes as { proof: ArtifactRef }[]).map((row) => ({
+        ...row,
+        proof: f.save({ ...f.read(row.proof), provenance: null }),
+      }));
+      const failed = f.save({
+          ...original,
+          ...(kind === 'failed-checks' ? { status: 'FAIL' } : { outcomes }),
+        }),
         accepted = object(
           JSON.parse(readFileSync(join(f.gate.directory, 'acceptance.json'), 'utf8')) as unknown,
         );
