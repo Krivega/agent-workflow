@@ -131,6 +131,7 @@ Git. При отсутствии целевой ссылки локальный 
 | Версии шаблонов задач и маршрутов ролей проекта | [0079](0079-version-project-task-templates-and-routes.md) | `proposed` |
 | Расход токенов по этапам и попыткам | [0080](0080-record-task-token-usage.md) | `proposed` |
 | Происхождение обязательных проверок | [0081](0081-bind-check-definitions.md) | `proposed` |
+| Полномочия автономной задачи перед действием | [0082](0082-check-task-authority-before-effects.md) | `proposed` |
 
 ## Унаследованные решения
 
