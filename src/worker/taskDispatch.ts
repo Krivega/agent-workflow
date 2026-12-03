@@ -39,6 +39,7 @@ import {
 } from '../policy/readerControl.js';
 import { parseTaskHumanCommand, taskHumanCommandText } from '../policy/taskHuman.js';
 import { checkTaskStartAdmission } from '../adapters/project/taskStartAdmission.js';
+import { verifyCurrentTaskTemplate } from '../client/localTask.js';
 import { parseReviewInput, reviewKey } from '../policy/review.js';
 import type { TaskStartPrincipalAuthority } from '../contracts/taskStartAdmission.js';
 import type { LocalProjectRegistration } from '../contracts/preparation.js';
@@ -769,8 +770,20 @@ export function createTaskDispatchService(settings: {
           exactFields(data, ['assignment', 'card']);
           return reserveTaskBackendOnHost(registration.workspaceRoot, row, { card });
         }
-        exactFields(data, ['assignment', 'card', 'preparation']);
+        exactFields(data, [
+          'assignment',
+          'card',
+          'preparation',
+          ...(Object.hasOwn(data, 'templateInput') ? ['templateInput'] : []),
+        ]);
         const preparation = parsePreparation(data.preparation);
+        const templateInput =
+          data.templateInput === undefined ? undefined : parseLocalTask(data.templateInput);
+        requireContract(
+          templateInput === undefined ||
+            (templateInput.schemaVersion === 12 && same(templateInput, data.templateInput)),
+          'task-dispatch-input-changed',
+        );
         checkRegistration(preparation, registration);
         requireContract(
           preparation.card === card && preparation.taskId === row.taskId,
@@ -780,6 +793,7 @@ export function createTaskDispatchService(settings: {
           registration,
           authority,
           preparation,
+          ...(templateInput === undefined ? {} : { templateInput }),
           checkInputs: assertOpen,
         });
       } finally {
@@ -791,13 +805,18 @@ export function createTaskDispatchService(settings: {
       const requested = data.request as Start;
       const { registration } = authorize(fingerprint, requested, 'start');
       requireAdmission(requested);
-      const { preparation } = checkedStart(requested, registration, data.input);
+      const { preparation, input } = checkedStart(requested, registration, data.input);
+      const local =
+        requested.workflowType === 'LocalTaskWorkflow' ? parseLocalTask(input) : undefined;
+      const templateInput =
+        local?.schemaVersion === 12 && local.templateRoute !== undefined ? local : undefined;
       if (!existsSync(file(requested) + '.intent.json'))
         requireClientTaskBackend(
           admissionClient,
           preparation,
           requested.route.taskQueue,
           requested.workflowType,
+          templateInput,
         );
       return { request: requested, token: issue(fingerprint, 'start', requested) };
     }
@@ -817,8 +836,16 @@ export function createTaskDispatchService(settings: {
       }
       const intent = readIntent(path, requested);
       if (intent?.mayHaveSent) return recoverOrigin(path, requested, intent.startNonce);
-      if (requested.workflowType === 'LocalTaskWorkflow') {
-        await requireClientTaskStart(admissionClient, parseLocalTask(prepared.input), taskQueue);
+      const local =
+        requested.workflowType === 'LocalTaskWorkflow' ? parseLocalTask(prepared.input) : undefined;
+      const templateInput =
+        local?.schemaVersion === 12 && local.templateRoute !== undefined ? local : undefined;
+      if (local !== undefined) {
+        const admitted = await requireClientTaskStart(admissionClient, local, taskQueue);
+        if (templateInput !== undefined) {
+          requireContract(admitted !== undefined, 'task-start-admission-required');
+          verifyCurrentTaskTemplate(registration.workspaceRoot, templateInput, admitted);
+        }
       }
       if (requested.workflowType === 'FinalizationWorkflow') {
         const { command } = parseFinalization(prepared.input);
@@ -840,6 +867,7 @@ export function createTaskDispatchService(settings: {
         preparation,
         requested.route.taskQueue,
         requested.workflowType,
+        templateInput,
       );
       const submission = withAdmissionLock(root, () => {
         const existing = readIntent(path, requested);

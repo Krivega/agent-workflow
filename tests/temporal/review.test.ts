@@ -30,7 +30,11 @@ import {
   reviewKey,
 } from '../../src/policy/review.js';
 import { parseReaderInput, readerKey } from '../../src/policy/readerControl.js';
-import { readerReport } from '../../src/adapters/codex/readerMessages.js';
+import {
+  readerAnswerPrompt,
+  readerReport,
+  readerReportSchema,
+} from '../../src/adapters/codex/readerMessages.js';
 import { startReview } from '../../src/client/review.js';
 import { bindTaskBackendClient } from '../../src/client/taskBackend.js';
 import { createH02TemporalFixture } from '../comparisonH02TemporalFixture.js';
@@ -1473,5 +1477,160 @@ describe('review contracts and client', () => {
       after = structuredClone(snapshot);
     after.files.shift();
     expect(reviewChanges(before, after)).toContain('input-removed:RULES.md');
+  });
+});
+
+describe('native route role contracts', () => {
+  const routeStep = {
+    task: 'Сверь совместимость мобильных клиентов по входам маршрута.',
+    outputs: [
+      { name: 'clients', kind: 'inventory', version: 1 },
+      { name: 'limits', kind: 'memo', version: 2 },
+    ],
+  };
+
+  async function routeReview() {
+    const f = fixture(),
+      input = f.input(),
+      plan = await f.activity.prepareReviewPlan(input),
+      legacyReader = requireScoped(plan.decisions[0]!.input),
+      { snapshot: legacy } = scopedReviewInputs(f.registration, legacyReader),
+      material = f.store.publish(Buffer.from('Совместимость мобильных клиентов\n')),
+      raw = { ...legacy, schemaVersion: 8, routeStep, evidence: [material] },
+      reader = { ...legacyReader, review: f.save(raw) };
+    return {
+      f,
+      input,
+      raw,
+      legacy,
+      legacyReader,
+      reader,
+      material,
+      request: {
+        ...f.request,
+        schemaVersion: 8,
+        routeStep,
+        evidence: [material],
+        expectedFiles: legacy.files,
+      },
+    };
+  }
+
+  it('binds the route task and output declarations to the load and answer packet', async () => {
+    const { f, input, raw, legacy, reader, request, material } = await routeReview();
+    expect(parseReviewRequest(request, input)).toEqual(request);
+    const { snapshot, refs } = scopedReviewInputs(f.registration, reader);
+    expect(snapshot).toEqual(raw);
+    expect(refs).toContainEqual({ path: f.store.path(material), sha256: material.sha256 });
+    const prepared = prepareScopedReview(f.registration, reader),
+      actor = readerActivities(f.registration, f.rpc, f.profile, join(f.root, 'route-effects')),
+      session = await actor.createReader(reader, prepared),
+      load = await actor.loadReader(reader, prepared, session);
+    expect(f.data(load).refs).toEqual(refs);
+    const prompt = readerAnswerPrompt(reader, snapshot);
+    expect(prompt).toContain(routeStep.task);
+    expect(prompt).toContain('LOAD');
+    expect(prompt).toContain(JSON.stringify(routeStep.outputs));
+    const schema = readerReportSchema(reader, snapshot);
+    expect(schema.required).toContain('outputs');
+    expect(schema.properties).toMatchObject({
+      schemaVersion: { enum: [5] },
+      review: { properties: { sha256: { enum: [reader.review.sha256] } } },
+      outputs: { items: { required: ['name', 'kind', 'version', 'content'] } },
+    });
+    for (const invalid of [
+      { ...routeStep, task: '  ' },
+      { ...routeStep, task: 'x'.repeat(1027) },
+      { ...routeStep, outputs: [routeStep.outputs[0], routeStep.outputs[0]] },
+      { ...routeStep, outputs: [{ ...routeStep.outputs[0], version: 0 }] },
+      { ...routeStep, outputs: [{ ...routeStep.outputs[0], kind: 'unknown format' }] },
+      { ...routeStep, outputs: [{ ...routeStep.outputs[0], content: 'unexpected' }] },
+      { ...routeStep, permissions: ['write'] },
+    ]) {
+      expect(() => parseReviewRequest({ ...request, routeStep: invalid }, input)).toThrow();
+      expect(() => parseReviewSnapshot({ ...raw, routeStep: invalid }, reader)).toThrow();
+    }
+    const earlier = { ...legacy, schemaVersion: 3 as const, evidence: [material] };
+    expect(reviewChanges(earlier, snapshot)).toEqual(['report-format-changed']);
+    expect(reviewChanges(snapshot, earlier)).toEqual(['report-format-changed']);
+    expect(reviewChanges(snapshot, snapshot)).toEqual([]);
+    expect(
+      reviewChanges(
+        snapshot,
+        parseReviewSnapshot(
+          { ...raw, routeStep: { ...routeStep, task: 'Другое поручение' } },
+          reader,
+        ),
+      ),
+    ).toContain('route-step-changed');
+  });
+
+  it('accepts only exact declared outputs on a bound complete PASS', async () => {
+    const { raw, legacy, legacyReader, reader } = await routeReview();
+    const snapshot = parseReviewSnapshot(raw, reader);
+    const outputs = [
+      { name: 'limits', kind: 'memo', version: 2, content: 'Первая строка 😀\nВторая строка' },
+      { name: 'clients', kind: 'inventory', version: 1, content: 'Мобильный клиент' },
+    ];
+    const report = {
+      schemaVersion: 5,
+      roleId: reader.roleId,
+      phase: snapshot.phase,
+      scope: snapshot.scope,
+      review: reader.review,
+      verdict: 'PASS',
+      coverage: 'complete',
+      findings: [],
+      limitations: [],
+      outputs,
+    };
+    expect(
+      readerReport(
+        { items: [{ type: 'agentMessage', text: JSON.stringify(report) }] },
+        reader,
+        snapshot,
+      ),
+    ).toEqual(report);
+    for (const incomplete of [
+      { verdict: 'FAIL' },
+      { verdict: 'NOT RUN' },
+      { coverage: 'partial' },
+    ]) {
+      expect(() => parseReviewReport({ ...report, ...incomplete }, reader, snapshot)).toThrow();
+      const empty = { ...report, ...incomplete, outputs: [] };
+      expect(parseReviewReport(empty, reader, snapshot)).toEqual(empty);
+    }
+    for (const changed of [
+      { roleId: 'backend' },
+      { phase: 'acceptance' },
+      { scope: 'different' },
+      { review: legacyReader.review },
+      { outputs: [] },
+      { outputs: outputs.slice(0, 1) },
+      { outputs: [outputs[0], outputs[0]] },
+      { outputs: [...outputs, outputs[0]] },
+      { outputs: [outputs[0], { ...outputs[1], name: 'other' }] },
+      { outputs: [outputs[0], { ...outputs[1], kind: 'memo' }] },
+      { outputs: [outputs[0], { ...outputs[1], version: 2 }] },
+      { outputs: [outputs[0], { ...outputs[1], content: {} }] },
+      { outputs: [outputs[0], { ...outputs[1], content: '\uD800' }] },
+      { outputs: [outputs[0], { ...outputs[1], path: 'report.md' }] },
+    ]) {
+      expect(() => parseReviewReport({ ...report, ...changed }, reader, snapshot)).toThrow();
+    }
+    const { outputs: _, ...fields } = report;
+    expect(() => parseReviewReport({ ...fields, schemaVersion: 1 }, reader, snapshot)).toThrow();
+    expect(() => parseReviewReport(report, legacyReader, legacy)).toThrow();
+    const noOutputs = parseReviewSnapshot(
+      { ...raw, routeStep: { ...routeStep, outputs: [] } },
+      reader,
+    );
+    expect(parseReviewReport({ ...report, outputs: [] }, reader, noOutputs)).toMatchObject({
+      schemaVersion: 5,
+      outputs: [],
+    });
+    expect(readerReportSchema(reader, noOutputs).properties).toMatchObject({
+      outputs: { type: 'array', maxItems: 0 },
+    });
   });
 });

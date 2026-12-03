@@ -330,4 +330,103 @@ describe('host observations before policy publication', () => {
       }
     });
   });
+
+  function macOS(inspect: (state: { lsof: string; ps: string; psError?: Error }) => void) {
+    const saved = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const state: { lsof: string; ps: string; psError?: Error } = { lsof: '', ps: '' };
+    const exec = vi.spyOn(child, 'execFileSync').mockImplementation(((binary: string) => {
+      if (binary === '/usr/sbin/lsof') return state.lsof;
+      if (binary === '/bin/ps') {
+        if (state.psError) throw state.psError;
+        return state.ps;
+      }
+      throw new Error('unexpected command: ' + binary);
+    }) as typeof child.execFileSync);
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    try {
+      inspect(state);
+      expect(exec).toHaveBeenNthCalledWith(
+        1,
+        '/usr/sbin/lsof',
+        ['-nP', '-d', 'cwd', '-Fpn'],
+        expect.objectContaining({ env: { LC_ALL: 'C' } }),
+      );
+      expect(exec).toHaveBeenNthCalledWith(
+        2,
+        '/bin/ps',
+        ['-axww', '-o', 'pid=', '-o', 'lstart=', '-o', 'command='],
+        expect.objectContaining({ env: { LC_ALL: 'C' } }),
+      );
+    } finally {
+      Object.defineProperty(process, 'platform', saved);
+      exec.mockRestore();
+    }
+  }
+
+  const macStart = 'Wed Dec  2 09:00:00 2026';
+
+  it('correlates macOS process paths by PID and aborts when ps fails', () => {
+    macOS((state) => {
+      const successor = process.pid + 1;
+      const reader = process.pid + 2;
+      const observed = () => assertNoUnretiredDispatchReader(['/workspace'], successor);
+      state.lsof = [
+        `p${process.pid}`,
+        'fcwd',
+        'n/workspace',
+        `p${successor}`,
+        'fcwd',
+        'n/workspace',
+        '',
+      ].join('\n');
+      const exempt = ` ${process.pid} ${macStart} node\n ${successor} ${macStart} node\n`;
+      state.ps = exempt + ` ${reader} ${macStart} node /outside\n`;
+      expect(observed).not.toThrow();
+
+      state.lsof += `p${reader}\nfcwd\nn/workspace/linked worktree\n`;
+      expect(observed).toThrow('task-dispatch-policy-live-reader');
+
+      state.lsof = '';
+      state.ps = exempt + ` ${reader} ${macStart} node /workspace/fixture.mjs\n`;
+      expect(observed).toThrow('task-dispatch-policy-live-reader');
+
+      state.psError = new Error('ps timed out');
+      expect(observed).toThrow(state.psError);
+    });
+  });
+
+  it('checks the macOS Worker registration scope and changes since startup', () => {
+    const { root, workspace } = controlFixture();
+    const settings = join(root, 'worker.json');
+    const registration = join(root, 'external.json');
+    fs.writeFileSync(settings, JSON.stringify({ projects: [{ file: registration }] }));
+    fs.writeFileSync(registration, JSON.stringify({ registration: { workspaceRoot: workspace } }));
+    let mtimeMs = Date.parse(macStart);
+    const stat = vi.spyOn(fs, 'lstatSync').mockImplementation(((
+      path: string,
+      ...args: unknown[]
+    ) => {
+      const result = Reflect.apply(realFs.lstatSync, fs, [path, ...args]) as fs.Stats;
+      return path === settings || path === registration
+        ? Object.assign(result, { ctimeMs: mtimeMs, mtimeMs })
+        : result;
+    }) as typeof fs.lstatSync);
+    try {
+      macOS((state) => {
+        const reader = process.pid + 2;
+        state.ps = ` ${reader} ${macStart} node /fixtures/examples/temporal-host/worker.mjs --run "${root}"\n`;
+        const observed = () => assertNoUnretiredDispatchReader([workspace], 0);
+        expect(observed).toThrow('task-dispatch-policy-live-reader');
+        fs.writeFileSync(
+          registration,
+          JSON.stringify({ registration: { workspaceRoot: '/outside' } }),
+        );
+        expect(observed).not.toThrow();
+        mtimeMs += 1;
+        expect(observed).toThrow('task-dispatch-policy-reader-observer');
+      });
+    } finally {
+      stat.mockRestore();
+    }
+  });
 });

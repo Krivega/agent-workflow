@@ -44,6 +44,14 @@ import { taskExecutionCommand, taskHumanExecutionCommand } from '../policy/taskE
 import { reviewKey } from '../policy/review.js';
 import { requireContract } from '../contracts/project.js';
 import { ReviewWorkflow } from './review.js';
+import type { ReviewInput } from '../contracts/review.js';
+import type {
+  RouteStep,
+  TaskRouteRun,
+  TaskRouteStoredOutput,
+  TaskTemplateRouteActivities,
+} from '../contracts/taskTemplates.js';
+import { runTaskTemplatePhase } from './taskTemplateRoute.js';
 
 export const taskExecutionControl = defineUpdate<ReaderCommandAck, [unknown]>(
   'taskExecutionControl',
@@ -108,6 +116,13 @@ export async function ManagedTaskWorkflow(
     heartbeatTimeout: '10 seconds',
     cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
     retry: { maximumAttempts: 1 },
+  });
+  // These activities inspect or publish immutable artifacts. They may retry after a Worker loss.
+  const templateActivities = proxyActivities<TaskTemplateRouteActivities>({
+    startToCloseTimeout: '2 minutes',
+    heartbeatTimeout: '10 seconds',
+    cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+    retry: { maximumAttempts: 2 },
   });
   const controls = proxyActivities<TaskExecutionControls & LocalTaskControls & TaskHumanActivities>(
     {
@@ -342,11 +357,112 @@ export async function ManagedTaskWorkflow(
     }
   });
 
+  function templateExecution() {
+    if (input.schemaVersion !== 12 || input.templateRoute === undefined) return null;
+    const preparation = input.admission.preparation;
+    const { workflowId, firstExecutionRunId } = workflowInfo();
+    const run: TaskRouteRun = {
+      workflowId,
+      runId: firstExecutionRunId,
+      projectId: preparation.project.projectId,
+      workspaceId: preparation.project.workspaceId,
+      taskId: preparation.taskId,
+      generation: preparation.generation,
+      revision: preparation.revision,
+      attempt: input.continuation.attempt,
+      prepared: input.templateRoute.prepared,
+    };
+    return { input, run };
+  }
+  async function reconcileTemplateInputs<T>(read: () => Promise<T>): Promise<T> {
+    for (;;) {
+      const observed = reconcile;
+      try {
+        return await read();
+      } catch (failure) {
+        if (isCancellation(failure)) throw failure;
+        progress.phase = 'template-output-unknown';
+        diagnostics.push({ phase: progress.phase, error: String(failure) });
+        await condition(() => reconcile !== observed);
+      }
+    }
+  }
+  async function runTemplate(
+    route: NonNullable<ReturnType<typeof templateExecution>>,
+    steps: RouteStep[],
+    phase: RouteStep['phase'],
+    base: ReviewInput,
+    prior: TaskRouteStoredOutput[],
+  ) {
+    const { input: task, run } = route;
+    progress.phase = 'template-' + phase;
+    return runTaskTemplatePhase(run, steps, phase, prior, {
+      verifyOutput: (step, output) =>
+        reconcileTemplateInputs(() =>
+          templateActivities.verifyTaskTemplateStepOutput(task, run, step.id, output),
+        ),
+      async execute(step, outputs) {
+        const request = await reconcileTemplateInputs(() =>
+          templateActivities.prepareTaskTemplateStep(task, run, step.id, base, outputs),
+        );
+        progress.records.push(request.request);
+        const reviewed = await executeChild(ReviewWorkflow, {
+          args: [request],
+          workflowId: reviewKey(request),
+          workflowIdReusePolicy: 'REJECT_DUPLICATE',
+          cancellationType: ChildWorkflowCancellationType.WAIT_CANCELLATION_COMPLETED,
+          parentClosePolicy: ParentClosePolicy.REQUEST_CANCEL,
+        });
+        const proof = reviewed.status === 'reviewed' ? reviewed.manifest : reviewed.plan;
+        progress.records.push(proof);
+        requireContract(
+          reviewed.status === 'reviewed' && reviewed.complete,
+          'task-template-route-step-failed:' + step.id + ':' + proof.sha256,
+        );
+        let stored;
+        try {
+          stored = await templateActivities.finishTaskTemplateStep(
+            task,
+            run,
+            step.id,
+            request,
+            proof,
+          );
+        } catch (failure) {
+          if (isCancellation(failure)) throw failure;
+          // The receipt may have reached disk even if every completion message was lost.
+          stored = await reconcileTemplateInputs(async () => {
+            const receipt = await templateActivities.recoverTaskTemplateStep(task, run, step.id);
+            requireContract(receipt !== null, 'task-template-route-output-unconfirmed:' + step.id);
+            return receipt;
+          });
+        }
+        progress.records.push(...stored.map(({ manifest }) => manifest));
+        return stored;
+      },
+    });
+  }
+
   async function execute(): Promise<TaskExecutionOutcome> {
     progress.phase = 'planning';
     const planning = await activities.prepareSubstantialPlanning(input);
     progress.planning = planning;
     progress.records.push(planning.request);
+    const route = templateExecution();
+    const template =
+      route === null
+        ? null
+        : {
+            route,
+            steps: await reconcileTemplateInputs(() =>
+              templateActivities.loadTaskTemplateRoute(route.input, route.run),
+            ),
+          };
+    const planned =
+      template === null
+        ? []
+        : await runTemplate(template.route, template.steps, 'planning', planning, []);
+    progress.phase = 'planning';
     const reviewed = await executeChild(ReviewWorkflow, {
       args: [planning],
       workflowId: reviewKey(planning),
@@ -413,6 +529,9 @@ export async function ManagedTaskWorkflow(
       baseline.manifest,
     );
     progress.records.push(packet.request);
+    if (template !== null)
+      await runTemplate(template.route, template.steps, 'acceptance', packet, planned);
+    progress.phase = 'acceptance';
     return accept(snapshot, packet);
   }
   function takeRecheck(): { authorization: ArtifactRef; held: ArtifactRef } | null {
@@ -426,6 +545,17 @@ export async function ManagedTaskWorkflow(
     const verified = await activities.recheckIntegratedTask(input, authorization);
     progress.snapshot = verified.snapshot;
     progress.records.push(...verified.records);
+    progress.phase = 'acceptance';
+    const route = templateExecution();
+    if (route !== null) {
+      const steps = await reconcileTemplateInputs(() =>
+        templateActivities.loadTaskTemplateRoute(route.input, route.run),
+      );
+      const prior = await reconcileTemplateInputs(() =>
+        templateActivities.readTaskTemplatePlanning(route.input, route.run),
+      );
+      await runTemplate(route, steps, 'acceptance', verified.packet, prior);
+    }
     progress.phase = 'acceptance';
     return accept(verified.snapshot, verified.packet);
   }

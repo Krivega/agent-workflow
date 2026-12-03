@@ -4,6 +4,7 @@ import type { HumanManagedTaskInput, TaskSnapshot } from '../contracts/localTask
 import type { LocalProjectRegistration } from '../contracts/preparation.js';
 import type { SubstantialCriterionCheck } from '../contracts/substantialTask.js';
 import type { VerifiedStartAdmission } from '../contracts/taskStartAdmission.js';
+import type { PreparedTaskTemplate } from '../contracts/taskTemplates.js';
 import { checkSubstantialStartInputs } from '../activities/substantialTask.js';
 import { digest } from '../adapters/artifacts/files.js';
 import { requireContract } from '../contracts/project.js';
@@ -89,6 +90,7 @@ export function buildPreparedTaskPreview(
   registration: LocalProjectRegistration,
   input: HumanManagedTaskInput,
   admitted: VerifiedStartAdmission,
+  loadTemplate?: () => PreparedTaskTemplate,
 ) {
   const { plan, commands, request, acceptance, tree } = checkSubstantialStartInputs(
     registration,
@@ -105,6 +107,30 @@ export function buildPreparedTaskPreview(
     'task-start-card-changed',
   );
   const criteria = criterionAssignments(admitted.admission.criteria, { plan, commands });
+  const taskTemplate = loadTemplate?.();
+  if (taskTemplate !== undefined) {
+    requireContract(
+      taskTemplate.criteria.every(({ effective }) =>
+        criteria.some(
+          ({ applicable, text }) =>
+            applicable &&
+            (text === effective.text || text === effective.id + ': ' + effective.text),
+        ),
+      ),
+      'task-template-execution-scope-mismatch',
+    );
+    const present = new Set(tree.files.map(({ path }) => path));
+    for (const step of taskTemplate.steps) {
+      const review = step.phase === 'planning' ? request : acceptance;
+      const selection = review.roles.find(({ roleId }) => roleId === step.role)!;
+      requireContract(
+        [...review.sharedPaths, ...selection.paths].every(
+          (path) => present.has(path) || (step.phase === 'acceptance' && plan.paths.includes(path)),
+        ),
+        'task-template-route-review-file',
+      );
+    }
+  }
   const assigned = (stage: Check['stage']) =>
     criteria.filter((row) => row.checks.some((check) => check.stage === stage)).map(({ id }) => id);
   const profiles = new Map(project.roles.map(({ id, profile }) => [id, profile]));
@@ -118,6 +144,7 @@ export function buildPreparedTaskPreview(
     return { path, dev: String(dev), ino: String(ino) };
   });
   return {
+    ...(taskTemplate === undefined ? {} : { taskTemplate }),
     fingerprint: digest(
       Buffer.from(JSON.stringify({ roots, tree, commands, admission: admitted.manifest.ref })),
     ),

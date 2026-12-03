@@ -13,6 +13,7 @@ import type { TaskProgressAuditActivities } from '../contracts/progressAudit.js'
 import type { TaskContinuationControls } from '../contracts/taskContinuation.js';
 import type { TaskExecutionControls } from '../contracts/taskExecution.js';
 import type { TaskHumanActivities } from '../contracts/taskHuman.js';
+import type { TaskTemplateRouteActivities } from '../contracts/taskTemplates.js';
 import type { TaskHostAdmission } from '../contracts/taskRecovery.js';
 import { taskHostPermissionOwner } from '../adapters/project/taskPermissionLock.js';
 import { taskAdmissionIdentity, taskAdmissionsRelativePath } from '../policy/taskRecovery.js';
@@ -353,6 +354,7 @@ export async function createReaderHost(
       PreparationActivities &
       LocalAdmissionActivities &
       LocalTaskActivities &
+      TaskTemplateRouteActivities &
       AuditorActivities &
       TaskAuditActivities &
       TaskStageAuditActivities &
@@ -452,6 +454,32 @@ export async function createReaderHost(
       },
       prepareLocalCorrection(...args) {
         return readerHeartbeat(() => task(args[0]).activities.prepareLocalCorrection(...args));
+      },
+      loadTaskTemplateRoute(...args) {
+        return readerHeartbeat(() => task(args[0]).routeActivities.loadTaskTemplateRoute(...args));
+      },
+      readTaskTemplatePlanning(...args) {
+        return readerHeartbeat(() =>
+          task(args[0]).routeActivities.readTaskTemplatePlanning(...args),
+        );
+      },
+      prepareTaskTemplateStep(...args) {
+        return readerHeartbeat(() =>
+          task(args[0]).routeActivities.prepareTaskTemplateStep(...args),
+        );
+      },
+      verifyTaskTemplateStepOutput(...args) {
+        return readerHeartbeat(() =>
+          task(args[0]).routeActivities.verifyTaskTemplateStepOutput(...args),
+        );
+      },
+      recoverTaskTemplateStep(...args) {
+        return readerHeartbeat(() =>
+          task(args[0]).routeActivities.recoverTaskTemplateStep(...args),
+        );
+      },
+      finishTaskTemplateStep(...args) {
+        return readerHeartbeat(() => task(args[0]).routeActivities.finishTaskTemplateStep(...args));
       },
       prepareSubstantialPlanning(input) {
         return readerHeartbeat(() => task(input).activities.prepareSubstantialPlanning(input));

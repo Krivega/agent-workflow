@@ -7,6 +7,7 @@ import type {
 } from '../../src/contracts/localTask.js';
 import type { TaskExecutionControls } from '../../src/contracts/taskExecution.js';
 import type { ReviewInput } from '../../src/contracts/review.js';
+import type { TaskTemplateRouteActivities } from '../../src/contracts/taskTemplates.js';
 import type { ReaderCommandAck, PayloadReaderCommand } from '../../src/contracts/readerControl.js';
 import { ManagedTaskWorkflow } from '../../src/workflows/taskExecution.js';
 import { LocalTaskWorkflow } from '../../src/workflows/localTask.js';
@@ -50,6 +51,13 @@ const sdk = vi.hoisted(() => ({
   recheckIntegratedTask: vi.fn<LocalTaskActivities['recheckIntegratedTask']>(),
   prepareLocalAcceptance: vi.fn<LocalTaskActivities['prepareLocalAcceptance']>(),
   finishLocalTask: vi.fn<LocalTaskActivities['finishLocalTask']>(),
+  loadTaskTemplateRoute: vi.fn<TaskTemplateRouteActivities['loadTaskTemplateRoute']>(),
+  readTaskTemplatePlanning: vi.fn<TaskTemplateRouteActivities['readTaskTemplatePlanning']>(),
+  prepareTaskTemplateStep: vi.fn<TaskTemplateRouteActivities['prepareTaskTemplateStep']>(),
+  verifyTaskTemplateStepOutput:
+    vi.fn<TaskTemplateRouteActivities['verifyTaskTemplateStepOutput']>(),
+  finishTaskTemplateStep: vi.fn<TaskTemplateRouteActivities['finishTaskTemplateStep']>(),
+  recoverTaskTemplateStep: vi.fn<TaskTemplateRouteActivities['recoverTaskTemplateStep']>(),
   executeChild: vi.fn<(workflow: unknown, options: Record<string, unknown>) => Promise<unknown>>(),
   options: [] as Record<string, unknown>[],
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -100,6 +108,7 @@ vi.mock('@temporalio/workflow', () => {
       workflowId: 'aw/task/neutral/one',
       taskQueue: 'q',
       runId: 'run',
+      firstExecutionRunId: 'run',
       continueAsNewSuggested: sdk.suggested,
       continuedFromExecutionRunId: sdk.continuedFrom,
     }),
@@ -352,11 +361,178 @@ function humanCheckpoint(
   };
 }
 describe('v12 human gate controller after completed technical acceptance', () => {
-  it.each([false, true])(
-    'resumes an integrated failure in-place; changed files=%s',
-    async (changed) => {
+  it.each([
+    'done',
+    'recovered',
+    'unknown',
+    'unavailable',
+    'read-cancelled',
+    'cancelled',
+    'blocked',
+    'incomplete',
+  ] as const)(
+    'preserves route evidence and independent acceptance when a route is %s',
+    async (outcome) => {
+      const f = humanFixture();
+      f.input.templateRoute = {
+        schemaVersion: 1,
+        prepared: f.proof,
+        approval: f.proof,
+        previewDigest: f.proof.sha256,
+      };
+      const artifact = { name: 'contract', kind: 'contract', version: 1 };
+      sdk.loadTaskTemplateRoute.mockResolvedValue([
+        {
+          id: 'inspect',
+          role: 'reviewer',
+          phase: 'planning',
+          task: 'Review the plan',
+          optional: false,
+          outputs: [artifact],
+          inputs: [],
+        },
+        {
+          id: 'check',
+          role: 'tester',
+          phase: 'acceptance',
+          task: 'Review implementation',
+          optional: false,
+          outputs: [],
+          inputs: [{ step: 'inspect', ...artifact }],
+        },
+      ]);
+      sdk.prepareTaskTemplateStep.mockImplementation(async (_input, _run, id, packet) => ({
+        ...packet,
+        reviewId: 'template-' + id,
+      }));
+      sdk.finishTaskTemplateStep.mockImplementation(async (_input, run, step) =>
+        step === 'inspect'
+          ? [
+              {
+                schemaVersion: 1,
+                kind: 'task-route-output',
+                run,
+                step,
+                output: artifact,
+                content: f.proof,
+                manifest: f.proof,
+              },
+            ]
+          : [],
+      );
+      let receiptAvailable = outcome !== 'unknown';
+      if (outcome === 'recovered' || outcome === 'unknown') {
+        sdk.finishTaskTemplateStep.mockRejectedValueOnce(new Error('activity reply missing'));
+        sdk.recoverTaskTemplateStep.mockImplementation(async (_input, run, step) =>
+          !receiptAvailable
+            ? null
+            : [
+                {
+                  schemaVersion: 1,
+                  kind: 'task-route-output',
+                  run,
+                  step,
+                  output: artifact,
+                  content: f.proof,
+                  manifest: f.proof,
+                },
+              ],
+        );
+      }
+      if (outcome === 'cancelled')
+        sdk.finishTaskTemplateStep.mockRejectedValueOnce(new Error('cancelled'));
+      if (outcome === 'unavailable')
+        sdk.verifyTaskTemplateStepOutput.mockRejectedValueOnce(new Error('storage unavailable'));
+      if (outcome === 'read-cancelled')
+        sdk.verifyTaskTemplateStepOutput.mockRejectedValueOnce(new Error('cancelled'));
+      if (outcome === 'blocked')
+        sdk.executeChild.mockResolvedValueOnce({ status: 'blocked', plan: f.proof });
+      else if (outcome === 'incomplete')
+        sdk.executeChild.mockResolvedValueOnce({
+          status: 'reviewed',
+          complete: false,
+          manifest: f.proof,
+        });
+      const execution = ManagedTaskWorkflow(f.input);
+      if (outcome === 'cancelled' || outcome === 'read-cancelled') {
+        expect(await execution).toMatchObject({ status: 'cancelled' });
+        expect(sdk.recoverTaskTemplateStep).not.toHaveBeenCalled();
+        return;
+      }
+      if (outcome === 'blocked' || outcome === 'incomplete') {
+        await until(() => f.status().waiting);
+        expect(sdk.executeChild).toHaveBeenCalledTimes(1);
+        expect(sdk.finishTaskTemplateStep).not.toHaveBeenCalled();
+        expect(sdk.writeLocalTask).not.toHaveBeenCalled();
+        await f.control(f.executionCommand('cancel', 0));
+        expect(await execution).toMatchObject({ status: 'cancelled' });
+        return;
+      }
+      if (outcome === 'unknown' || outcome === 'unavailable') {
+        await until(() => f.status().phase === 'template-output-unknown');
+        expect(sdk.executeChild).toHaveBeenCalledTimes(outcome === 'unknown' ? 1 : 2);
+        expect(sdk.verifyTaskTemplateStepOutput).toHaveBeenCalledTimes(
+          outcome === 'unknown' ? 0 : 1,
+        );
+        receiptAvailable = true;
+        sdk.handlers.get('localTaskReconcile')!();
+      }
+      await until(() => f.context() !== null);
+      expect(sdk.recoverTaskTemplateStep).toHaveBeenCalledTimes(
+        outcome === 'unknown' ? 2 : outcome === 'recovered' ? 1 : 0,
+      );
+      expect(sdk.executeChild.mock.calls.map(([, options]) => options.workflowId)).toEqual([
+        'aw/review/neutral/one/template-inspect',
+        'aw/review/neutral/one/planning',
+        'aw/review/neutral/one/template-check',
+        'aw/review/neutral/one/acceptance',
+      ]);
+      expect(sdk.verifyTaskTemplateStepOutput).toHaveBeenCalledTimes(
+        outcome === 'unavailable' ? 2 : 1,
+      );
+      expect(sdk.prepareTaskTemplateStep.mock.calls[1]![4]).toEqual([
+        sdk.verifyTaskTemplateStepOutput.mock.calls[0]![3],
+      ]);
+      await f.humanUpdate(f.humanCommand('ASK'));
+      await f.humanUpdate(f.humanCommand('DECIDE'));
+      expect(await execution).toMatchObject({ status: 'done' });
+    },
+  );
+
+  it.each(['unchanged', 'changed', 'templated'] as const)(
+    'resumes an integrated failure in-place with %s inputs',
+    async (mode) => {
       const f = humanFixture(),
-        original = f.input;
+        original = f.input,
+        templated = mode === 'templated',
+        changed = mode === 'changed';
+      if (templated) {
+        original.templateRoute = {
+          schemaVersion: 1,
+          prepared: f.proof,
+          approval: f.proof,
+          previewDigest: f.proof.sha256,
+        };
+        sdk.loadTaskTemplateRoute.mockResolvedValue([
+          {
+            id: 'check',
+            role: 'tester',
+            phase: 'acceptance',
+            task: 'Review transfer',
+            optional: false,
+            outputs: [],
+            inputs: [],
+          },
+        ]);
+        sdk.readTaskTemplatePlanning
+          .mockRejectedValueOnce(new Error('retained planning receipts temporarily unavailable'))
+          .mockResolvedValue([]);
+        sdk.prepareTaskTemplateStep.mockImplementation(async (_input, _run, _step, packet) => ({
+          ...packet,
+          reviewId: 'template-check',
+        }));
+        sdk.finishTaskTemplateStep.mockResolvedValue([]);
+      }
       sdk.checkLocalTask.mockImplementation(async (_input, _snapshot, stage) => ({
         status: stage === 'integrated' ? 'FAIL' : 'PASS',
         manifest: f.proof,
@@ -383,6 +559,13 @@ describe('v12 human gate controller after completed technical acceptance', () =>
       await until(() => f.status().waiting);
       const command = makeTaskExecutionCommand({ ...f.executionCommand('resume', 0), attempt: 0 });
       await f.control(command);
+      if (templated) {
+        await until(() => f.status().phase === 'template-output-unknown');
+        expect(sdk.recheckIntegratedTask).toHaveBeenCalledTimes(1);
+        expect(sdk.readTaskTemplatePlanning).toHaveBeenCalledTimes(1);
+        expect(sdk.prepareTaskTemplateStep).not.toHaveBeenCalled();
+        sdk.handlers.get('localTaskReconcile')!();
+      }
       if (changed) {
         await until(() => sdk.recheckIntegratedTask.mock.calls.length === 1 && f.status().waiting);
         expect(sdk.executeChild).toHaveBeenCalledTimes(1);
@@ -390,7 +573,14 @@ describe('v12 human gate controller after completed technical acceptance', () =>
         expect(await run).toMatchObject({ status: 'cancelled' });
       } else {
         await until(() => f.context() !== null);
-        expect(sdk.executeChild).toHaveBeenCalledTimes(2);
+        expect(sdk.executeChild).toHaveBeenCalledTimes(templated ? 3 : 2);
+        if (templated) {
+          expect(sdk.recheckIntegratedTask).toHaveBeenCalledTimes(1);
+          expect(sdk.readTaskTemplatePlanning).toHaveBeenCalledTimes(2);
+          expect(sdk.loadTaskTemplateRoute).toHaveBeenCalledTimes(2);
+          expect(sdk.prepareTaskTemplateStep).toHaveBeenCalledTimes(1);
+          expect(sdk.finishTaskTemplateStep).toHaveBeenCalledTimes(1);
+        }
         await f.humanUpdate(f.humanCommand('ASK'));
         await f.humanUpdate(f.humanCommand('DECIDE'));
         expect(await run).toMatchObject({ status: 'done' });

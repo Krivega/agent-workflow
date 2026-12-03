@@ -1,3 +1,4 @@
+import type { HumanManagedTaskInput } from './localTask.js';
 import type { ArtifactRef, LocalProjectRegistration, PreparationInput } from './preparation.js';
 import type { BoundTaskHumanManifest, TaskHumanCriterion, TaskHumanTarget } from './taskHuman.js';
 
@@ -19,6 +20,7 @@ export interface TaskStartAdmissionContext {
   registration: TaskStartRegistration;
   authority: Pick<TaskStartPrincipalAuthority, 'verify'>;
   preparation: PreparationInput;
+  templateInput?: HumanManagedTaskInput;
   checkInputs?(): void;
 }
 export type TaskStartRegistration = Pick<

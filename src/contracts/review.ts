@@ -1,5 +1,6 @@
 import type { ArtifactRef, PreparationInput } from './preparation.js';
 import type { ScopedReaderInput } from './reader.js';
+import type { RouteOutput } from './taskTemplates.js';
 
 export interface ReviewInput {
   schemaVersion: 1;
@@ -27,6 +28,10 @@ export interface ArbitrationScope {
   target: { roleId: string; findingId: string };
   trigger: ArtifactRef;
   profile: { model: string; effort: string; clientVersion: string };
+}
+export interface ReviewRouteStep {
+  task: string;
+  outputs: RouteOutput[];
 }
 export type ArbitrationDecision =
   | {
@@ -76,6 +81,12 @@ export type ReviewRequest = ReviewRequestFields &
         roleEvidence: { roleId: string; evidence: ArtifactRef[]; openFindings: string[] }[];
         expectedFiles: { path: string; sha256: string; bytes: number }[];
       }
+    | {
+        schemaVersion: 8;
+        evidence: ArtifactRef[];
+        expectedFiles: { path: string; sha256: string; bytes: number }[];
+        routeStep: ReviewRouteStep;
+      }
   );
 export interface ReviewSnapshotFields {
   kind: 'reader-review';
@@ -92,6 +103,7 @@ export type ReviewSnapshot = ReviewSnapshotFields &
     | { schemaVersion: 2 | 3 | 6; evidence: ArtifactRef[] }
     | { schemaVersion: 4; evidence: ArtifactRef[]; openFindings: string[] }
     | { schemaVersion: 5 | 7; evidence: ArtifactRef[]; arbitration: ArbitrationScope }
+    | { schemaVersion: 8; evidence: ArtifactRef[]; routeStep: ReviewRouteStep }
   );
 export interface ReviewReportFields {
   roleId: string;
@@ -115,6 +127,7 @@ export type ReviewReport = ReviewReportFields &
           sources: { path: string; sha256: string; bytes: number }[];
         }[];
       }
+    | { schemaVersion: 5; outputs: (RouteOutput & { content: string })[] }
   );
 export type ReviewDecision = {
   roleId: string;

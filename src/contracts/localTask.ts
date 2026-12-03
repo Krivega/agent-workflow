@@ -3,6 +3,7 @@ import type { LocalAdmissionInput } from './localAdmission.js';
 import type { LocalImplementationPlan } from '../policy/localPlanning.js';
 import type { ReaderExecution } from './readerControl.js';
 import type { ReviewInput } from './review.js';
+import type { TaskTemplateRouteBinding } from './taskTemplates.js';
 import type { ProcessIdentity } from './writerProcesses.js';
 import type { MechanicalAdmissionInput, MechanicalApplication } from './mechanicalTask.js';
 import type {
@@ -55,6 +56,7 @@ export interface ManagedTaskInput extends Omit<ContinuingTaskInput, 'schemaVersi
 export interface HumanManagedTaskInput extends Omit<ManagedTaskInput, 'schemaVersion'> {
   schemaVersion: 12;
   startAdmission: ArtifactRef;
+  templateRoute?: TaskTemplateRouteBinding;
 }
 export type AnyManagedTaskInput = ManagedTaskInput | HumanManagedTaskInput;
 export interface PlanningSupervisedTaskInput {

@@ -17,6 +17,9 @@ import { fileURLToPath } from 'node:url';
 import { generateKeyPairSync } from 'node:crypto';
 import type { Server } from 'node:net';
 import { EventEmitter, once } from 'node:events';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import * as https from 'node:https';
+import { TLSSocket } from 'node:tls';
 import {
   appendFileSync,
   existsSync,
@@ -28,6 +31,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -35,6 +39,13 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type {
+  RouteStep,
+  TaskRouteRun,
+  TaskRouteStoredOutput,
+} from '../../src/contracts/taskTemplates.js';
+import { runTaskTemplatePhase } from '../../src/workflows/taskTemplateRoute.js';
+
 import type { HumanManagedTaskInput } from '../../src/contracts/localTask.js';
 import type {
   PreparationInput,
@@ -54,6 +65,7 @@ import { parseLocalTask } from '../../src/policy/localTask.js';
 import { resolveTaskTemplate } from '../../src/policy/taskTemplates.js';
 import { nativeTaskSource } from '../../src/adapters/codex/nativeTaskSource.js';
 import {
+  taskTemplateRouteOutputs,
   observeTemplateApproval,
   observeTemplateHost,
   signObservedTemplateApproval,
@@ -89,9 +101,12 @@ import {
 } from '../../src/client/localTask.js';
 import { readPreparedLocalTask } from '../../src/client/localTaskRead.js';
 import * as dispatchClient from '../../src/client/taskDispatch.js';
+import { createTaskDispatchService } from '../../src/worker/taskDispatch.js';
 import { parseTaskTemplateCatalog } from '../../src/policy/taskTemplates.js';
 import { declareBackendFixture, pinBackendFixture } from '../backendPolicyFixture.js';
 import { preparedTaskCliFixture } from './preparedTaskCliFixture.js';
+
+vi.mock('@krivega/agent-workflow/local-task', () => import('../../src/client/localTask.js'));
 
 const transport = vi.hoisted(() => ({
   lazy: vi.fn(),
@@ -105,6 +120,7 @@ const transport = vi.hoisted(() => ({
   result: vi.fn(),
 }));
 vi.mock('node:fs', { spy: true });
+vi.mock('node:https', { spy: true });
 const realFs = await vi.importActual<typeof fs>('node:fs');
 
 function onJournalRead(path: string, run: () => void) {
@@ -140,7 +156,14 @@ vi.mock('../../src/client/taskBackend.js', async (importOriginal) => {
     beforeSend,
     possible,
   ) => {
-    actual.requireClientTaskBackend(client, preparation, options.taskQueue, workflow);
+    const input = workflow === 'LocalTaskWorkflow' ? parseLocalTask(options.args?.[0]) : undefined;
+    actual.requireClientTaskBackend(
+      client,
+      preparation,
+      options.taskQueue,
+      workflow,
+      input?.schemaVersion === 12 && input.templateRoute !== undefined ? input : undefined,
+    );
     beforeSend?.();
     possible?.();
     return client.workflow.start(workflow, options);
@@ -1543,7 +1566,9 @@ async function templatedStartFixture(
   withTemplate = true,
   publishCatalog = true,
   alternate = false,
+  options: { criterion?: { id: string; text: string }; phase?: RouteStep['phase'] } = {},
 ) {
+  const { criterion = { id: 'K1', text: 'Проверить вычисление' }, phase = 'planning' } = options;
   const selection = {
     template: { name: 'api', version: 1 },
     ...(alternate
@@ -1576,7 +1601,7 @@ async function templatedStartFixture(
     },
     assignments: [{ role: role.id, task: 'Inspect API', allowedTasks: ['Audit API'] }],
     checks: ['validate'],
-    criteria: [{ id: 'api', text: 'Preserve the public API' }],
+    criteria: [criterion],
   };
   writeDefinition(templatePath, definition);
   const baseRoute = {
@@ -1588,7 +1613,7 @@ async function templatedStartFixture(
       {
         id: 'inspect',
         role: role.id,
-        phase: 'planning',
+        phase,
         task: 'Inspect API',
         optional: false,
         outputs: [],
@@ -1812,7 +1837,7 @@ async function templatedStartFixture(
   };
 }
 
-it('uses a pinned catalog, proves the shown summary and withholds all start effects', async () => {
+it('uses a pinned catalog and admits only the workflow input bound to the approved preview', async () => {
   const f = await templatedStartFixture();
   const prepared = await prepareTemplatedLocalTask(f.workspace, f.input, f.config, {
     registrationPath: f.registrationPath,
@@ -1851,21 +1876,363 @@ it('uses a pinned catalog, proves the shown summary and withholds all start effe
   const approval = await approveTemplatedLocalTask(f.workspace, prepared, f.config, source);
   const artifacts = readdirSync(f.config.registration.artifactRoot);
   await expect(
+    startPreparedLocalTask(f.workspace, prepared, f.config, { templateApproval: approval }),
+  ).rejects.toThrow('task-chat-temporal-preview-digest');
+  await expect(
     startPreparedLocalTask(f.workspace, prepared, f.config, {
       previewDigest: '0'.repeat(64),
       templateApproval: approval,
     }),
   ).rejects.toThrow('task-chat-temporal-preview-changed');
+  expect(existsSync(join(f.home, 'backend-assignments'))).toBe(false);
+  expect(transport.lazy).not.toHaveBeenCalled();
+  expect(transport.start).not.toHaveBeenCalled();
+  const workflowId = 'aw/task/neutral/one';
+  const submittedInput = {
+    ...prepared.input,
+    templateRoute: {
+      schemaVersion: 1,
+      prepared: prepared.result,
+      approval,
+      previewDigest: preview.previewDigest,
+    },
+  };
+  const sdk = {
+    connection: { options: { address: f.config.address } },
+    options: { namespace: f.config.namespace },
+    workflow: { start: transport.start },
+  } as unknown as Client;
+  bindTaskBackendClient(sdk, f.config.registration, { verify: f.verify });
+  const denied = {
+    ...submittedInput,
+    templateRoute: { ...submittedInput.templateRoute, approval: f.proof },
+  } as HumanManagedTaskInput;
+  await expect(
+    reserveNewTaskBackend(sdk, f.input.admission.preparation, f.input.startAdmission, {
+      taskQueue: f.config.taskQueue,
+      checkInputs() {},
+      templateInput: denied,
+    }),
+  ).rejects.toThrow();
+  expect(existsSync(join(f.home, 'backend-assignments'))).toBe(false);
+  transport.start.mockResolvedValueOnce({ workflowId, query: async () => submittedInput });
   await expect(
     startPreparedLocalTask(f.workspace, prepared, f.config, {
       templateApproval: approval,
       previewDigest: preview.previewDigest,
     }),
-  ).rejects.toThrow('template-route-execution-unavailable');
+  ).resolves.toEqual({ status: 'accepted', backend: 'temporal', workflowId });
+  expect(transport.start).toHaveBeenCalledExactlyOnceWith(
+    'LocalTaskWorkflow',
+    expect.objectContaining({ args: [submittedInput], workflowId }),
+  );
+  expect(
+    JSON.parse(readFileSync(join(f.home, 'backend-assignments/neutral/one.json'), 'utf8')),
+  ).toMatchObject({ templateInputHash: digest(JSON.stringify(parseLocalTask(submittedInput))) });
+  await expect(startLocalTask(sdk, denied, f.config.taskQueue)).rejects.toThrow(
+    'task-template-input-binding',
+  );
+  expect(transport.start).toHaveBeenCalledOnce();
   expect(readdirSync(f.config.registration.artifactRoot)).toEqual(artifacts);
+});
+
+it('refuses a prepared template whose criterion is outside the actual task scope', async () => {
+  const f = await templatedStartFixture(true, true, false, {
+    criterion: { id: 'K1', text: 'A different criterion' },
+  });
+  const prepared = await prepareTemplatedLocalTask(f.workspace, f.input, f.config);
+  await expect(previewPreparedLocalTask(f.workspace, prepared, f.config)).rejects.toThrow(
+    'task-template-execution-scope-mismatch',
+  );
   expect(existsSync(join(f.home, 'backend-assignments'))).toBe(false);
-  expect(transport.lazy).not.toHaveBeenCalled();
   expect(transport.start).not.toHaveBeenCalled();
+});
+
+describe('files of a role selected by the template route', () => {
+  async function fixture(phase: RouteStep['phase'], planned: boolean) {
+    const f = await templatedStartFixture(true, true, false, { phase });
+    const path = 'new-review-input.cjs';
+    const review = f.save({
+      ...f.request,
+      phase,
+      roles: f.request.roles.map((role) =>
+        role.roleId === 'reviewer' ? { ...role, applies: false, paths: [path] } : role,
+      ),
+    });
+    const admission = { ...f.input.admission, [phase]: review };
+    if (planned) {
+      const plan = Buffer.from(
+        JSON.stringify({ ...f.proposal, paths: [...f.proposal.paths, path] }),
+      );
+      writeFileSync(join(f.workspace, admission.plan.path), plan);
+      admission.plan = { ...admission.plan, sha256: digest(plan) };
+    }
+    const prepared = await prepareTemplatedLocalTask(
+      f.workspace,
+      { ...f.input, admission },
+      f.config,
+    );
+    const preview = () => previewPreparedLocalTask(f.workspace, prepared, f.config);
+    return { ...f, path, preview };
+  }
+
+  it.each([
+    { phase: 'planning', planned: true, reason: 'planning needs the file before work begins' },
+    { phase: 'acceptance', planned: false, reason: 'the plan omits the output' },
+  ] as const)(
+    'refuses a missing individual file of a route role when $reason',
+    async ({ phase, planned }) => {
+      const f = await fixture(phase, planned);
+      const artifacts = readdirSync(f.config.registration.artifactRoot);
+      await expect(f.preview()).rejects.toThrow('task-template-route-review-file');
+      expect(readdirSync(f.config.registration.artifactRoot)).toEqual(artifacts);
+      expect(existsSync(join(f.home, 'backend-assignments'))).toBe(false);
+      expect(transport.lazy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('accepts a future output for the route role when the plan will create it before acceptance', async () => {
+    const f = await fixture('acceptance', true);
+    expect(existsSync(join(f.workspace, f.path))).toBe(false);
+    await expect(f.preview()).resolves.toMatchObject({
+      status: 'preview',
+      summary: {
+        taskTemplate: {
+          steps: [{ id: 'inspect', role: 'reviewer', phase: 'acceptance' }],
+        },
+        stages: { acceptance: { roles: [{ roleId: 'tester' }] } },
+      },
+    });
+    expect(existsSync(join(f.workspace, f.path))).toBe(false);
+    expect(existsSync(join(f.home, 'backend-assignments'))).toBe(false);
+    expect(transport.lazy).not.toHaveBeenCalled();
+  });
+});
+
+it('checks the signed template at the host before reservation and again before transmission', async () => {
+  const f = await templatedStartFixture();
+  const prepared = await prepareTemplatedLocalTask(f.workspace, f.input, f.config);
+  const preview = await previewPreparedLocalTask(f.workspace, prepared, f.config);
+  f.show(preview.publicationText!);
+  const approved = await approveTemplatedLocalTask(
+    f.workspace,
+    prepared,
+    f.config,
+    f.agree(preview.approvalText!),
+  );
+  const input = {
+    ...prepared.input,
+    templateRoute: {
+      schemaVersion: 1 as const,
+      prepared: prepared.result,
+      approval: approved,
+      previewDigest: preview.previewDigest,
+    },
+  };
+  const fingerprint = 'a'.repeat(64);
+  const { address, namespace, taskQueue } = f.config;
+  const connection = {
+    options: { address },
+    withDeadline: async (_deadline: number, run: () => Promise<unknown>) => run(),
+    close: transport.close,
+  };
+  const client = {
+    connection,
+    options: { namespace },
+    workflow: { start: transport.start, getHandle: transport.handle },
+  } as unknown as Client;
+  let handleRequest!: (request: IncomingMessage, response: ServerResponse) => void;
+  const capture = vi.spyOn(https, 'createServer').mockImplementation(((
+    _options: https.ServerOptions,
+    listener: typeof handleRequest,
+  ) => {
+    handleRequest = listener;
+    return {};
+  }) as unknown as typeof https.createServer);
+  try {
+    createTaskDispatchService({
+      tls: {},
+      client,
+      taskQueue,
+      root: join(f.root, 'dispatch-journal'),
+      projects: [{ registration: f.config.registration, authority: { verify: f.verify } }],
+      rights: () => [{ fingerprint, projectId: 'neutral', start: true, terminate: false }],
+    });
+  } finally {
+    capture.mockRestore();
+  }
+  const socket = Object.assign(Object.create(TLSSocket.prototype) as object, {
+    authorized: true,
+    getPeerCertificate: () => ({ fingerprint256: fingerprint }),
+  });
+  function dispatch(url: string, value: unknown) {
+    return new Promise<{ status: number; body: Record<string, unknown> }>((resolve) => {
+      const response = {
+        statusCode: 200,
+        destroyed: false,
+        end(body: string) {
+          resolve({
+            status: response.statusCode,
+            body: JSON.parse(body) as Record<string, unknown>,
+          });
+        },
+      };
+      const request = {
+        method: 'POST',
+        url,
+        socket,
+        async *[Symbol.asyncIterator]() {
+          yield Buffer.from(JSON.stringify(value));
+        },
+      };
+      handleRequest(request as unknown as IncomingMessage, response as unknown as ServerResponse);
+    });
+  }
+  const preparation = input.admission.preparation;
+  const route = { address, namespace, taskQueue };
+  function reserve(templateInput: HumanManagedTaskInput) {
+    const canonical = parseLocalTask(templateInput);
+    return dispatch('/reserve', {
+      preparation,
+      card: preparation.card,
+      templateInput: canonical,
+      assignment: {
+        schemaVersion: 2,
+        projectId: 'neutral',
+        taskId: 'one',
+        backend: 'temporal',
+        cardName: preparation.card.split('/').at(-1),
+        origin: digest(readFileSync(join(f.workspace, preparation.card))),
+        startAdmission: input.startAdmission,
+        route,
+        templateInputHash: digest(JSON.stringify(canonical)),
+      },
+    });
+  }
+  const forged = { ...input, templateRoute: { ...input.templateRoute, approval: f.proof } };
+  expect((await reserve(forged)).status).toBe(403);
+  const otherPreview = {
+    ...input,
+    templateRoute: { ...input.templateRoute, previewDigest: '0'.repeat(64) },
+  };
+  expect(await reserve(otherPreview)).toEqual({
+    status: 403,
+    body: { error: 'task-chat-temporal-preview-changed' },
+  });
+  expect(existsSync(join(f.home, 'backend-assignments'))).toBe(false);
+  expect((await reserve(input)).status).toBe(200);
+
+  const workflowId = 'aw/task/neutral/one';
+  const workflowType = 'LocalTaskWorkflow';
+  const canonical = parseLocalTask(input);
+  const options = {
+    args: [canonical],
+    workflowId,
+    taskQueue,
+    workflowIdConflictPolicy: WorkflowIdConflictPolicy.USE_EXISTING,
+    workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
+  };
+  const request = {
+    workflowType,
+    workflowId,
+    route,
+    argumentsHash: digest(JSON.stringify(options.args)),
+    optionsHash: digest(JSON.stringify({ workflowType, headers: {}, options })),
+    target: {
+      projectId: 'neutral',
+      workspaceId: preparation.project.workspaceId,
+      taskId: preparation.taskId,
+      hostId: preparation.hostId,
+      owner: preparation.owner,
+      generation: preparation.generation,
+    },
+  };
+  const payload = { request, input: { workflowType, headers: {}, options } };
+  const substituted = { ...payload.input, options: { ...options, args: [parseLocalTask(forged)] } };
+  expect(
+    await dispatch('/issue-start', {
+      request: {
+        ...request,
+        optionsHash: digest(JSON.stringify(substituted)),
+        argumentsHash: digest(JSON.stringify(substituted.options.args)),
+      },
+      input: substituted,
+    }),
+  ).toEqual({ status: 403, body: { error: 'task-template-input-binding' } });
+  const grant = await dispatch('/issue-start', payload);
+  expect(grant.status).toBe(200);
+  const planPath = join(f.workspace, input.admission.plan.path);
+  const plan = readFileSync(planPath);
+  writeFileSync(planPath, Buffer.concat([plan, Buffer.from('\n')]));
+  expect((await dispatch('/start', { ...payload, grant: grant.body })).status).toBe(403);
+  expect(existsSync(taskDispatchOriginPath(f.workspace, workflowId) + '.json')).toBe(false);
+  expect(transport.start).not.toHaveBeenCalled();
+
+  writeFileSync(planPath, plan);
+  const freshGrant = await dispatch('/issue-start', payload);
+  expect(freshGrant.status).toBe(200);
+  const runId = 'route-run';
+  transport.start.mockImplementationOnce(
+    async (
+      _workflow: string,
+      submitted: {
+        memo: { agentWorkflowDispatch: string };
+        args: unknown[];
+      },
+    ) => {
+      transport.handle.mockReturnValue({
+        describe: async () => ({
+          workflowId,
+          runId,
+          type: workflowType,
+          taskQueue,
+          status: { name: 'RUNNING' },
+        }),
+        fetchHistory: async () => ({
+          events: [
+            {
+              workflowExecutionStartedEventAttributes: {
+                firstExecutionRunId: runId,
+                workflowType: { name: workflowType },
+                taskQueue: { name: taskQueue },
+                memo: {
+                  fields: {
+                    agentWorkflowDispatch: defaultPayloadConverter.toPayload(
+                      submitted.memo.agentWorkflowDispatch,
+                    ),
+                  },
+                },
+                input: {
+                  payloads: submitted.args.map((arg) => defaultPayloadConverter.toPayload(arg)),
+                },
+              },
+            },
+          ],
+        }),
+      });
+      return { firstExecutionRunId: runId };
+    },
+  );
+  expect(await dispatch('/start', { ...payload, grant: freshGrant.body })).toEqual({
+    status: 200,
+    body: { request, runId },
+  });
+  expect(transport.start).toHaveBeenCalledExactlyOnceWith(
+    workflowType,
+    expect.objectContaining({ args: [canonical] }),
+  );
+  transport.lazy.mockReturnValue(connection);
+  writeFileSync(planPath, Buffer.concat([plan, Buffer.from('\n')]));
+  const assignment = join(f.home, 'backend-assignments/neutral/one.json');
+  const previous = lstatSync(assignment);
+  await expect(
+    startPreparedLocalTask(f.workspace, prepared, f.config, {
+      previewDigest: preview.previewDigest,
+      templateApproval: approved,
+    }),
+  ).resolves.toEqual({ status: 'accepted', backend: 'temporal', workflowId });
+  expect(lstatSync(assignment).ino).toBe(previous.ino);
+  expect(transport.start).toHaveBeenCalledOnce();
 });
 
 it('prepares and previews two routes through the package CLI and verifies its shown text before start', async () => {
@@ -1934,7 +2301,7 @@ it('prepares and previews two routes through the package CLI and verifies its sh
         ],
         1,
       ),
-    ).toMatchObject({ status: 'refused', reason: 'template-route-execution-unavailable' });
+    ).toMatchObject({ status: 'refused', reason: 'task-dispatch-not-configured' });
     expect(existsSync(join(f.home, 'backend-assignments'))).toBe(false);
   }
 }, 15000);
@@ -2071,9 +2438,12 @@ it('rejects authentic consent without a prior publication and a correctly hashed
   await expect(previewPreparedLocalTask(f.workspace, forged, f.config)).rejects.toThrow(
     'task-template-result-mismatch',
   );
-  await expect(startPreparedLocalTask(f.workspace, forged, f.config)).rejects.toThrow(
-    'task-template-result-mismatch',
-  );
+  await expect(
+    startPreparedLocalTask(f.workspace, forged, f.config, {
+      templateApproval: f.proof,
+      previewDigest: preview.previewDigest,
+    }),
+  ).rejects.toThrow('task-template-result-mismatch');
   expect(readdirSync(f.config.registration.artifactRoot)).toEqual(files);
   expect(existsSync(join(f.home, 'backend-assignments'))).toBe(false);
   expect(transport.lazy).not.toHaveBeenCalled();
@@ -2394,6 +2764,18 @@ describe('task template resolution', () => {
       },
     ],
     [
+      'task-required',
+      (f: ReturnType<typeof fixture>) => {
+        f.route.steps[0]!.task = '  ';
+      },
+    ],
+    [
+      'task-required',
+      (f: ReturnType<typeof fixture>) => {
+        f.template.assignments[0]!.allowedTasks.push('  ');
+      },
+    ],
+    [
       'required-step',
       (f: ReturnType<typeof fixture>) => {
         f.selection.steps[0]!.id = 'inspect';
@@ -2434,5 +2816,299 @@ describe('task template resolution', () => {
     const value = fixture();
     corrupt(value);
     expect(() => resolveTaskTemplate(value)).toThrow('task-template-' + error);
+  });
+});
+
+const ref = (hex: string) => ({ sha256: hex.repeat(64), bytes: 42 });
+const run: TaskRouteRun = {
+  workflowId: 'aw/task/project/task',
+  runId: 'original-run',
+  projectId: 'project',
+  workspaceId: 'workspace',
+  taskId: 'task',
+  generation: 1,
+  revision: 3,
+  attempt: 2,
+  prepared: ref('a'),
+};
+const analyst = {
+  id: 'analyst',
+  role: 'analyst',
+  phase: 'planning',
+  task: 'Consumers',
+  optional: false,
+  inputs: [],
+  outputs: [{ name: 'consumers', kind: 'api-clients', version: 1 }],
+} satisfies RouteStep;
+const tester = {
+  id: 'tester',
+  role: 'tester',
+  phase: 'planning',
+  task: 'Coverage',
+  optional: false,
+  inputs: [],
+  outputs: [{ name: 'coverage', kind: 'api-checks', version: 1 }],
+} satisfies RouteStep;
+const architect = {
+  id: 'architect',
+  role: 'architect',
+  phase: 'planning',
+  task: 'Check both',
+  optional: false,
+  inputs: [
+    { step: analyst.id, ...analyst.outputs[0]! },
+    { step: tester.id, ...tester.outputs[0]! },
+  ],
+  outputs: [],
+} satisfies RouteStep;
+function published(step: RouteStep): TaskRouteStoredOutput[] {
+  return step.outputs.map((output) => ({
+    schemaVersion: 1,
+    kind: 'task-route-output',
+    run,
+    step: step.id,
+    output,
+    manifest: ref('b'),
+    content: ref('c'),
+  }));
+}
+function deferred() {
+  let resolve!: (value: TaskRouteStoredOutput[]) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<TaskRouteStoredOutput[]>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+}
+
+const verifyOutput = async () => {};
+
+describe('task template route execution', () => {
+  it.each([
+    [analyst, tester],
+    [tester, analyst],
+  ])('waits for both inputs when $id finishes first', async (first, second) => {
+    const byStep = new Map([
+      [first.id, deferred()],
+      [second.id, deferred()],
+    ]);
+    const execute = vi.fn(
+      async (step: RouteStep, _inputs: readonly TaskRouteStoredOutput[]) =>
+        byStep.get(step.id)?.promise ?? [],
+    );
+    const result = runTaskTemplatePhase(run, [architect, analyst, tester], 'planning', [], {
+      execute,
+      verifyOutput,
+    });
+    await vi.waitFor(() =>
+      expect(execute.mock.calls.map(([step]) => step.id).sort()).toEqual(['analyst', 'tester']),
+    );
+    byStep.get(first.id)!.resolve(published(first));
+    await Promise.resolve();
+    expect(execute).toHaveBeenCalledTimes(2);
+    byStep.get(second.id)!.resolve(published(second));
+    await expect(result).resolves.toEqual([...published(analyst), ...published(tester)]);
+    expect(execute).toHaveBeenCalledTimes(3);
+    expect(execute).toHaveBeenLastCalledWith(architect, [
+      ...published(analyst),
+      ...published(tester),
+    ]);
+  });
+
+  it('drains independent steps and blocks a consumer after a producer fails', async () => {
+    const coverage = deferred();
+    const execute = vi.fn(async (step: RouteStep) => {
+      if (step === analyst) throw new Error('producer failed');
+      return coverage.promise;
+    });
+    const result = runTaskTemplatePhase(run, [analyst, tester, architect], 'planning', [], {
+      execute,
+      verifyOutput,
+    });
+    const asserted = expect(result).rejects.toThrow('producer failed');
+    await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(2));
+    coverage.resolve(published(tester));
+    await asserted;
+    expect(execute.mock.calls.map(([step]) => step.id)).toEqual(['analyst', 'tester']);
+  });
+
+  it.each(['missing', 'wrong attempt', 'wrong kind', 'wrong run', 'unexpected'] as const)(
+    'blocks consumers on a %s output',
+    async (defect) => {
+      const [output] = published(analyst);
+      const bad: TaskRouteStoredOutput[] = {
+        missing: [],
+        'wrong attempt': [{ ...output!, run: { ...run, attempt: 1 } }],
+        'wrong kind': [{ ...output!, output: { ...output!.output, kind: 'other' } }],
+        'wrong run': [{ ...output!, run: { ...run, runId: 'another-run' } }],
+        unexpected: [output!, { ...output!, output: { ...output!.output, name: 'extra' } }],
+      }[defect];
+      const execute = vi.fn(async (step: RouteStep) => (step === analyst ? bad : published(step)));
+      await expect(
+        runTaskTemplatePhase(run, [analyst, tester, architect], 'planning', [], {
+          execute,
+          verifyOutput,
+        }),
+      ).rejects.toThrow('task-template-route-output');
+      expect(execute.mock.calls.some(([step]) => step === architect)).toBe(false);
+    },
+  );
+
+  it('loads prior-phase outputs without rerunning the producers', async () => {
+    const accepting = { ...architect, phase: 'acceptance' as const };
+    const execute = vi.fn(async () => []);
+    await expect(
+      runTaskTemplatePhase(
+        run,
+        [analyst, tester, accepting],
+        'acceptance',
+        [...published(analyst), ...published(tester)],
+        { execute, verifyOutput },
+      ),
+    ).resolves.toEqual([]);
+    expect(execute).toHaveBeenCalledExactlyOnceWith(accepting, [
+      ...published(analyst),
+      ...published(tester),
+    ]);
+  });
+
+  it('requires a content check before handing retained outputs to the recipient', async () => {
+    const accepting = { ...architect, phase: 'acceptance' as const };
+    const execute = vi.fn(async () => []);
+    const verifyOutput = vi.fn(async (_producer: RouteStep, output: TaskRouteStoredOutput) => {
+      if (output.step === 'tester') throw new Error('artifact-corrupted');
+    });
+    await expect(
+      runTaskTemplatePhase(
+        run,
+        [analyst, tester, accepting],
+        'acceptance',
+        [...published(analyst), ...published(tester)],
+        { execute, verifyOutput },
+      ),
+    ).rejects.toThrow('artifact-corrupted');
+    expect(verifyOutput).toHaveBeenNthCalledWith(1, analyst, published(analyst)[0]);
+    expect(verifyOutput).toHaveBeenNthCalledWith(2, tester, published(tester)[0]);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('rejects a cycle or a missing phase input before starting any roles', async () => {
+    const execute = vi.fn(async () => []);
+    const cycle = { ...analyst, inputs: [{ step: analyst.id, ...analyst.outputs[0]! }] };
+    await expect(
+      runTaskTemplatePhase(run, [cycle], 'planning', [], { execute, verifyOutput }),
+    ).rejects.toThrow('task-template-cycle');
+    await expect(
+      runTaskTemplatePhase(
+        run,
+        [analyst, tester, { ...architect, phase: 'acceptance' }],
+        'acceptance',
+        published(analyst),
+        { execute, verifyOutput },
+      ),
+    ).rejects.toThrow('task-template-route-output');
+    expect(execute).not.toHaveBeenCalled();
+  });
+});
+
+describe('stored task template route outputs', () => {
+  it('reuses an immutable step receipt and refuses replublishing different output', () => {
+    const root = realpathSync(mkdtempSync(join(os.tmpdir(), 'task-template-route-')));
+    try {
+      const storage = artifactStore(root, { existingOnly: true });
+      const opened = taskTemplateRouteOutputs(root);
+      const content = storage.publish(Buffer.from('["client-a"]'));
+      const other = storage.publish(Buffer.from('["client-b"]'));
+      const values = [{ output: analyst.outputs[0]!, content }];
+      const original = opened.publish(run, analyst, values);
+      const sync = vi.spyOn(fs, 'fsyncSync');
+      sync.mockClear();
+      try {
+        expect(taskTemplateRouteOutputs(root).read(run, analyst)).toEqual(original);
+        expect(sync).toHaveBeenCalledTimes(1);
+      } finally {
+        sync.mockRestore();
+      }
+      expect(opened.publish(run, analyst, values)).toEqual(original);
+      expect(() => opened.publish(run, analyst, [{ ...values[0]!, content: other }])).toThrow(
+        'task-template-route-output-conflict',
+      );
+      expect(opened.read(run, analyst)).toEqual(original);
+      expect(opened.read({ ...run, attempt: run.attempt + 1 }, analyst)).toBeNull();
+      expect(() => opened.verify(run, analyst, { ...original[0]!, content: other })).toThrow(
+        'task-template-route-output-receipt',
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['same receipt committed first', 'filesystem I/O error'])(
+    'settles a publication when there is a %s',
+    (scenario) => {
+      const root = realpathSync(mkdtempSync(join(os.tmpdir(), 'task-template-route-')));
+      const ledger = join(root, 'template-route-outputs');
+      const linkSync = realFs.linkSync;
+      const link = vi.spyOn(fs, 'linkSync').mockImplementation((source, destination) => {
+        if (dirname(String(destination)) === ledger) {
+          if (scenario === 'filesystem I/O error')
+            throw Object.assign(new Error('unavailable'), { code: 'EIO' });
+          // A competing Worker won the same atomic publication.
+          linkSync(source, destination);
+        }
+        linkSync(source, destination);
+      });
+      try {
+        const opened = taskTemplateRouteOutputs(root);
+        const content = artifactStore(root).publish(Buffer.from('payload'));
+        const publish = () =>
+          opened.publish(run, analyst, [{ output: analyst.outputs[0]!, content }]);
+        if (scenario === 'filesystem I/O error') {
+          expect(publish).toThrow('unavailable');
+          expect(opened.read(run, analyst)).toBeNull();
+        } else {
+          const values = publish();
+          expect(opened.read(run, analyst)).toEqual(values);
+          opened.verify(run, analyst, values[0]!);
+        }
+      } finally {
+        link.mockRestore();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('does not interpret a broken receipt link as an unpublished step', () => {
+    const root = realpathSync(mkdtempSync(join(os.tmpdir(), 'task-template-route-')));
+    try {
+      const ledger = join(root, 'template-route-outputs');
+      mkdirSync(ledger, { mode: 0o700 });
+      const receipt = join(ledger, digest(Buffer.from(taskHumanCanonical([run, analyst.id]))));
+      symlinkSync(join(root, 'missing-receipt'), receipt);
+      expect(() => taskTemplateRouteOutputs(root).read(run, analyst)).toThrow();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses missing, changed and incorrectly typed stored content', () => {
+    const root = realpathSync(mkdtempSync(join(os.tmpdir(), 'task-template-route-')));
+    try {
+      const storage = artifactStore(root, { existingOnly: true });
+      const opened = taskTemplateRouteOutputs(root);
+      const content = storage.publish(Buffer.from('[1]'));
+      expect(() =>
+        opened.publish(run, analyst, [{ output: { ...analyst.outputs[0]!, version: 2 }, content }]),
+      ).toThrow('task-template-route-output-binding');
+      expect(() =>
+        opened.publish(run, analyst, [{ output: analyst.outputs[0]!, content: ref('0') }]),
+      ).toThrow('ENOENT');
+      const original = opened.publish(run, analyst, [{ output: analyst.outputs[0]!, content }]);
+      writeFileSync(storage.path(content), '[2]');
+      expect(() => opened.verify(run, analyst, original[0]!)).toThrow('artifact-corrupted');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

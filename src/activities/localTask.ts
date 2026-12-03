@@ -87,7 +87,7 @@ import {
   stageSupervisedTask,
 } from '../policy/localTask.js';
 import { reviewProof } from '../adapters/codex/reviewProof.js';
-import { requireScoped, parseReviewSnapshot } from '../policy/review.js';
+import { requireScoped, parseReviewReport, parseReviewSnapshot } from '../policy/review.js';
 import { parseReviewRequest } from '../policy/review.js';
 import { validateLocalPlan } from '../policy/localPlanning.js';
 import { controlRef } from '../policy/readerControl.js';
@@ -110,6 +110,13 @@ import { NativeWriterProcesses } from '../adapters/codex/writerProcesses.js';
 import { reviewActivities } from './review.js';
 import { confirmPlanningSupervision } from './taskAudit.js';
 import { initialArbitrationActivities } from './initialArbitration.js';
+import type { TaskRouteRun, TaskTemplateRouteActivities } from '../contracts/taskTemplates.js';
+import {
+  readRetainedTaskTemplate,
+  taskTemplateRouteOutputs,
+} from '../adapters/project/taskTemplates.js';
+import { sameRouteOutput } from '../policy/taskTemplates.js';
+import { taskHumanCanonical } from '../policy/taskHuman.js';
 
 export interface LocalTaskHost {
   profile: ReaderExecution['profile'];
@@ -200,6 +207,13 @@ export function localTaskActivities(
     requireContract(
       assigned?.schemaVersion === 2 && host.startAdmissionAuthority !== undefined,
       'task-start-admission-required',
+    );
+    requireContract(
+      input.continuation.previous !== null ||
+        (input.templateRoute === undefined
+          ? assigned.templateInputHash === undefined
+          : assigned.templateInputHash === digest(JSON.stringify(parseLocalTask(input)))),
+      'task-template-route-assignment',
     );
     return checkTaskStartAdmission(
       registration,
@@ -3673,6 +3687,12 @@ export function localTaskActivities(
         return stopped;
       }
       const stopped = heldStop();
+      requireContract(
+        input.schemaVersion !== 12 ||
+          input.templateRoute === undefined ||
+          command.attempt === input.continuation.attempt,
+        'task-template-route-same-attempt-required',
+      );
       const grant =
         input.schemaVersion === 12 && (await host.resumeGrant?.matches(command.source))
           ? host.resumeGrant
@@ -3912,9 +3932,191 @@ export function localTaskActivities(
   });
   if (binding?.continued !== undefined) context(binding.continued.input);
   const guardedControls = admittedActivities(controls);
+
+  async function route(input: HumanManagedTaskInput, run: TaskRouteRun) {
+    const preparation = input.admission.preparation,
+      template = input.templateRoute;
+    requireContract(
+      input.schemaVersion === 12 &&
+        template !== undefined &&
+        run.workflowId === localTaskKey(input) &&
+        run.projectId === preparation.project.projectId &&
+        run.workspaceId === preparation.project.workspaceId &&
+        run.taskId === preparation.taskId &&
+        run.generation === preparation.generation &&
+        run.revision === preparation.revision &&
+        run.attempt === input.continuation.attempt &&
+        same(run.prepared, template.prepared),
+      'task-template-route-run',
+    );
+    const entry = context(input);
+    const seal = read(
+      controlRef(
+        JSON.parse(
+          readPrivateFile(join(entry.gate.directory, 'execution-admission.json')).toString(),
+        ) as unknown,
+      ),
+    );
+    requireContract(
+      seal.kind === 'task-execution-admission' && same(seal.input, input),
+      'task-execution-admission-required',
+    );
+    const { admission } = await startAdmission(input, 'current');
+    requireActivityOpen(input, false);
+    const card = { sha256: admission.card.sha256, bytes: admission.card.bytes };
+    const prepared = readRetainedTaskTemplate(registration, preparation, template.prepared, card);
+    const ledger = taskTemplateRouteOutputs(registration.artifactRoot);
+    function step(id: string) {
+      const match = prepared.steps.find((value) => value.id === id);
+      requireContract(match !== undefined, 'task-template-route-step');
+      return match;
+    }
+    function reviewId(stepId: string) {
+      return 'route-' + digest(taskHumanCanonical([run, stepId]));
+    }
+    function roleTask(stepId: string) {
+      const selected = step(stepId);
+      const assignment = prepared.assignments.find(
+        ({ effective }) => effective.role === selected.role,
+      );
+      return assignment === undefined
+        ? selected.task
+        : selected.task + '\n\n' + assignment.effective.task;
+    }
+    return { prepared, ledger, step, reviewId, roleTask };
+  }
+  const routeActivities: TaskTemplateRouteActivities = {
+    async loadTaskTemplateRoute(input, run) {
+      return (await route(input, run)).prepared.steps;
+    },
+    async readTaskTemplatePlanning(input, run) {
+      const { prepared, ledger } = await route(input, run);
+      return prepared.steps
+        .filter(({ phase }) => phase === 'planning')
+        .flatMap((step) => {
+          const previous = ledger.read(run, step);
+          requireContract(previous !== null, 'task-template-route-planning-unconfirmed');
+          return previous;
+        });
+    },
+    async prepareTaskTemplateStep(input, run, id, base, dependencies) {
+      const { step, ledger, reviewId, roleTask } = await route(input, run);
+      const current = step(id),
+        request = parseReviewRequest(read(base.request), base);
+      requireContract(
+        same(base.preparation, input.admission.preparation) &&
+          request.phase === current.phase &&
+          request.schemaVersion !== 1 &&
+          request.schemaVersion !== 8 &&
+          dependencies.length === current.inputs.length,
+        'task-template-route-review-input',
+      );
+      const selected = request.roles.find(({ roleId }) => roleId === current.role)!;
+      const paths = new Set([
+        ...base.preparation.project.rules,
+        base.preparation.card,
+        current.profile,
+        ...request.sharedPaths,
+        ...selected.paths,
+      ]);
+      const expectedFiles = [...paths].map((path) => {
+        const expected = request.expectedFiles.find((value) => value.path === path);
+        requireContract(expected !== undefined, 'task-template-route-review-file');
+        return expected;
+      });
+      const evidence = [...request.evidence, run.prepared];
+      for (const [index, declared] of current.inputs.entries()) {
+        const result = dependencies[index]!;
+        requireContract(
+          result.step === declared.step && sameRouteOutput(declared, result.output),
+          'task-template-route-review-dependency',
+        );
+        ledger.verify(run, step(declared.step), result);
+        evidence.push(result.manifest, result.content);
+      }
+      const packet: ReviewRequest = {
+        schemaVersion: 8,
+        phase: current.phase,
+        scope: request.scope,
+        sharedPaths: request.sharedPaths,
+        roles: request.roles.map((row) => ({
+          ...row,
+          applies: row.roleId === current.role,
+          reason: row.roleId === current.role ? 'Закреплённый шаг маршрута' : 'Другой шаг маршрута',
+          paths: row.roleId === current.role ? row.paths : [],
+          history: { complete: true, answers: [] },
+        })),
+        expectedFiles,
+        evidence: [...new Map(evidence.map((ref) => [ref.sha256, ref])).values()],
+        routeStep: { task: roleTask(id), outputs: current.outputs },
+      };
+      return { ...base, reviewId: reviewId(id), request: save(packet) };
+    },
+    async verifyTaskTemplateStepOutput(input, run, id, output) {
+      const { step, ledger } = await route(input, run);
+      ledger.verify(run, step(id), output);
+    },
+    async recoverTaskTemplateStep(input, run, id) {
+      const { step, ledger } = await route(input, run);
+      return ledger.read(run, step(id));
+    },
+    async finishTaskTemplateStep(input, run, id, review, manifest) {
+      const { step, ledger, reviewId, roleTask } = await route(input, run);
+      const current = step(id);
+      const result = read(manifest),
+        plan = read(controlRef(result.plan));
+      const request = parseReviewRequest(read(review.request), review);
+      requireContract(
+        same(review.preparation, input.admission.preparation) &&
+          review.reviewId === reviewId(id) &&
+          request.schemaVersion === 8 &&
+          request.phase === current.phase &&
+          same(request.routeStep, { task: roleTask(id), outputs: current.outputs }) &&
+          result.kind === 'reader-review-result' &&
+          result.complete === true &&
+          same(result.input, review) &&
+          Array.isArray(result.reports) &&
+          result.reports.length === 1 &&
+          plan.kind === 'reader-review-plan' &&
+          same(plan.input, review) &&
+          same(plan.request, request) &&
+          Array.isArray(plan.decisions),
+        'task-template-route-review-result',
+      );
+      const row = object(result.reports[0]);
+      const decision = plan.decisions.map(object).find((value) => value.roleId === current.role);
+      requireContract(
+        row.roleId === current.role && row.source === 'review' && decision?.action === 'review',
+        'task-template-route-review-role',
+      );
+      const reader = requireScoped(decision.input);
+      const snapshot = parseReviewSnapshot(read(reader.review), reader);
+      const report = parseReviewReport(row.report, reader, snapshot);
+      const answer = read(controlRef(row.answer));
+      requireContract(
+        same(answer.input, reader) &&
+          same(answer.report, report) &&
+          snapshot.schemaVersion === 8 &&
+          same(snapshot.routeStep, request.routeStep) &&
+          report.schemaVersion === 5 &&
+          report.verdict === 'PASS' &&
+          report.coverage === 'complete',
+        'task-template-route-review-report',
+      );
+      return ledger.publish(
+        run,
+        current,
+        report.outputs.map(({ content, ...output }) => ({
+          output,
+          content: store.publish(Buffer.from(content, 'utf8')),
+        })),
+      );
+    },
+  };
   return {
     activities: admittedActivities(activities),
     controls: guardedControls,
+    routeActivities,
     continuationControls: admittedActivities(continuationControls),
     executionControls: admittedActivities<TaskExecutionControls>(executionControls),
     humanActivities: admittedActivities(humanActivities),

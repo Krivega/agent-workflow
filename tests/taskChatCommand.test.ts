@@ -63,6 +63,9 @@ import { saveCouncilProgress } from '../cli/councilProgress.js';
 import { localPlanningRisks } from '../core/localRun.js';
 import { object, textField } from '../core/connection.js';
 import * as projectFiles from '../adapters/project/projectFiles.js';
+// The multi-step CLI scenarios run real storage and validation subprocesses.
+vi.setConfig({ testTimeout: 20000 });
+
 const backend = vi.hoisted(
   (): { council: Mock<typeof runTaskChatCouncil>; verdict: 'PASS' | 'FAIL' } => ({
     council: vi.fn<typeof runTaskChatCouncil>(),

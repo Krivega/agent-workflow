@@ -380,6 +380,15 @@ export function localTaskFixture(options: { disabledServers?: string[] } = {}) {
                 : [],
             limitations: [],
           });
+          if (report.schemaVersion === 5 && report.verdict === 'PASS') {
+            const snapshot = JSON.parse(store.read(report.review).toString()) as {
+              routeStep: { outputs: Omit<(typeof report.outputs)[number], 'content'>[] };
+            };
+            report.outputs = snapshot.routeStep.outputs.map((output) => ({
+              ...output,
+              content: 'Result for ' + output.name + ' from ' + report.roleId,
+            }));
+          }
           if (report.schemaVersion === 3) {
             report.verdict = 'NOT RUN';
             report.coverage = state.arbitrationCoverage;

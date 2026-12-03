@@ -9,12 +9,15 @@ import {
   text,
 } from '../contracts/project.js';
 import { controlRef } from './readerControl.js';
+import { taskHumanCanonical } from './taskHuman.js';
 import type {
   FieldProvenance,
   ResolvedTaskTemplate,
   RouteDefinition,
   RouteOutput,
   RouteStep,
+  TaskRouteRun,
+  TaskRouteStoredOutput,
   TemplateAssignment,
   TemplateDefinition,
   TemplateSelection,
@@ -48,8 +51,14 @@ function keyed<T>(value: unknown, parse: (item: unknown) => T, key: (item: T) =>
 
 const referenceKey = ({ name, version }: TemplateVersion) => name + '/' + version;
 
+function roleTask(value: unknown): string {
+  const task = text(value);
+  requireContract(task.trim().length > 0, 'task-template-task-required');
+  return task;
+}
+
 function assignment(row: Record<string, unknown>): TemplateAssignment {
-  return { role: identifier(row.role), task: text(row.task) };
+  return { role: identifier(row.role), task: roleTask(row.task) };
 }
 
 function criterion(value: unknown) {
@@ -188,7 +197,10 @@ export function parseTemplateDefinition(value: unknown): TemplateDefinition {
       (entry) => {
         const fields = object(entry);
         exactFields(fields, ['role', 'task', 'allowedTasks']);
-        return { ...assignment(fields), allowedTasks: keyed(fields.allowedTasks, text, String) };
+        return {
+          ...assignment(fields),
+          allowedTasks: keyed(fields.allowedTasks, roleTask, String),
+        };
       },
       (entry) => entry.role,
     ),
@@ -213,7 +225,7 @@ export function parseRouteDefinition(value: unknown): RouteDefinition {
         id: identifier(fields.id),
         role: identifier(fields.role),
         phase,
-        task: text(fields.task),
+        task: roleTask(fields.task),
         optional,
         outputs: keyed(
           fields.outputs,
@@ -264,8 +276,38 @@ function provenance<T>(initial: T[], added: T[]): FieldProvenance<T>[] {
   ];
 }
 
-function validateGraph(steps: readonly RouteStep[]) {
+export function checkedTaskRouteOutputs(
+  run: TaskRouteRun,
+  step: RouteStep,
+  stored: readonly TaskRouteStoredOutput[],
+): TaskRouteStoredOutput[] {
+  requireContract(stored.length === step.outputs.length, 'task-template-route-output-count');
+  const scope = taskHumanCanonical(run);
+  const byName = new Map(stored.map((entry) => [entry.output.name, entry]));
+  return step.outputs.map((output) => {
+    const value = byName.get(output.name);
+    requireContract(
+      value !== undefined &&
+        value.schemaVersion === 1 &&
+        value.kind === 'task-route-output' &&
+        value.step === step.id &&
+        taskHumanCanonical(value.run) === scope &&
+        sameRouteOutput(output, value.output),
+      'task-template-route-output-binding',
+    );
+    controlRef(value.manifest);
+    controlRef(value.content);
+    return value;
+  });
+}
+
+export function sameRouteOutput(a: RouteOutput, b: RouteOutput) {
+  return a.name === b.name && a.kind === b.kind && a.version === b.version;
+}
+
+export function validateTaskTemplateGraph(steps: readonly RouteStep[]) {
   const available = new Map(steps.map((step) => [step.id, step]));
+  requireContract(available.size === steps.length, 'task-template-route-duplicate-step');
   const visiting = new Set<string>();
   const visited = new Set<string>();
   function visit(step: RouteStep) {
@@ -364,9 +406,9 @@ export function resolveTaskTemplate(input: {
     selection.steps.every(({ id }) => route.steps.some((row) => row.id === id && row.optional)),
     'task-template-required-step',
   );
-  validateGraph(route.steps);
+  validateTaskTemplateGraph(route.steps);
   const enabled = route.steps.filter(({ id }) => choices.get(id)?.enabled !== false);
-  validateGraph(enabled);
+  validateTaskTemplateGraph(enabled);
   requireContract(
     template.assignments.every(({ role }) => enabled.some((step) => step.role === role)),
     'task-template-assignment-step-required',

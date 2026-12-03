@@ -22,7 +22,8 @@ import { basename, dirname } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import type { LocalProjectRegistration, PreparationInput } from '../contracts/preparation.js';
 import type { ReaderTarget } from '../contracts/readerControl.js';
-import type { LocalTaskInput } from '../contracts/localTask.js';
+import type { HumanManagedTaskInput, LocalTaskInput } from '../contracts/localTask.js';
+import { parseLocalTask } from '../policy/localTask.js';
 import type { ArtifactRef } from '../contracts/preparation.js';
 import type { TaskStartPrincipalAuthority } from '../contracts/taskStartAdmission.js';
 import type {
@@ -181,6 +182,7 @@ export function requireClientTaskBackend(
   input: PreparationInput | BackendTarget,
   taskQueue?: string,
   workflowType = 'LocalTaskWorkflow',
+  templateInput?: HumanManagedTaskInput,
 ) {
   const { registration, guard } = registered(client, input);
   const project = parseProject(registration.project);
@@ -238,7 +240,21 @@ export function requireClientTaskBackend(
     } else {
       requireContract(policy === null, 'backend-registration-binding');
     }
-    const card = requireOrdinaryTaskCard(registration.workspaceRoot, input.card, policy === null);
+    const templateInputHash =
+      assignment?.schemaVersion === 2 ? assignment.templateInputHash : undefined;
+    requireContract(
+      templateInput === undefined
+        ? templateInputHash === undefined
+        : workflowType === 'LocalTaskWorkflow' &&
+            templateInput.templateRoute !== undefined &&
+            same(templateInput.admission.preparation, input) &&
+            templateInputHash === digest(JSON.stringify(templateInput)),
+      'task-template-input-binding',
+    );
+    const card =
+      templateInput === undefined
+        ? requireOrdinaryTaskCard(registration.workspaceRoot, input.card, policy === null)
+        : readProjectFile(registration.workspaceRoot, input.card);
     if (assignment !== null)
       requireContract(
         card !== undefined && digest(card) === assignment.origin,
@@ -248,7 +264,11 @@ export function requireClientTaskBackend(
   return assignment;
 }
 
-type TaskBackendStartOptions = { taskQueue: string; checkInputs(): void };
+type TaskBackendStartOptions = {
+  taskQueue: string;
+  checkInputs(): void;
+  templateInput?: HumanManagedTaskInput;
+};
 
 function taskStartRoute(client: Client, taskQueue: string) {
   return parseTaskBackendRoute({
@@ -827,14 +847,25 @@ export async function startOnTaskBackend<T extends Workflow>(
             }),
           ).registration,
         ).taskDispatch;
+  const local =
+    workflowType === 'LocalTaskWorkflow' ? parseLocalTask(options.args?.[0]) : undefined;
+  const templateInput =
+    local?.schemaVersion === 12 && local.templateRoute !== undefined ? local : undefined;
   const sender =
     pinned === undefined ? undefined : connectTaskDispatch(parseTaskDispatchEndpoint(pinned));
   requireContract(sender !== undefined || policy === null, 'task-dispatch-not-configured');
   if (sender === undefined) {
+    requireContract(templateInput === undefined, 'task-dispatch-not-configured');
     possible?.();
     return client.workflow.start<T>(workflowType, options);
   }
-  const assignment = requireClientTaskBackend(client, preparation, options.taskQueue, workflowType);
+  const assignment = requireClientTaskBackend(
+    client,
+    preparation,
+    options.taskQueue,
+    workflowType,
+    templateInput,
+  );
   requireContract(
     assignment !== null && policy?.bindings !== undefined,
     'backend-registration-binding',
@@ -882,7 +913,13 @@ export async function startOnTaskBackend<T extends Workflow>(
         !closed &&
           !transferred &&
           same(
-            requireClientTaskBackend(client, preparation, options.taskQueue, workflowType),
+            requireClientTaskBackend(
+              client,
+              preparation,
+              options.taskQueue,
+              workflowType,
+              templateInput,
+            ),
             assignment,
           ) &&
           same(registered(client, preparation).guard.assert(), policy) &&
@@ -980,6 +1017,17 @@ export function reserveNewTaskBackend(
         registration.artifactRoot !== undefined,
       'task-start-admission-required',
     );
+    const templateInput =
+      options?.templateInput === undefined ? undefined : parseLocalTask(options.templateInput);
+    requireContract(
+      templateInput === undefined ||
+        (templateInput.schemaVersion === 12 &&
+          templateInput.templateRoute !== undefined &&
+          templateInput.continuation.attempt === 0 &&
+          same(templateInput.admission.preparation, input) &&
+          same(templateInput.startAdmission, startAdmission)),
+      'task-template-input-binding',
+    );
     const pinned = object(
       trustedTaskBackendRegistration(policy, registration.workspaceRoot, {
         ...input.project,
@@ -1007,11 +1055,15 @@ export function reserveNewTaskBackend(
         origin: digest(readProjectFile(registration.workspaceRoot, input.card)),
         startAdmission,
         route,
+        ...(templateInput === undefined
+          ? {}
+          : { templateInputHash: digest(JSON.stringify(templateInput)) }),
       },
       {
         registration: { ...registration, artifactRoot: registration.artifactRoot },
         authority: principal,
         preparation: input,
+        ...(templateInput?.schemaVersion !== 12 ? {} : { templateInput }),
         ...(options === undefined ? {} : { checkInputs: () => options.checkInputs() }),
       },
     );
@@ -1041,8 +1093,16 @@ export async function requireClientTaskStart(
 ) {
   const preparation = input.admission.preparation;
   const { registration, guard, principal } = registered(client, preparation);
+  const templateInput =
+    input.schemaVersion === 12 && input.templateRoute !== undefined ? input : undefined;
   const policy = guard.assert(),
-    assignment = requireClientTaskBackend(client, preparation, taskQueue);
+    assignment = requireClientTaskBackend(
+      client,
+      preparation,
+      taskQueue,
+      'LocalTaskWorkflow',
+      templateInput,
+    );
   if (input.schemaVersion !== 12) {
     requireContract(
       policy?.startAdmission === undefined && assignment?.schemaVersion !== 2,
@@ -1074,8 +1134,10 @@ export async function requireClientTaskStart(
     assignment,
   );
   requireContract(
-    same(requireClientTaskBackend(client, preparation, taskQueue), assignment) &&
-      same(guard.assert(), policy),
+    same(
+      requireClientTaskBackend(client, preparation, taskQueue, 'LocalTaskWorkflow', templateInput),
+      assignment,
+    ) && same(guard.assert(), policy),
     'task-start-assignment-changed',
   );
   verifyRoute();

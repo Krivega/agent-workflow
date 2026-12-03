@@ -128,6 +128,7 @@ Git. При отсутствии целевой ссылки локальный 
 | Поставка runtime и общей обвязки через npm | [0076](0076-deliver-runtime-through-npm.md) | `accepted` |
 | Подтверждение команд владельца с телефона | [0077](0077-confirm-mobile-owner-commands.md) | `accepted` |
 | Автономный каталог на TNAS | [0078](0078-serve-mobile-catalog-on-tnas.md) | `proposed` |
+| Версии шаблонов задач и маршрутов ролей проекта | [0079](0079-version-project-task-templates-and-routes.md) | `proposed` |
 
 ## Унаследованные решения
 

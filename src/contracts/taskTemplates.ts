@@ -1,5 +1,6 @@
 import type { HumanManagedTaskInput } from './localTask.js';
 import type { ArtifactRef, TemplateCatalog } from './preparation.js';
+import type { ReviewInput } from './review.js';
 
 export type TemplateVersion = { name: string; version: number };
 
@@ -80,6 +81,71 @@ export interface PreparedTaskTemplate extends ResolvedTaskTemplate {
   };
   catalog: TemplateCatalog;
   definitions: { template: ArtifactRef; route: ArtifactRef };
+}
+
+export interface TaskTemplateRouteBinding {
+  schemaVersion: 1;
+  prepared: ArtifactRef;
+  approval: ArtifactRef;
+  previewDigest: string;
+}
+
+export interface TaskRouteRun {
+  workflowId: string;
+  runId: string;
+  projectId: string;
+  workspaceId: string;
+  taskId: string;
+  generation: number;
+  revision: number;
+  attempt: number;
+  prepared: ArtifactRef;
+}
+
+export interface TaskRouteProducedOutput {
+  output: RouteOutput;
+  content: ArtifactRef;
+}
+
+export interface TaskRouteStoredOutput extends TaskRouteProducedOutput {
+  schemaVersion: 1;
+  kind: 'task-route-output';
+  run: TaskRouteRun;
+  step: string;
+  manifest: ArtifactRef;
+}
+
+export interface TaskTemplateRouteActivities {
+  loadTaskTemplateRoute(input: HumanManagedTaskInput, run: TaskRouteRun): Promise<RouteStep[]>;
+  readTaskTemplatePlanning(
+    input: HumanManagedTaskInput,
+    run: TaskRouteRun,
+  ): Promise<TaskRouteStoredOutput[]>;
+  prepareTaskTemplateStep(
+    input: HumanManagedTaskInput,
+    run: TaskRouteRun,
+    step: string,
+    base: ReviewInput,
+    outputs: readonly TaskRouteStoredOutput[],
+  ): Promise<ReviewInput>;
+  verifyTaskTemplateStepOutput(
+    input: HumanManagedTaskInput,
+    run: TaskRouteRun,
+    step: string,
+    output: TaskRouteStoredOutput,
+  ): Promise<void>;
+  recoverTaskTemplateStep(
+    input: HumanManagedTaskInput,
+    run: TaskRouteRun,
+    step: string,
+  ): Promise<TaskRouteStoredOutput[] | null>;
+  finishTaskTemplateStep(
+    input: HumanManagedTaskInput,
+    run: TaskRouteRun,
+    step: string,
+    review: ReviewInput,
+    manifest: ArtifactRef,
+  ): Promise<TaskRouteStoredOutput[]>;
 }
 
 export interface TemplatedTaskStart {

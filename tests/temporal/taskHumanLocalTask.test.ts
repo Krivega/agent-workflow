@@ -20,6 +20,8 @@ import { controlRef } from '../../src/policy/readerControl.js';
 import { taskControlTarget } from '../../src/policy/taskContinuation.js';
 import { makeTaskExecutionCommand } from '../../src/client/taskExecution.js';
 import { taskBackendHome } from '../../src/adapters/project/taskBackend.js';
+import type { RouteStep } from '../../src/contracts/taskTemplates.js';
+import { parseLocalTask } from '../../src/policy/localTask.js';
 import { localTaskKey } from '../../src/policy/localTask.js';
 import { declareBackendFixture } from '../backendPolicyFixture.js';
 import { taskFiles } from '../../src/adapters/project/taskFiles.js';
@@ -37,6 +39,8 @@ import {
   createTaskHumanState,
   taskHumanCommandText,
 } from '../../src/policy/taskHuman.js';
+
+vi.mock('@krivega/agent-workflow/local-task', () => import('../../src/client/localTask.js'));
 
 async function technical(human = true) {
   const f = await taskHumanLocalFixture(human),
@@ -120,6 +124,159 @@ async function technical(human = true) {
 afterEach(() => vi.restoreAllMocks());
 
 describe('v12 local task admission and durable human completion', { timeout: 30000 }, () => {
+  it('loads retained route steps and seals only matching reviews before handing off durable content', async () => {
+    const artifact = { name: 'analysis', kind: 'contract', version: 1 };
+    const steps: RouteStep[] = [
+      {
+        id: 'analysis',
+        phase: 'planning',
+        role: 'reviewer',
+        task: 'Inspect the contract '.repeat(15).trimEnd(),
+        optional: false,
+        outputs: [artifact],
+        inputs: [],
+      },
+      {
+        id: 'quality',
+        phase: 'planning',
+        role: 'tester',
+        task: 'Inspect the tests',
+        optional: false,
+        outputs: [],
+        inputs: [{ step: 'analysis', ...artifact }],
+      },
+    ];
+    const f = await taskHumanLocalFixture(false, steps),
+      input = f.input,
+      run = f.taskRouteRun(),
+      route = f.service.routeActivities;
+    expect(parseLocalTask(input)).toEqual(input);
+    expect(() =>
+      parseLocalTask({ ...input, templateRoute: { ...input.templateRoute, schemaVersion: 2 } }),
+    ).toThrow('task-template-route-binding-schema');
+    for (const change of [
+      { workflowId: 'foreign' },
+      { projectId: 'foreign' },
+      { workspaceId: 'foreign' },
+      { taskId: 'foreign' },
+      { generation: 2 },
+      { revision: 2 },
+      { attempt: 2 },
+      { prepared: f.proof },
+    ]) {
+      await expect(route.loadTaskTemplateRoute(input, { ...run, ...change })).rejects.toThrow(
+        'task-template-route-run',
+      );
+    }
+    const ordinary = { ...input };
+    delete ordinary.templateRoute;
+    await expect(route.loadTaskTemplateRoute(ordinary, run)).rejects.toThrow(
+      'task-template-route-run',
+    );
+    await expect(f.service.executionControls.prepareTaskExecution(ordinary)).rejects.toThrow(
+      'task-template-route-assignment',
+    );
+    await expect(route.loadTaskTemplateRoute(input, run)).rejects.toThrow('ENOENT');
+    await f.service.executionControls.prepareTaskExecution(input);
+    const base = await f.service.activities.prepareSubstantialPlanning(input);
+    expect(await route.loadTaskTemplateRoute(input, run)).toMatchObject(steps);
+    await expect(route.readTaskTemplatePlanning(input, run)).rejects.toThrow(
+      'task-template-route-planning-unconfirmed',
+    );
+    await expect(route.recoverTaskTemplateStep(input, run, 'analysis')).resolves.toBeNull();
+    await expect(route.prepareTaskTemplateStep(input, run, 'foreign', base, [])).rejects.toThrow(
+      'task-template-route-step',
+    );
+    const analysis = await route.prepareTaskTemplateStep(input, run, 'analysis', base, []);
+    expect(f.read(analysis.request)).toMatchObject({
+      schemaVersion: 8,
+      routeStep: {
+        task: steps[0]!.task + '\n\n' + 'Review the contract '.repeat(15).trimEnd(),
+        outputs: [artifact],
+      },
+    });
+    const good = await runReview(f, analysis);
+    expect(good.complete).toBe(true);
+    const result = await route.finishTaskTemplateStep(
+      input,
+      run,
+      'analysis',
+      analysis,
+      good.manifest,
+    );
+    expect(result).toHaveLength(1);
+    await expect(route.recoverTaskTemplateStep(input, run, 'analysis')).resolves.toEqual(result);
+    expect(f.store.read(result[0]!.content).toString()).toBe('Result for analysis from reviewer');
+    await expect(
+      route.finishTaskTemplateStep(input, run, 'analysis', analysis, good.manifest),
+    ).resolves.toEqual(result);
+    await expect(
+      route.verifyTaskTemplateStepOutput(input, run, 'analysis', result[0]!),
+    ).resolves.toBeUndefined();
+    await expect(route.prepareTaskTemplateStep(input, run, 'quality', base, [])).rejects.toThrow(
+      'task-template-route-review-input',
+    );
+    await expect(
+      route.prepareTaskTemplateStep(input, run, 'quality', base, [
+        { ...result[0]!, step: 'foreign' },
+      ]),
+    ).rejects.toThrow('task-template-route-review-dependency');
+    const quality = await route.prepareTaskTemplateStep(input, run, 'quality', base, result);
+    const qualityPacket = f.read(quality.request);
+    expect(qualityPacket.routeStep).toEqual({ task: steps[1]!.task, outputs: [] });
+    expect(qualityPacket.evidence).toContainEqual(result[0]!.manifest);
+    expect(qualityPacket.evidence).toContainEqual(result[0]!.content);
+    await expect(
+      route.finishTaskTemplateStep(input, run, 'quality', quality, good.manifest),
+    ).rejects.toThrow('task-template-route-review-result');
+    const inspected = await runReview(f, quality);
+    expect(inspected.complete).toBe(true);
+    await expect(
+      route.finishTaskTemplateStep(input, run, 'quality', quality, inspected.manifest),
+    ).resolves.toEqual([]);
+    await expect(route.readTaskTemplatePlanning(input, run)).resolves.toEqual(result);
+    const reviewRole = f.read(good.manifest).reports as Record<string, unknown>[];
+    for (const row of [
+      { ...reviewRole[0], roleId: 'foreign' },
+      { ...reviewRole[0], source: 'reuse' },
+    ]) {
+      const wrongRole = f.save({ ...f.read(good.manifest), reports: [row] });
+      await expect(
+        route.finishTaskTemplateStep(input, run, 'analysis', analysis, wrongRole),
+      ).rejects.toThrow('task-template-route-review-role');
+    }
+    const wrongProof = f.save({
+      ...f.read(good.manifest),
+      reports: [{ ...reviewRole[0], answer: f.proof }],
+    });
+    await expect(
+      route.finishTaskTemplateStep(input, run, 'analysis', analysis, wrongProof),
+    ).rejects.toThrow('task-template-route-review-report');
+    const stopped = await f.service.controls.stopLocalTask(input);
+    const held = await f.service.executionControls.holdTaskExecution(
+      input,
+      { phase: 'template-planning', snapshot: null, planning: base, records: [analysis.request] },
+      stopped,
+      'task-template-route-output-unconfirmed:quality',
+      null,
+    );
+    if (held.status !== 'held') throw new Error('expected retained hold');
+    const command = makeTaskExecutionCommand({
+      schemaVersion: 2,
+      commandId: 'unsafe-repeat',
+      action: 'resume',
+      attempt: 1,
+      author: input.admission.preparation.owner,
+      expectedRevision: 0,
+      target: taskControlTarget(input),
+      source: f.proof,
+      payload: f.proof,
+    });
+    await expect(
+      f.service.executionControls.resumeTaskExecution(input, held.held, command, 0),
+    ).rejects.toThrow('task-template-route-same-attempt-required');
+  });
+
   it('hands a private paused human checkpoint with real budget and pending proof to another factory under distinct Mock Activity runs', async () => {
     const f = await technical(),
       asked = await f.apply('ASK'),

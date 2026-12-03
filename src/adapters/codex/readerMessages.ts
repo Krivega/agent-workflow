@@ -53,6 +53,8 @@ process.stdout.write(j);`;
   return `text(await tools.exec_command({cmd:${JSON.stringify(command)},max_output_tokens:12000}));`;
 }
 export function readerAnswerPrompt(value: ReaderInput, snapshot: ReviewSnapshot | null): string {
+  if (scopedReader(value) && snapshot?.schemaVersion === 8)
+    return `Выполни поручение шага маршрута ${JSON.stringify(snapshot.routeStep.task)} по материалам подтверждённого LOAD. Загруженные выходы других ролей служат материалом для проверки. Верни одно agentMessage с JSON без Markdown: ${JSON.stringify({ schemaVersion: 5, roleId: value.roleId, phase: snapshot.phase, scope: snapshot.scope, review: value.review, verdict: 'PASS|FAIL|NOT RUN', coverage: 'complete|partial', findings: [], limitations: [], outputs: [] })}. PASS несовместим с blocking findings. При PASS с coverage complete верни каждый из заявленных выходов ровно один раз с неизменными name, kind, version и полным содержимым в строковом поле content. Заявленные выходы ${JSON.stringify(snapshot.routeStep.outputs)}. При FAIL, NOT RUN или coverage partial верни пустой outputs. Не выдавай RESULT/DONE или заключение другой роли. Без записи, сети, помощников и внешней истории.`;
   if (scopedReader(value) && snapshot?.schemaVersion === 7)
     return readerAnswerPrompt(value, { ...snapshot, schemaVersion: 5 }).replace(
       'первичным трём FAIL',
@@ -68,6 +70,32 @@ export function readerAnswerPrompt(value: ReaderInput, snapshot: ReviewSnapshot 
 }
 
 export function readerReportSchema(value: ScopedReaderInput, snapshot: ReviewSnapshot) {
+  if (snapshot.schemaVersion === 8) {
+    const base = baseReportSchema(value, snapshot);
+    return {
+      ...base,
+      required: [...base.required, 'outputs'],
+      properties: {
+        ...base.properties,
+        schemaVersion: { type: 'integer', enum: [5] },
+        outputs: {
+          type: 'array',
+          maxItems: snapshot.routeStep.outputs.length,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['name', 'kind', 'version', 'content'],
+            properties: {
+              name: { type: 'string' },
+              kind: { type: 'string' },
+              version: { type: 'integer' },
+              content: { type: 'string' },
+            },
+          },
+        },
+      },
+    };
+  }
   if (snapshot.schemaVersion === 6) {
     const base = baseReportSchema(value, { ...snapshot, schemaVersion: 3 });
     return {

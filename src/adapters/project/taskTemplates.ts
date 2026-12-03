@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createPublicKey, randomBytes, sign, verify, type KeyObject } from 'node:crypto';
 import { createConnection, createServer } from 'node:net';
-import { existsSync, lstatSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import type {
@@ -19,7 +19,14 @@ import {
   requireContract,
   text,
 } from '../../contracts/project.js';
-import type { PreparedTaskTemplate, TemplateVersion } from '../../contracts/taskTemplates.js';
+import type {
+  PreparedTaskTemplate,
+  RouteStep,
+  TaskRouteProducedOutput,
+  TaskRouteRun,
+  TaskRouteStoredOutput,
+  TemplateVersion,
+} from '../../contracts/taskTemplates.js';
 import type {
   TaskStartConsent,
   TaskStartPrincipalAuthority,
@@ -37,6 +44,7 @@ import {
 } from '../codex/nativeDesktopUser.js';
 import { checkRegistration } from '../../policy/preparation.js';
 import {
+  checkedTaskRouteOutputs,
   resolveTaskTemplate,
   parseTemplateDefinition,
   parseRouteDefinition,
@@ -46,9 +54,11 @@ import {
 import {
   artifactStore,
   digest,
+  privateDirectory,
   publishFile,
   readPrivateFile,
   readProjectFile,
+  syncDirectory,
 } from '../artifacts/files.js';
 import { prepareBackendInventory, taskBackendHome } from './taskBackend.js';
 import { takeTaskRecoveryLock } from './taskPermissionLock.js';
@@ -104,6 +114,51 @@ export function resolveRegisteredTaskTemplate(
 ): PreparedTaskTemplate {
   checkRegistration(input, registration);
   const bytes = readProjectFile(registration.workspaceRoot, input.card);
+  const prepared = resolveTaskTemplateFromCard(registration, input, catalog, bytes);
+  requireContract(
+    readProjectFile(registration.workspaceRoot, input.card).equals(bytes),
+    'task-start-card-changed',
+  );
+  return prepared;
+}
+
+export function readRetainedTaskTemplate(
+  registration: LocalProjectRegistration,
+  input: PreparationInput,
+  ref: ArtifactRef,
+  card: ArtifactRef,
+): PreparedTaskTemplate {
+  checkRegistration(input, registration);
+  const store = artifactStore(registration.artifactRoot, { existingOnly: true });
+  store.read(card);
+  // A protected start checked the definitions and committed the digest of this exact result.
+  // Recovery uses those approved bytes even when the source Git object is unavailable.
+  const retained = object(JSON.parse(store.read(ref).toString('utf8')) as unknown);
+  requireContract(
+    retained.schemaVersion === 1 &&
+      retained.kind === 'prepared-task-template' &&
+      same(retained.target, {
+        projectId: input.project.projectId,
+        workspaceId: input.project.workspaceId,
+        hostId: input.hostId,
+        owner: input.owner,
+        generation: input.generation,
+        taskId: input.taskId,
+        revision: input.revision,
+        card: input.card,
+        content: card,
+      }),
+    'task-template-result-mismatch',
+  );
+  return retained as unknown as PreparedTaskTemplate;
+}
+
+function resolveTaskTemplateFromCard(
+  registration: LocalProjectRegistration,
+  input: PreparationInput,
+  catalog: TemplateCatalog,
+  bytes: Buffer,
+): PreparedTaskTemplate {
   const selection = taskTemplateSelection(bytes.toString('utf8'));
   requireContract(selection !== null, 'task-template-selection-required');
   const { read } = gitTreeReader(registration.workspaceRoot, catalog.commit);
@@ -119,10 +174,6 @@ export function resolveRegisteredTaskTemplate(
     template: template.content,
     route: route.content,
   });
-  requireContract(
-    readProjectFile(registration.workspaceRoot, input.card).equals(bytes),
-    'task-start-card-changed',
-  );
   return {
     schemaVersion: 1,
     kind: 'prepared-task-template',
@@ -291,6 +342,94 @@ export function taskTemplateArtifacts(registration: LocalProjectRegistration, ba
       requireContract(contents.equals(encode(expected)), 'task-template-result-mismatch');
       checkPublished(expected);
       return expected;
+    },
+  };
+}
+
+/** Publishes a step atomically by its execution identity and checks content on every read. */
+export function taskTemplateRouteOutputs(artifactRoot: string) {
+  const store = artifactStore(artifactRoot, { existingOnly: true });
+  const directory = join(artifactRoot, 'template-route-outputs');
+  const encode = (value: unknown) => Buffer.from(taskHumanCanonical(value));
+  const path = (run: TaskRouteRun, step: RouteStep) =>
+    join(directory, digest(encode([run, step.id])));
+  function read(run: TaskRouteRun, step: RouteStep): TaskRouteStoredOutput[] | null {
+    const metadata = lstatSync(directory, { throwIfNoEntry: false });
+    if (metadata === undefined) return null;
+    requireContract(
+      metadata.isDirectory() &&
+        realpathSync(directory) === directory &&
+        metadata.uid === process.getuid?.() &&
+        (metadata.mode & 0o077) === 0,
+      'task-template-route-output-directory',
+    );
+    const file = path(run, step);
+    if (lstatSync(file, { throwIfNoEntry: false }) === undefined) return null;
+    const bytes = readPrivateFile(file);
+    const decoded: unknown = JSON.parse(bytes.toString('utf8'));
+    requireContract(
+      Array.isArray(decoded) && bytes.equals(encode(decoded)),
+      'task-template-route-output-receipt',
+    );
+    const verified = checkedTaskRouteOutputs(run, step, decoded as TaskRouteStoredOutput[]);
+    for (const value of verified) {
+      const { manifest, ...body } = value;
+      requireContract(
+        store.read(manifest).equals(encode(body)),
+        'task-template-route-output-receipt',
+      );
+      store.read(value.content);
+    }
+    // A concurrent publisher may have linked the receipt before syncing its directory.
+    syncDirectory(directory);
+    return verified;
+  }
+  return {
+    read,
+    publish(run: TaskRouteRun, step: RouteStep, output: readonly TaskRouteProducedOutput[]) {
+      const bodies = output.map(({ output, content }) => ({
+        schemaVersion: 1 as const,
+        kind: 'task-route-output' as const,
+        run,
+        step: step.id,
+        output,
+        content,
+      }));
+      const encoded = bodies.map(encode);
+      const values = checkedTaskRouteOutputs(
+        run,
+        step,
+        bodies.map((body, index) => {
+          const bytes = encoded[index]!;
+          return { ...body, manifest: { sha256: digest(bytes), bytes: bytes.length } };
+        }),
+      );
+      const current = read(run, step);
+      if (current !== null) {
+        requireContract(same(current, values), 'task-template-route-output-conflict');
+        return current;
+      }
+      for (const body of bodies) store.read(body.content);
+      for (const bytes of encoded) store.publish(bytes);
+      privateDirectory(directory);
+      syncDirectory(artifactRoot);
+      try {
+        publishFile(path(run, step), encode(values));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+      const retained = read(run, step);
+      requireContract(
+        retained !== null && same(retained, values),
+        'task-template-route-output-conflict',
+      );
+      return retained;
+    },
+    verify(run: TaskRouteRun, step: RouteStep, output: TaskRouteStoredOutput) {
+      requireContract(
+        read(run, step)?.some((entry) => same(entry, output)) === true,
+        'task-template-route-output-receipt',
+      );
     },
   };
 }

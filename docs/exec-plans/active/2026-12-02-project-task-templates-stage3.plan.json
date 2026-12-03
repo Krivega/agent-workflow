@@ -1,0 +1,280 @@
+{
+  "schema_version": 2,
+  "plan_id": "project-templates-stage3",
+  "requirement": {
+    "locator": "docs/exec-plans/active/2026-12-02-project-task-templates-stage3.md",
+    "hash": "c96fb4098a0b1fbefbf4f8aca9035cc76dfe52b14df048cff8cd04b2312cc6eb"
+  },
+  "basis": [
+    {
+      "locator": "docs/exec-plans/active/2026-11-22-project-task-templates-and-routes.md",
+      "hash": "0a921c126a8544719fe0856b09aeaf6d21478fc9c8efa807fcf9b624f52482bd"
+    },
+    {
+      "locator": "docs/exec-plans/active/2026-11-22-temporal-start-preview.md",
+      "hash": "46fb7f2573dc1287457ec551a3d45476cad4dd6777954622a54f8d514ea11def"
+    },
+    {
+      "locator": "docs/design/decisions/0079-version-project-task-templates-and-routes.md",
+      "hash": "d815420f1131f94562cceee6d4facbc1fefb0990b6f81a258e526ddf7611e83b"
+    },
+    {
+      "locator": "docs/design/decisions/inherited/0049-run-council-in-independent-read-only-sessions.md",
+      "hash": "1facec48c465c7511f925c3e2ca6e7c30f7a137b5c23eace0711e782f6d3657f"
+    },
+    {
+      "locator": "scripts/runValidation.mjs",
+      "hash": "ceb4bff6fdc0c0b745f4f2d10daad580d647be0d96765001547e71451bd5f6ca"
+    }
+  ],
+  "owner": {
+    "locator": "docs/exec-plans/active/2026-12-02-project-task-templates-stage3.md",
+    "hash": "c96fb4098a0b1fbefbf4f8aca9035cc76dfe52b14df048cff8cd04b2312cc6eb"
+  },
+  "consumers": [
+    {
+      "locator": "src/contracts/localTask.ts",
+      "hash": "055a2c9bd452fe859c59b924a93481465a56d33fd4f4c0da276ff45b33f49a17"
+    },
+    {
+      "locator": "src/contracts/taskTemplates.ts",
+      "hash": "6bc31c4554d5ab230daf286079bf7b3b6a723202328b14237ad829ffaee53ae5"
+    },
+    {
+      "locator": "src/contracts/review.ts",
+      "hash": "0996de5482994e45f2644d16035df606be8362ca1a07183e85d43e448b04b707"
+    },
+    {
+      "locator": "src/policy/taskTemplates.ts",
+      "hash": "e6d53cde86880aab67b4f9301356c2595b5488781a452525bf868de56f234ccf"
+    },
+    {
+      "locator": "src/policy/localTask.ts",
+      "hash": "232c094c45c47085452b0a441ce8d5c5eb70c604ad3a7b134849e73805a3dcc9"
+    },
+    {
+      "locator": "src/policy/review.ts",
+      "hash": "2e5ff3724d800a2936b57b5b23da1a69d1f467f8b66e21bacf0ed2fb59df9839"
+    },
+    {
+      "locator": "src/client/localTask.ts",
+      "hash": "bac44be93519007abecc7e78fcf5b0050007d85234d44799e6912c25dadeee66"
+    },
+    {
+      "locator": "src/client/taskBackend.ts",
+      "hash": "148a547429fa1f0e5ed87bc106a129a2b868ddd91061c02a1b973462b59ecfc3"
+    },
+    {
+      "locator": "src/client/taskStartPreview.ts",
+      "hash": "ba19bf2438eba69114fcf11bd72e7abcacfba9f273edd63366daf66797a97a52"
+    },
+    {
+      "locator": "src/workflows/localTask.ts",
+      "hash": "552b1cec565e23c9762904397318674b20789f99f40fb4b091233ef4710744bb"
+    },
+    {
+      "locator": "src/workflows/taskExecution.ts",
+      "hash": "508403860f41269f8f9865feeda2e012a0ad0be79d2d8ea4ecd60d8b492a5b95"
+    },
+    {
+      "locator": "src/workflows/review.ts",
+      "hash": "5f62ea4fee9d85825d73c995b7bbaaafae4bfb13492ce5f26d699f042d54982f"
+    },
+    {
+      "locator": "src/activities/localTask.ts",
+      "hash": "6ea0e5b975590e3ac918b1c891e1be9d335b455ecf2fc6c63b155ff88676cf01"
+    },
+    {
+      "locator": "src/activities/review.ts",
+      "hash": "c9073b6d528a095990c501eda44f5b00d15eba79b76908f90868931393593d71"
+    },
+    {
+      "locator": "src/activities/substantialTask.ts",
+      "hash": "11093216fbbdb71350a6a9f621ce2459f38802679035188c6950edc93c9ccb61"
+    },
+    {
+      "locator": "src/adapters/project/taskTemplates.ts",
+      "hash": "13d6f03c92c650aff0bdbb2400ffdc9b7a14bd370fc724dedcbf6d46b2bec3a1"
+    },
+    {
+      "locator": "src/worker/readerHost.ts",
+      "hash": "ae2bfe9432f0078e006839c50b9210136698718356fd6d3359b9f7bd0c0528f2"
+    },
+    {
+      "locator": "src/worker/taskDispatch.ts",
+      "hash": "9d3571a74e925d1f338b3aad47938e9d49ad828a3b968ad2476a10e4e6431e94"
+    },
+    {
+      "locator": "cli/temporalStart.ts",
+      "hash": "bf3bda8bc1184042a4363ac0fb0c5cf993e2b19bf1f950f3bd080009a7ccc526"
+    },
+    {
+      "locator": "tests/cli.integration.test.ts",
+      "hash": "94e880cfbbb0f18b37732ce48b3060664cf71957e5fb6872b688c97db444cbb8"
+    },
+    {
+      "locator": "tests/taskChatCommand.test.ts",
+      "hash": "9ee5285f1e36ae05b232d4706e0a212a76d2c779995551d49819e31b233546ec"
+    },
+    {
+      "locator": "tests/temporal/taskStartAdmission.test.ts",
+      "hash": "71151c7fe4ac0845925101bcc82d15f32ea96cddeea2bc39635bcfc2ca2858d0"
+    },
+    {
+      "locator": "tests/temporal/taskExecutionWorkflow.test.ts",
+      "hash": "3771bad111e2d618465a723b5a6bb2443fa0e696cfac047ce02cc909cc5a5cff"
+    },
+    {
+      "locator": "tests/temporal/reviewWorkflow.test.ts",
+      "hash": "f84e58feb327f47aa00744f7525cc6a8179b69fccbb385d61227b8e4cfedaa66"
+    },
+    {
+      "locator": "src/client/preparation.ts",
+      "hash": "c90cceb9e0a4f964dafe58b5ffb8cfb29d2698d12e0992e38fff56675fca606d"
+    },
+    {
+      "locator": "src/contracts/preparation.ts",
+      "hash": "ae4dc73abb8ab6e7ecc108c6419949c5df2e079172312496d495d93f23db26fe"
+    },
+    {
+      "locator": "src/policy/substantialTask.ts",
+      "hash": "e4b6dc81303cead165eef05ef4951b1d227c9ab89153beb04c9ae9cce0af6c7c"
+    },
+    {
+      "locator": "src/adapters/project/taskStartAdmission.ts",
+      "hash": "eb7e90d58bf222e7aeeb4e36a75e3f8e191d7125fc092161f62fad4855a56d3d"
+    },
+    {
+      "locator": "src/policy/taskContinuation.ts",
+      "hash": "d8327af04b1780663bb2d88b22aad97fce327b7ec68cb0e2c0949abdc0943a74"
+    },
+    {
+      "locator": "src/worker/taskRecovery.ts",
+      "hash": "05be50e5551aad72204ad09718f691beac12fb40a1f79cd1f8ed5bc4abe4d26c"
+    },
+    {
+      "locator": "src/worker/writtenTaskRecovery.ts",
+      "hash": "008ddbf994b64f48a69d2782197f21fda3f096858d7438f45b10a0ccdf7b0d43"
+    },
+    {
+      "locator": "tests/temporal/replay.mjs",
+      "hash": "3708e9ee69bed550fa99e6179f51395edeb20a84e6540b5131034f2fabc29862"
+    }
+  ],
+  "consumers_complete": true,
+  "paths": [
+    "src/contracts/localTask.ts",
+    "src/contracts/taskTemplates.ts",
+    "src/contracts/review.ts",
+    "src/policy/taskTemplates.ts",
+    "src/policy/localTask.ts",
+    "src/policy/review.ts",
+    "src/client/localTask.ts",
+    "src/client/taskBackend.ts",
+    "src/client/taskStartPreview.ts",
+    "src/workflows/localTask.ts",
+    "src/workflows/taskExecution.ts",
+    "src/workflows/review.ts",
+    "src/workflows/taskTemplateRoute.ts",
+    "src/activities/localTask.ts",
+    "src/activities/review.ts",
+    "src/activities/substantialTask.ts",
+    "src/adapters/project/taskTemplates.ts",
+    "src/worker/readerHost.ts",
+    "src/worker/taskDispatch.ts",
+    "cli/temporalStart.ts",
+    "tests/cli.integration.test.ts",
+    "tests/taskChatCommand.test.ts",
+    "tests/temporal/taskStartAdmission.test.ts",
+    "tests/temporal/taskExecutionWorkflow.test.ts",
+    "tests/temporal/reviewWorkflow.test.ts",
+    "tests/temporal/taskTemplateRoute.test.ts",
+    "tests/temporal/task-template-route-stand.mjs"
+  ],
+  "risks": {
+    "architecture": true,
+    "authority": true,
+    "data_integrity": true,
+    "new_behavior": true,
+    "new_contract": true,
+    "security": true,
+    "storage": true,
+    "unknown_consumers": false
+  },
+  "reason": "Этап 3. Исполнить закреплённый маршрут Temporal с проверкой выходов, восстановлением после сбоя и независимой приёмкой.",
+  "checks": [
+    "validate"
+  ],
+  "criterion": "ROUTE: Штатные CLI и SDK запускают закреплённый маршрут версии 1 через Temporal с проверенным допуском. Совпадают утверждённые версии и входы. Изменённый или чужой вход отклоняется до резервирования.\nFAN-IN: Обе независимые роли начинают параллельно, архитектор получает оба проверенных выхода и запускается один раз при любом порядке завершения. Обе роли запущены до первого результата. После первого архитектор ждёт. После второго он получает оба результата и запускается один раз.\nOUTPUT: Передача проверяет привязку, вид, версию и хеш результата. Ошибка, чужой, отсутствующий или повреждённый результат блокируют получателя. Подтверждена проверка проекта, задачи, редакции, маршрута, шага и попытки. При недействительном выходе вызовов получателя нет.\nRECOVERY: После сбоя между фиксацией выхода и стартом получателя тот же запуск использует сохранённый результат без повторного запуска подтверждённых шагов. Ссылка выхода неизменна. Новая версия каталога не меняет закреплённый маршрут. Подтверждённый шаг и получатель не дублируются.\nCOMPAT: Обычные карточки, прежние входы и истории работают по прежнему договору, а приёмка остаётся независимой. Идентичные исторические v1 возвращаются без перезаписи. Обычный маршрут и replay проходят. Материалы ролей не расширяют полномочия.\nVALIDATE: Профильные проверки и полный yarn validate проходят, покрытие по четырём показателям составляет 100%. Код выхода 0 и 100% по statements, branches, functions и lines.",
+  "criterion_checks": [
+    {
+      "criterion": "ROUTE",
+      "stage": "acceptance",
+      "roleId": "architecture",
+      "subject": "Старт маршрута по сохранённому итогу и подтверждённому предпросмотру",
+      "evidence": "Интеграционный журнал защищённого старта и его отказов",
+      "success": "Совпадают утверждённые версии и входы. Изменённый или чужой вход отклоняется до резервирования."
+    },
+    {
+      "criterion": "FAN-IN",
+      "stage": "acceptance",
+      "roleId": "architecture",
+      "subject": "Параллельные производители и два обязательных входа зависимой роли",
+      "evidence": "Две истории Temporal с обратными порядками завершения",
+      "success": "Обе роли запущены до первого результата. После первого архитектор ждёт. После второго он получает оба результата и запускается один раз."
+    },
+    {
+      "criterion": "OUTPUT",
+      "stage": "acceptance",
+      "roleId": "architecture",
+      "subject": "Проверка выходов и отказ без запуска получателя",
+      "evidence": "Профильные тесты и история отказа Temporal",
+      "success": "Подтверждена проверка проекта, задачи, редакции, маршрута, шага и попытки. При недействительном выходе вызовов получателя нет."
+    },
+    {
+      "criterion": "RECOVERY",
+      "stage": "acceptance",
+      "roleId": "architecture",
+      "subject": "Сбой после записи выхода, повтор и восстановление исходного Run",
+      "evidence": "Снимки до и после сбоя и журнал replay",
+      "success": "Ссылка выхода неизменна. Новая версия каталога не меняет закреплённый маршрут. Подтверждённый шаг и получатель не дублируются."
+    },
+    {
+      "criterion": "COMPAT",
+      "stage": "acceptance",
+      "roleId": "architecture",
+      "subject": "Штатный путь без шаблона, совместимость и границы полномочий",
+      "evidence": "Регрессии старых входов, replay и отчёт отдельной приёмки",
+      "success": "Идентичные исторические v1 возвращаются без перезаписи. Обычный маршрут и replay проходят. Материалы ролей не расширяют полномочия."
+    },
+    {
+      "criterion": "VALIDATE",
+      "stage": "acceptance",
+      "roleId": "architecture",
+      "subject": "Валидация снимка этапа 3",
+      "evidence": "Полный журнал yarn validate с итогом покрытия",
+      "success": "Код выхода 0 и 100% по statements, branches, functions и lines."
+    },
+    {
+      "criterion": "VALIDATE",
+      "stage": "baseline",
+      "command": "validate",
+      "evidence": "Полный журнал validate для фазы baseline",
+      "success": "Код выхода 0 и 100% по четырём показателям покрытия."
+    },
+    {
+      "criterion": "VALIDATE",
+      "stage": "candidate",
+      "command": "validate",
+      "evidence": "Полный журнал validate для фазы candidate",
+      "success": "Код выхода 0 и 100% по четырём показателям покрытия."
+    },
+    {
+      "criterion": "VALIDATE",
+      "stage": "integrated",
+      "command": "validate",
+      "evidence": "Полный журнал validate для фазы integrated",
+      "success": "Код выхода 0 и 100% по четырём показателям покрытия."
+    }
+  ]
+}

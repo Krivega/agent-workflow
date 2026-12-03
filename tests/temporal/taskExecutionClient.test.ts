@@ -26,6 +26,8 @@ import { bindTaskBackendClient } from '../../src/client/taskBackend.js';
 import { readerCommandText } from '../../src/policy/readerControl.js';
 import { digest } from '../../src/adapters/artifacts/files.js';
 import { controlFixture } from './controlFixture.js';
+import { checkTaskHumanExecutionResume } from '../../src/policy/taskExecution.js';
+import { parseTaskHumanExecutionResume } from '../../src/policy/taskExecution.js';
 
 describe('task control client payload and acknowledgement binding', () => {
   it('sends the exact hashed payload and rejects substituted requests or acknowledgements', async () => {
@@ -184,6 +186,41 @@ describe('task human SDK separate Update and durable context query', () => {
     expect(makeTaskHumanWaitResumeCommand(input, fields, changed, f.store).attempt).toBe(
       input.continuation.attempt + 1,
     );
+    const templated: HumanManagedTaskInput = {
+      ...input,
+      templateRoute: {
+        schemaVersion: 1,
+        prepared: f.proof,
+        approval: f.proof,
+        previewDigest: f.proof.sha256,
+      },
+    };
+    expect(() => makeTaskHumanWaitResumeCommand(templated, fields, changed, f.store)).toThrow(
+      'task-template-new-preview-required',
+    );
+    expect(makeTaskHumanWaitResumeCommand(templated, fields, same, f.store).attempt).toBe(
+      templated.continuation.attempt,
+    );
+    expect(() =>
+      checkTaskHumanExecutionResume(
+        templated,
+        parseTaskHumanExecutionResume({
+          ...changed,
+          kind: 'task-execution-resume',
+          held: f.proof,
+        }),
+      ),
+    ).toThrow('task-template-new-preview-required');
+    expect(() =>
+      checkTaskHumanExecutionResume(
+        templated,
+        parseTaskHumanExecutionResume({
+          ...same,
+          kind: 'task-execution-resume',
+          held: f.proof,
+        }),
+      ),
+    ).not.toThrow();
     expect(() =>
       makeTaskHumanWaitResumeCommand(input, { ...fields, author: 'foreign' }, same, f.store),
     ).toThrow('resume-author');

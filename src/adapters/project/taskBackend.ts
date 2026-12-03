@@ -64,6 +64,7 @@ export interface TaskBackendAssignmentV2 extends Omit<
   backend: 'temporal';
   startAdmission: ArtifactRef;
   route?: TaskBackendRoute;
+  templateInputHash?: string;
 }
 export interface TaskBackendRoute {
   address: string;
@@ -325,7 +326,11 @@ function assignment(value: unknown): AnyTaskBackendAssignment {
     'cardName',
     'origin',
     ...(row.schemaVersion === 2
-      ? ['startAdmission', ...(row.route === undefined ? [] : ['route'])]
+      ? [
+          'startAdmission',
+          ...(row.route === undefined ? [] : ['route']),
+          ...(row.templateInputHash === undefined ? [] : ['templateInputHash']),
+        ]
       : []),
   ]);
   requireContract(
@@ -336,6 +341,14 @@ function assignment(value: unknown): AnyTaskBackendAssignment {
   requireContract(
     typeof row.origin === 'string' && /^[a-f\d]{64}$/u.test(row.origin),
     'backend-origin-invalid',
+  );
+  const templateInputHash = row.templateInputHash;
+  requireContract(
+    templateInputHash === undefined ||
+      (row.route !== undefined &&
+        typeof templateInputHash === 'string' &&
+        /^[a-f\d]{64}$/u.test(templateInputHash)),
+    'task-template-input-binding',
   );
   const cardName = relativePath(row.cardName);
   requireContract(basename(cardName) === cardName, 'backend-card-invalid');
@@ -351,6 +364,7 @@ function assignment(value: unknown): AnyTaskBackendAssignment {
         origin: row.origin,
         startAdmission: controlRef(row.startAdmission),
         ...(row.route === undefined ? {} : { route: parseTaskBackendRoute(row.route) }),
+        ...(templateInputHash === undefined ? {} : { templateInputHash }),
       }
     : {
         schemaVersion: 1,
@@ -551,6 +565,7 @@ export function reserveTaskBackend(
       return authenticatedTaskDispatch(endpoint)('reserve', {
         ...request,
         preparation: context.preparation,
+        ...(context.templateInput === undefined ? {} : { templateInput: context.templateInput }),
       }).then((receipt) => reservationReceipt(receipt, row));
     }
     requireContract(
@@ -558,6 +573,10 @@ export function reserveTaskBackend(
       'task-dispatch-not-configured',
     );
   }
+  requireContract(
+    row.schemaVersion !== 2 || row.templateInputHash === undefined,
+    'task-dispatch-not-configured',
+  );
   return reserveTaskBackendOnHost(workspace, row, context);
 }
 
@@ -603,6 +622,17 @@ export function reserveTaskBackendOnHost(
       return policy;
     }
     const startContext = context;
+    const templateInput = context.templateInput;
+    requireContract(
+      templateInput === undefined
+        ? row.templateInputHash === undefined
+        : templateInput.schemaVersion === 12 &&
+            templateInput.templateRoute !== undefined &&
+            templateInput.continuation.attempt === 0 &&
+            same(templateInput.admission.preparation, context.preparation) &&
+            same(templateInput.startAdmission, row.startAdmission),
+      'task-template-input-binding',
+    );
     const selectedRoute = row.route;
     const initialPolicy = startPolicy();
     const existing = existsSync(assignmentPath(home, row.projectId, row.taskId));
@@ -614,7 +644,11 @@ export function reserveTaskBackendOnHost(
     function checkCard() {
       requireContract(
         row.cardName === basename(startContext.preparation.card) &&
-          digest(requireOrdinaryTaskCard(workspace, startContext.preparation.card)!) === row.origin,
+          digest(
+            templateInput === undefined
+              ? requireOrdinaryTaskCard(workspace, startContext.preparation.card)!
+              : readProjectFile(workspace, startContext.preparation.card),
+          ) === row.origin,
         'task-start-card-changed',
       );
       if (initialPolicy.bindings === undefined) return;
@@ -657,10 +691,18 @@ export function reserveTaskBackendOnHost(
       row.startAdmission,
       context.preparation,
       row,
-      { card: 'current', requireConsent: !existing },
-    ).then((verified) => {
+      { card: 'current', requireConsent: templateInput === undefined && !existing },
+    ).then(async (verified) => {
       startPolicy();
       requireContract(verified.admission.previous === null, 'task-start-initial-required');
+      if (templateInput?.schemaVersion === 12) {
+        const { verifyCurrentTaskTemplate } = await import('@krivega/agent-workflow/local-task');
+        const canonical = verifyCurrentTaskTemplate(workspace, templateInput, verified);
+        requireContract(
+          row.templateInputHash === digest(JSON.stringify(canonical)),
+          'task-template-input-binding',
+        );
+      }
       checkCard();
       const binding = initialPolicy.bindings?.find(
         ({ projectId, taskId }) => projectId === row.projectId && taskId === row.taskId,

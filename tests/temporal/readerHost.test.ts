@@ -1,3 +1,4 @@
+import type { TaskTemplateRouteActivities } from '../../src/contracts/taskTemplates.js';
 import { CompleteAsyncError } from '@temporalio/common';
 import type { TaskProgressAuditActivities } from '../../src/contracts/progressAudit.js';
 import type { TaskContinuationControls } from '../../src/contracts/taskContinuation.js';
@@ -530,9 +531,21 @@ describe('shared reader host', () => {
     const humanActivities = Object.fromEntries(
       humanNames.map((name) => [name, vi.fn(async () => f.proof)]),
     ) as unknown as TaskHumanActivities;
+    const routeNames = [
+      'loadTaskTemplateRoute',
+      'readTaskTemplatePlanning',
+      'prepareTaskTemplateStep',
+      'verifyTaskTemplateStepOutput',
+      'finishTaskTemplateStep',
+      'recoverTaskTemplateStep',
+    ] as const;
+    const routeActivities = Object.fromEntries(
+      routeNames.map((name) => [name, vi.fn(async () => f.proof)]),
+    ) as unknown as TaskTemplateRouteActivities;
     const spy = vi.spyOn(tasks, 'localTaskActivities').mockReturnValue({
       activities,
       controls,
+      routeActivities,
       continuationControls,
       executionControls,
       humanActivities,
@@ -556,7 +569,8 @@ describe('shared reader host', () => {
         ['q.control', 't7-custom'],
         ['q', 't7-custom'],
       ]);
-      const model = sdk.create.mock.calls.at(-1)![0].activities as LocalTaskActivities,
+      const model = sdk.create.mock.calls.at(-1)![0].activities as LocalTaskActivities &
+          TaskTemplateRouteActivities,
         control = sdk.create.mock.calls.at(-2)![0].activities as LocalTaskControls &
           TaskContinuationControls &
           TaskExecutionControls &
@@ -572,6 +586,11 @@ describe('shared reader host', () => {
             f.proof,
           );
           expect(activities[name]).toHaveBeenCalled();
+        }
+        for (const name of routeNames) {
+          const invoke = model[name] as (...args: unknown[]) => Promise<unknown>;
+          expect(await invoke(f.input, f.proof, null, null, null)).toEqual(f.proof);
+          expect(routeActivities[name]).toHaveBeenCalled();
         }
         expect(
           await model.writeLocalTask(

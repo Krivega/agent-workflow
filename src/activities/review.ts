@@ -118,9 +118,15 @@ export function reviewActivities(
                   openFindings: request.roleEvidence.find((r) => r.roleId === selection.roleId)!
                     .openFindings,
                 }
-              : request.schemaVersion !== 1
-                ? { schemaVersion: request.schemaVersion, evidence: request.evidence }
-                : { schemaVersion: 1 as const }),
+              : request.schemaVersion === 8
+                ? {
+                    schemaVersion: 8 as const,
+                    evidence: request.evidence,
+                    routeStep: request.routeStep,
+                  }
+                : request.schemaVersion !== 1
+                  ? { schemaVersion: request.schemaVersion, evidence: request.evidence }
+                  : { schemaVersion: 1 as const }),
           kind: 'reader-review',
           input: base,
           phase: request.phase,

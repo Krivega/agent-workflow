@@ -22,6 +22,18 @@ import { parseSubstantialAdmission } from './substantialTask.js';
 import { readerExecution, supportedTaskClient } from './readerExecution.js';
 import { parseMechanicalAdmission } from './mechanicalTask.js';
 
+function parseTemplateRouteBinding(value: unknown) {
+  const route = object(value);
+  exactFields(route, ['schemaVersion', 'prepared', 'approval', 'previewDigest']);
+  requireContract(route.schemaVersion === 1, 'task-template-route-binding-schema');
+  return {
+    schemaVersion: 1 as const,
+    prepared: controlRef(route.prepared),
+    approval: controlRef(route.approval),
+    previewDigest: controlRef({ sha256: route.previewDigest, bytes: 0 }).sha256,
+  };
+}
+
 export function parseLocalTask(value: unknown): LocalTaskInput {
   const v = object(value);
   requireContract(
@@ -60,6 +72,7 @@ export function parseLocalTask(value: unknown): LocalTaskInput {
       ? ['continuation']
       : []),
     ...(v.schemaVersion === 12 ? ['startAdmission'] : []),
+    ...(v.schemaVersion === 12 && Object.hasOwn(v, 'templateRoute') ? ['templateRoute'] : []),
   ]);
   let corrections: CorrectingTaskInput['corrections'] | undefined;
   if (v.schemaVersion === 4 || v.schemaVersion === 5) {
@@ -116,6 +129,9 @@ export function parseLocalTask(value: unknown): LocalTaskInput {
               admission: parseSubstantialAdmission(v.admission),
               continuation: parseContinuation(v.continuation),
               startAdmission: controlRef(v.startAdmission),
+              ...(Object.hasOwn(v, 'templateRoute')
+                ? { templateRoute: parseTemplateRouteBinding(v.templateRoute) }
+                : {}),
             }
           : v.schemaVersion === 10 || v.schemaVersion === 11
             ? {

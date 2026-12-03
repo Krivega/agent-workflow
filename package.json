@@ -49,6 +49,7 @@
     "src/contracts/taskFiles.ts",
     "src/contracts/taskHuman.ts",
     "src/contracts/taskStartAdmission.ts",
+    "src/contracts/taskTemplates.ts",
     "src/contracts/writerProcesses.ts",
     "src/policy/localPlanning.ts",
     "src/policy/preparation.ts",

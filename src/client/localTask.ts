@@ -187,6 +187,22 @@ export function parsePreparedTaskRegistration(config: unknown, workspace: string
   return { address, namespace, taskQueue, registration };
 }
 
+function preparedTaskInput(value: unknown) {
+  const envelope = object(value);
+  let templateResult: ArtifactRef | undefined;
+  if (envelope.kind === 'templated-task-start') {
+    exactFields(envelope, ['schemaVersion', 'kind', 'input', 'result']);
+    requireContract(envelope.schemaVersion === 1, 'task-template-input-version');
+    templateResult = controlRef(envelope.result);
+    value = envelope.input;
+  }
+  const input = parseLocalTask(value);
+  requireContract(input.schemaVersion === 12, 'task-chat-temporal-input-version');
+  requireContract(input.continuation.attempt === 0, 'task-continuation-start-forbidden');
+  requireContract(input.templateRoute === undefined, 'task-template-prepared-input-required');
+  return { input, ...(templateResult === undefined ? {} : { templateResult }) };
+}
+
 function preparedTaskStart(
   workspace: string,
   value: unknown,
@@ -196,18 +212,8 @@ function preparedTaskStart(
   const policy = taskBackendPolicy(workspace);
   requireContract(policy?.startAdmission !== undefined, 'task-start-policy-required');
   requireContract(policy.newTasks === 'temporal', 'backend-new-tasks-blocked');
-  const envelope = object(value);
-  let templateResult: ArtifactRef | undefined;
-  if (envelope.kind === 'templated-task-start') {
-    exactFields(envelope, ['schemaVersion', 'kind', 'input', 'result']);
-    requireContract(envelope.schemaVersion === 1, 'task-template-input-version');
-    templateResult = controlRef(envelope.result);
-    value = envelope.input;
-  }
   const route = parsePreparedTaskRegistration(config, workspace);
-  const input = parseLocalTask(value);
-  requireContract(input.schemaVersion === 12, 'task-chat-temporal-input-version');
-  requireContract(input.continuation.attempt === 0, 'task-continuation-start-forbidden');
+  const { input, templateResult } = preparedTaskInput(value);
   const preparation = input.admission.preparation;
   if (
     policy.bindings !== undefined ||
@@ -268,26 +274,41 @@ function checkedPreview(
   admission: VerifiedStartAdmission,
 ) {
   const { route, input, templateResult } = prepared;
-  const { summary, fingerprint } = buildPreparedTaskPreview(route.registration, input, admission);
-  if (templateResult === undefined) {
+  const { summary, fingerprint, taskTemplate } = buildPreparedTaskPreview(
+    route.registration,
+    input,
+    admission,
+    templateResult === undefined
+      ? undefined
+      : () => {
+          const expected = registeredTemplate(prepared);
+          const { sha256, bytes } = admission.admission.card;
+          requireContract(
+            same(expected.target.content, { sha256, bytes }),
+            'task-start-card-changed',
+          );
+          return taskTemplateArtifacts(route.registration, prepared.policy.home).verify(
+            templateResult,
+            expected,
+          );
+        },
+  );
+  if (taskTemplate === undefined) {
     requireOrdinaryTaskCard(route.registration.workspaceRoot, input.admission.preparation.card);
     const previewDigest = digest(JSON.stringify({ ...prepared, fingerprint }));
     return { summary, previewDigest };
   }
-  const expected = registeredTemplate(prepared);
-  const { sha256, bytes } = admission.admission.card;
-  requireContract(same(expected.target.content, { sha256, bytes }), 'task-start-card-changed');
-  const result = taskTemplateArtifacts(route.registration, prepared.policy.home).verify(
-    templateResult,
-    expected,
-  );
   const templated = {
     ...summary,
-    taskTemplate: result,
+    taskTemplate,
     effects: {
       preview: summary.effects.preview,
-      start: 'Сверяет итог и подтверждение. Исполнение маршрута недоступно на этапе 2.',
-      worker: [],
+      start:
+        'Сверяет закреплённый маршрут, исходный вход и согласие владельца, затем запрашивает запуск в Temporal.',
+      worker: [
+        'Выполняет шаги закреплённого маршрута. Независимые шаги работают параллельно, зависимые получают проверенные результаты.',
+        ...summary.effects.worker,
+      ],
     },
   };
   const previewDigest = digest(JSON.stringify({ ...prepared, fingerprint, summary: templated }));
@@ -295,6 +316,48 @@ function checkedPreview(
     'Подтверждаю сводку задачи ' + input.admission.preparation.taskId + ' ' + previewDigest;
   const publicationText = JSON.stringify({ summary: templated, previewDigest, approvalText });
   return { summary: templated, previewDigest, approvalText, publicationText };
+}
+
+export function verifyCurrentTaskTemplate(
+  workspace: string,
+  value: unknown,
+  admitted: VerifiedStartAdmission,
+) {
+  const input = parseLocalTask(value);
+  requireContract(input.schemaVersion === 12 && same(input, value), 'task-template-input-binding');
+  const { templateRoute, ...underlying } = input;
+  requireContract(templateRoute !== undefined, 'task-template-prepared-input-required');
+  const policy = taskBackendPolicy(workspace);
+  requireContract(policy?.bindings !== undefined, 'backend-registration-binding');
+  const { preparation } = input.admission;
+  const config = trustedTaskBackendRegistration(policy, workspace, {
+    ...preparation.project,
+    taskId: preparation.taskId,
+    card: preparation.card,
+  });
+  const prepared = preparedTaskStart(
+    workspace,
+    {
+      schemaVersion: 1,
+      kind: 'templated-task-start',
+      input: underlying,
+      result: templateRoute.prepared,
+    },
+    config,
+  );
+  const preview = checkedPreview(prepared, admitted);
+  requireContract(
+    'approvalText' in preview &&
+      preview.approvalText !== undefined &&
+      preview.previewDigest === templateRoute.previewDigest,
+    'task-chat-temporal-preview-changed',
+  );
+  const registration = prepared.route.registration;
+  const publisher = registration.taskTemplates?.approval;
+  requireContract(publisher !== undefined, 'task-template-approval-authority-required');
+  taskTemplateApproval(registration, publisher, preview).verify(templateRoute.approval);
+  requireContract(same(taskBackendPolicy(workspace), policy), 'backend-policy-changed');
+  return input;
 }
 
 function registeredTemplate(prepared: ReturnType<typeof preparedTaskStart>) {
@@ -576,7 +639,7 @@ export async function readDispatchedLocalTask(
   const { origin, registration } = archive;
   if (originalInput !== undefined)
     requireContract(
-      digest(JSON.stringify([originalInput])) === origin.argumentsHash,
+      digest(JSON.stringify([parseLocalTask(originalInput)])) === origin.argumentsHash,
       'backend-assignment-conflict',
     );
   const connection = Connection.lazy({
@@ -729,9 +792,29 @@ export async function startPreparedLocalTask(
     checkFiles?: () => void;
   },
 ) {
-  if (options?.registrationPath !== undefined && object(value).schemaVersion === 12) {
-    const input = parseLocalTask(value);
-    options.checkFiles?.();
+  parsePreparedTaskRegistration(config, workspace);
+  const { input: base, templateResult } = preparedTaskInput(value);
+  let input = base;
+  if (templateResult !== undefined) {
+    requireContract(options?.templateApproval !== undefined, 'task-template-approval-required');
+    requireContract(options.previewDigest !== undefined, 'task-chat-temporal-preview-digest');
+    input = {
+      ...base,
+      templateRoute: {
+        schemaVersion: 1,
+        prepared: templateResult,
+        approval: controlRef(options.templateApproval),
+        previewDigest: controlRef({ sha256: options.previewDigest, bytes: 0 }).sha256,
+      },
+    };
+  } else {
+    requireContract(
+      options?.templateApproval === undefined,
+      'task-template-prepared-input-required',
+    );
+  }
+  if (options?.registrationPath !== undefined || templateResult !== undefined) {
+    options?.checkFiles?.();
     const replay = await readDispatchedLocalTask(
       workspace,
       config,
@@ -744,43 +827,11 @@ export async function startPreparedLocalTask(
   const prepared = preparedTaskStart(workspace, value, config, options?.registrationPath);
   requireContract(prepared.policy.bindings !== undefined, 'backend-registration-binding');
   const {
-    input,
     route: { address, namespace, taskQueue, registration },
   } = prepared;
   checkSubstantialStartInputs(registration, input);
   const { authority, admission } = await initialTaskAdmission(prepared);
   const preparation = input.admission.preparation;
-  if (prepared.templateResult !== undefined) {
-    const preview = checkedPreview(prepared, admission);
-    requireContract(
-      'approvalText' in preview && preview.approvalText !== undefined,
-      'task-template-prepared-input-required',
-    );
-    requireContract(
-      options?.previewDigest === undefined || options.previewDigest === preview.previewDigest,
-      'task-chat-temporal-preview-changed',
-    );
-    requireContract(options?.templateApproval !== undefined, 'task-template-approval-required');
-    const publisher = registration.taskTemplates?.approval;
-    requireContract(publisher !== undefined, 'task-template-approval-authority-required');
-    taskTemplateApproval(registration, publisher, preview).verify(
-      controlRef(options.templateApproval),
-    );
-    const fresh = preparedTaskStart(workspace, value, config, options.registrationPath);
-    requireContract(
-      same(fresh.policy, prepared.policy) &&
-        checkedPreview(fresh, admission).previewDigest === preview.previewDigest,
-      'task-chat-temporal-preview-changed',
-    );
-    options.checkFiles?.();
-    throw new Error('template-route-execution-unavailable');
-  }
-  requireContract(options?.templateApproval === undefined, 'task-template-prepared-input-required');
-  requireContract(
-    options?.registrationPath === undefined || registration.taskDispatch !== undefined,
-    'task-dispatch-not-configured',
-  );
-  requireOrdinaryTaskCard(workspace, preparation.card);
   const checkInputs = () => {
     options?.checkFiles?.();
     if (options?.previewDigest === undefined) {
@@ -794,6 +845,15 @@ export async function startPreparedLocalTask(
     );
   };
   if (options?.previewDigest !== undefined) checkInputs();
+  if (input.templateRoute !== undefined) {
+    verifyCurrentTaskTemplate(workspace, input, admission);
+  } else {
+    requireOrdinaryTaskCard(workspace, preparation.card);
+  }
+  requireContract(
+    options?.registrationPath === undefined || registration.taskDispatch !== undefined,
+    'task-dispatch-not-configured',
+  );
   const connection = Connection.lazy({
     address,
     ...(registration.temporalReadTls === undefined
@@ -810,6 +870,7 @@ export async function startPreparedLocalTask(
     await reserveNewTaskBackend(client, preparation, input.startAdmission, {
       taskQueue,
       checkInputs,
+      ...(input.templateRoute === undefined ? {} : { templateInput: input }),
     });
     const handle = await startLocalTask(client, input, taskQueue, checkInputs, options?.onSubmit);
     workflowId = handle.workflowId;

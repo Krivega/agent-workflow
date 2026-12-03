@@ -95,6 +95,7 @@ export function checkTaskHumanExecutionResume(
     same === (payload.admission.preparation.revision === input.admission.preparation.revision),
     'human-resume-declaration-revision',
   );
+  requireContract(input.templateRoute === undefined || same, 'task-template-new-preview-required');
 }
 export function parseTaskHumanWaitResume(value: unknown): TaskHumanWaitResume {
   const v = object(value);
@@ -120,6 +121,10 @@ export function checkTaskHumanWaitResume(
       input.startAdmission.sha256 === payload.startAdmission.sha256 &&
       input.startAdmission.bytes === payload.startAdmission.bytes;
   requireContract(same !== replan, 'human-resume-declaration-revision');
+  requireContract(
+    input.templateRoute === undefined || !replan,
+    'task-template-new-preview-required',
+  );
   return replan;
 }
 export function taskInterruption(value: unknown) {

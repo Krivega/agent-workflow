@@ -3,6 +3,7 @@ import type {
   ReviewInput,
   ReviewRequest,
   ReviewRole,
+  ReviewRouteStep,
   ReviewSnapshot,
   ReviewReport,
 } from '../contracts/review.js';
@@ -33,6 +34,50 @@ function paths(value: unknown): string[] {
 function wording(value: unknown): string {
   requireContract(typeof value === 'string' && value.trim().length > 0, 'review-text-required');
   return value;
+}
+function routeStep(value: unknown): ReviewRouteStep {
+  const step = object(value);
+  exactFields(step, ['task', 'outputs']);
+  const task = wording(step.task);
+  // A step and its optional role assignment can each contain 512 UTF-16 units.
+  requireContract(task.length <= 1026, 'review-route-task-too-long');
+  const outputs = list(step.outputs).map((value) => {
+    const row = object(value);
+    exactFields(row, ['name', 'kind', 'version']);
+    const { version } = row;
+    requireContract(
+      typeof version === 'number' && Number.isSafeInteger(version) && version > 0,
+      'review-route-output-version',
+    );
+    return { name: identifier(row.name), kind: identifier(row.kind), version };
+  });
+  requireContract(
+    outputs.length <= 256 && new Set(outputs.map((output) => output.name)).size === outputs.length,
+    'review-route-output-declarations',
+  );
+  return { task, outputs };
+}
+function routeReportOutputs(value: unknown, step: ReviewRouteStep, completePass: boolean) {
+  const rows = list(value);
+  const expected = new Map(
+    (completePass ? step.outputs : []).map((output) => [output.name, output]),
+  );
+  requireContract(rows.length === expected.size, 'review-route-output-count');
+  return rows.map((value) => {
+    const row = object(value);
+    exactFields(row, ['name', 'kind', 'version', 'content']);
+    const output = expected.get(identifier(row.name));
+    requireContract(
+      output !== undefined &&
+        row.kind === output.kind &&
+        row.version === output.version &&
+        typeof row.content === 'string' &&
+        !/\p{Surrogate}/u.test(row.content),
+      'review-route-output-binding',
+    );
+    expected.delete(output.name);
+    return { ...output, content: row.content };
+  });
 }
 function fileVersion(item: unknown) {
   const f = object(item);
@@ -112,6 +157,7 @@ export function parseReviewRequest(value: unknown, input: ReviewInput): ReviewRe
     'scope',
     'sharedPaths',
     'roles',
+    ...(v.schemaVersion === 8 ? ['evidence', 'expectedFiles', 'routeStep'] : []),
     ...(v.schemaVersion === 2 ||
     v.schemaVersion === 3 ||
     v.schemaVersion === 4 ||
@@ -136,7 +182,8 @@ export function parseReviewRequest(value: unknown, input: ReviewInput): ReviewRe
       v.schemaVersion === 4 ||
       v.schemaVersion === 5 ||
       v.schemaVersion === 7 ||
-      v.schemaVersion === 6,
+      v.schemaVersion === 6 ||
+      v.schemaVersion === 8,
     'review-schema-unsupported',
   );
   requireContract(
@@ -201,7 +248,9 @@ export function parseReviewRequest(value: unknown, input: ReviewInput): ReviewRe
         ? { schemaVersion: v.schemaVersion as 5 | 7, ...extended, arbitration: arbitration! }
         : v.schemaVersion === 4
           ? { schemaVersion: 4 as const, ...extended, roleEvidence: roleEvidence! }
-          : { schemaVersion: v.schemaVersion as 2 | 3 | 6, ...extended }),
+          : v.schemaVersion === 8
+            ? { schemaVersion: 8 as const, ...extended, routeStep: routeStep(v.routeStep) }
+            : { schemaVersion: v.schemaVersion as 2 | 3 | 6, ...extended }),
     phase: phase(v.phase),
     scope: wording(v.scope),
     sharedPaths: paths(v.sharedPaths),
@@ -219,6 +268,7 @@ export function parseReviewSnapshot(value: unknown, input: ScopedReaderInput): R
     'sharedPaths',
     'selection',
     'files',
+    ...(v.schemaVersion === 8 ? ['evidence', 'routeStep'] : []),
     ...(v.schemaVersion === 2 ||
     v.schemaVersion === 3 ||
     v.schemaVersion === 4 ||
@@ -242,7 +292,8 @@ export function parseReviewSnapshot(value: unknown, input: ScopedReaderInput): R
       v.schemaVersion === 4 ||
       v.schemaVersion === 5 ||
       v.schemaVersion === 7 ||
-      v.schemaVersion === 6) &&
+      v.schemaVersion === 6 ||
+      v.schemaVersion === 8) &&
       v.kind === 'reader-review',
     'review-snapshot-invalid',
   );
@@ -275,13 +326,13 @@ export function parseReviewSnapshot(value: unknown, input: ScopedReaderInput): R
     'review-snapshot-files',
   );
   return {
-    ...(v.schemaVersion === 2 ||
-    v.schemaVersion === 3 ||
-    v.schemaVersion === 4 ||
-    v.schemaVersion === 5 ||
-    v.schemaVersion === 7 ||
-    v.schemaVersion === 6
-      ? v.schemaVersion === 5 || v.schemaVersion === 7
+    ...(v.schemaVersion === 8
+      ? {
+          schemaVersion: 8 as const,
+          evidence: list(v.evidence).map(controlRef),
+          routeStep: routeStep(v.routeStep),
+        }
+      : v.schemaVersion === 5 || v.schemaVersion === 7
         ? {
             schemaVersion: v.schemaVersion as 5 | 7,
             evidence: list(v.evidence).map(controlRef),
@@ -293,8 +344,9 @@ export function parseReviewSnapshot(value: unknown, input: ScopedReaderInput): R
               evidence: list(v.evidence).map(controlRef),
               openFindings: list(v.openFindings).map(wording),
             }
-          : { schemaVersion: v.schemaVersion, evidence: list(v.evidence).map(controlRef) }
-      : { schemaVersion: 1 as const }),
+          : v.schemaVersion === 1
+            ? { schemaVersion: 1 as const }
+            : { schemaVersion: v.schemaVersion, evidence: list(v.evidence).map(controlRef) }),
     kind: 'reader-review',
     input: {
       schemaVersion: 2,
@@ -325,6 +377,7 @@ export function parseReviewReport(
     'coverage',
     'findings',
     'limitations',
+    ...(snapshot.schemaVersion === 8 ? ['outputs'] : []),
     ...(snapshot.schemaVersion === 4
       ? ['resolved']
       : snapshot.schemaVersion === 5 || snapshot.schemaVersion === 7
@@ -335,13 +388,15 @@ export function parseReviewReport(
   ]);
   requireContract(
     v.schemaVersion ===
-      (snapshot.schemaVersion === 6
-        ? 4
-        : snapshot.schemaVersion === 5 || snapshot.schemaVersion === 7
-          ? 3
-          : snapshot.schemaVersion === 4
-            ? 2
-            : 1) &&
+      (snapshot.schemaVersion === 8
+        ? 5
+        : snapshot.schemaVersion === 6
+          ? 4
+          : snapshot.schemaVersion === 5 || snapshot.schemaVersion === 7
+            ? 3
+            : snapshot.schemaVersion === 4
+              ? 2
+              : 1) &&
       v.roleId === input.roleId &&
       v.phase === snapshot.phase &&
       v.scope === snapshot.scope &&
@@ -399,13 +454,22 @@ export function parseReviewReport(
     'review-conflict-duplicate',
   );
   return {
-    ...(snapshot.schemaVersion === 6
-      ? { schemaVersion: 4 as const, conflicts }
-      : snapshot.schemaVersion === 5 || snapshot.schemaVersion === 7
-        ? { schemaVersion: 3 as const, decision: parseArbitrationDecision(v.decision) }
-        : snapshot.schemaVersion === 4
-          ? { schemaVersion: 2 as const, resolved: list(v.resolved).map(wording) }
-          : { schemaVersion: 1 as const }),
+    ...(snapshot.schemaVersion === 8
+      ? {
+          schemaVersion: 5 as const,
+          outputs: routeReportOutputs(
+            v.outputs,
+            snapshot.routeStep,
+            v.verdict === 'PASS' && v.coverage === 'complete',
+          ),
+        }
+      : snapshot.schemaVersion === 6
+        ? { schemaVersion: 4 as const, conflicts }
+        : snapshot.schemaVersion === 5 || snapshot.schemaVersion === 7
+          ? { schemaVersion: 3 as const, decision: parseArbitrationDecision(v.decision) }
+          : snapshot.schemaVersion === 4
+            ? { schemaVersion: 2 as const, resolved: list(v.resolved).map(wording) }
+            : { schemaVersion: 1 as const }),
     roleId: input.roleId,
     phase: snapshot.phase,
     scope: snapshot.scope,
@@ -419,10 +483,17 @@ export function parseReviewReport(
 export function reviewChanges(before: ReviewSnapshot, after: ReviewSnapshot): string[] {
   const reasons: string[] = [];
   if (
+    (before.schemaVersion === 8) !== (after.schemaVersion === 8) ||
     (before.schemaVersion === 6) !== (after.schemaVersion === 6) ||
     before.schemaVersion >= 3 !== after.schemaVersion >= 3
   )
     reasons.push('report-format-changed');
+  if (
+    before.schemaVersion === 8 &&
+    after.schemaVersion === 8 &&
+    JSON.stringify(before.routeStep) !== JSON.stringify(after.routeStep)
+  )
+    reasons.push('route-step-changed');
   if (
     JSON.stringify(before.schemaVersion !== 1 ? before.evidence : []) !==
     JSON.stringify(after.schemaVersion !== 1 ? after.evidence : [])

@@ -209,13 +209,14 @@ export async function runTemporalTaskChat(
       );
       return 0;
     }
-    const approvalPath = values.get(approvalFlag);
+    const approvalFlagPath = values.get(approvalFlag);
+    const approvalPath =
+      approvalFlagPath === undefined ? undefined : resolve(root, approvalFlagPath);
+    const approvalBytes = approvalPath === undefined ? undefined : privateConfigBytes(approvalPath);
     const templateApproval =
-      approvalPath === undefined
+      approvalBytes === undefined
         ? undefined
-        : controlRef(
-            JSON.parse(privateConfigBytes(resolve(root, approvalPath)).toString('utf8')) as unknown,
-          );
+        : controlRef(JSON.parse(approvalBytes.toString('utf8')) as unknown);
     const result = await startPreparedLocalTask(root, input, settings, {
       ...registrationOptions,
       ...(templateApproval === undefined ? {} : { templateApproval }),
@@ -229,7 +230,9 @@ export async function runTemporalTaskChat(
             checkFiles() {
               requireWorkflow(
                 settingsBytes.equals(registrationBytes(root, registrationPath)) &&
-                  inputBytes.equals(readPrivateFile(inputPath)),
+                  inputBytes.equals(readPrivateFile(inputPath)) &&
+                  (approvalPath === undefined ||
+                    approvalBytes!.equals(privateConfigBytes(approvalPath))),
                 'task-chat-temporal-preview-changed',
               );
             },

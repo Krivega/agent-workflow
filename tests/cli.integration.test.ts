@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -28,7 +29,7 @@ import { declareBackendFixture } from './backendPolicyFixture.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { cancellationSignal, heartbeat } from '@temporalio/activity';
+import { activityInfo, cancellationSignal, heartbeat } from '@temporalio/activity';
 import { TestWorkflowEnvironment } from '@temporalio/testing';
 import { Worker, bundleWorkflowCode } from '@temporalio/worker';
 import { vi } from 'vitest';
@@ -38,6 +39,7 @@ import {
   WorkflowUpdateFailedError,
   type WorkflowHandle,
 } from '@temporalio/client';
+import { defaultPayloadConverter } from '@temporalio/common';
 import type { HumanManagedTaskInput } from '../src/contracts/localTask.js';
 import type { ArtifactRef } from '../src/contracts/preparation.js';
 import type {
@@ -47,12 +49,27 @@ import type {
 } from '../src/contracts/taskHuman.js';
 import type { TaskExecutionCompletion } from '../src/contracts/taskExecution.js';
 import { digest } from '../src/adapters/artifacts/files.js';
+import type {
+  RouteStep,
+  TaskRouteRun,
+  TaskRouteStoredOutput,
+  TaskTemplateRouteActivities,
+} from '../src/contracts/taskTemplates.js';
+import {
+  readRetainedTaskTemplate,
+  taskTemplateRouteOutputs,
+  templateStartPrincipalAuthority,
+} from '../src/adapters/project/taskTemplates.js';
 import * as artifacts from '../src/adapters/artifacts/files.js';
 import { taskHumanCommandText } from '../src/policy/taskHuman.js';
 import { makeTaskExecutionCommand } from '../src/client/taskExecution.js';
 import { authenticatedTaskDispatch } from '../src/adapters/project/taskDispatchTransport.js';
 import { preparedTaskCliFixture } from './temporal/preparedTaskCliFixture.js';
+import { temporalTemplateStartFixture } from './temporal/temporalTemplateStartFixture.js';
 import {
+  approveTemplatedLocalTask,
+  prepareTemplatedLocalTask,
+  previewPreparedLocalTask,
   readDispatchedLocalTask,
   startPreparedLocalTask,
   startLocalTask,
@@ -80,6 +97,7 @@ import {
 } from '../src/worker/taskDispatch.js';
 import { localTaskFixture } from './temporal/localTaskFixture.js';
 import { localTaskKey } from '../src/policy/localTask.js';
+import { reviewKey } from '../src/policy/review.js';
 import { workflowKey } from '../src/contracts/project.js';
 import { taskBackendHome } from '../src/adapters/project/taskBackend.js';
 import * as backendInventory from '../src/adapters/project/taskBackend.js';
@@ -2156,3 +2174,607 @@ it('hands off the same isolated Temporal Run under a quiesced v2 policy before p
     await environment.teardown();
   }
 }, 60_000);
+
+it.each([
+  ['CLI', 'standard', 'inspect'],
+  ['SDK', 'audit', 'compare'],
+] as const)(
+  'starts and completes a protected schema 12 template route through the %s',
+  async (caller, route, planningStep) => {
+    const fixture = await temporalTemplateStartFixture(card, human, route, directories);
+    const { f } = fixture;
+    const credentials = dispatchCertificates(f.root);
+    const environment = await TestWorkflowEnvironment.createLocal({
+      server: {
+        ip: '127.0.0.1',
+        ui: false,
+        executable: { type: 'existing-path', path: executable },
+        dbFilename: join(f.root, 'templated-task.sqlite'),
+      },
+    });
+    let sender: ReturnType<typeof createTaskDispatchService> | undefined;
+    try {
+      const taskQueue = 'templated-task';
+      const taskDispatch = {
+        url: 'https://127.0.0.1:1/',
+        cert: credentials.caller.cert,
+        key: credentials.caller.key,
+        ca: credentials.ca,
+        serverFingerprint: credentials.server.fingerprint,
+      };
+      const registration = { ...fixture.registration, taskDispatch };
+      const settings = {
+        ...f.config,
+        address: environment.address,
+        namespace: environment.client.options.namespace!,
+        taskQueue,
+        registration,
+      };
+      sender = createTaskDispatchService({
+        client: environment.client,
+        taskQueue,
+        root: join(f.root, 'dispatch-journal'),
+        tls: {
+          ca: readFileSync(credentials.ca),
+          cert: credentials.server.bytes,
+          key: readFileSync(credentials.server.key),
+        },
+        rights: () =>
+          parseDispatchRights([
+            {
+              fingerprint: credentials.caller.fingerprint,
+              projectId: registration.project.projectId,
+              start: true,
+              terminate: false,
+            },
+          ]),
+        projects: [
+          {
+            registration,
+            authority: templateStartPrincipalAuthority(registration.taskTemplates.approval),
+          },
+        ],
+      });
+      sender.listen(0, '127.0.0.1');
+      await once(sender, 'listening');
+      taskDispatch.url = 'https://127.0.0.1:' + (sender.address() as { port: number }).port + '/';
+      f.pin(settings);
+      const ref = f.proof;
+      const p = f.input.admission.preparation;
+      const ledger = taskTemplateRouteOutputs(registration.artifactRoot);
+      const steps = fixture.routes.find(({ name }) => name === route)!.steps;
+      const step = (id: string) => steps.find(({ id: candidate }) => candidate === id)!;
+      const routeReview = (reviewId: string) => ({
+        schemaVersion: 1 as const,
+        preparation: p,
+        request: ref,
+        reviewId,
+      });
+      const producers = [planningStep, 'verify'];
+      const exhaustRetries = caller === 'SDK';
+      let ledgerAvailable = !exhaustRetries;
+      const [first, second] =
+        caller === 'CLI'
+          ? ([planningStep, 'verify'] as const)
+          : (['verify', planningStep] as const);
+      const gates = new Map(
+        producers.map((id) => {
+          let release!: () => void;
+          const ready = new Promise<void>((complete) => {
+            release = complete;
+          });
+          return [id, { ready, release }] as const;
+        }),
+      );
+      const attempts: { id: string; attempt: number; activityId: string; runId: string }[] = [];
+      const published = new Map<string, TaskRouteStoredOutput[]>();
+      let consumerInputs: readonly TaskRouteStoredOutput[] = [];
+      const routes: Omit<TaskTemplateRouteActivities, 'readTaskTemplatePlanning'> = {
+        async loadTaskTemplateRoute(input, run) {
+          const { sha256, bytes } = f.admitted.admission.card;
+          const retained = readRetainedTaskTemplate(registration, p, run.prepared, {
+            sha256,
+            bytes,
+          });
+          expect(input.templateRoute?.prepared).toEqual(run.prepared);
+          expect(retained.route.name).toBe(route);
+          return retained.steps;
+        },
+        async prepareTaskTemplateStep(_input, run, id, _base, inputs) {
+          if (id === 'check') {
+            consumerInputs = inputs;
+            expect(inputs).toEqual(producers.flatMap((id) => ledger.read(run, step(id))!));
+            expect(inputs.map(({ content }) => f.store.read(content).toString())).toEqual(
+              producers.map((id) => 'planning evidence for ' + id),
+            );
+          } else {
+            expect(producers).toContain(id);
+            expect(inputs).toEqual([]);
+          }
+          return routeReview('route-' + id);
+        },
+        async verifyTaskTemplateStepOutput(_input, run, id, output) {
+          if (!ledgerAvailable) throw new Error('injected loss of ledger access');
+          ledger.verify(run, step(id), output);
+        },
+        async recoverTaskTemplateStep(_input, run, id) {
+          expect(id).toBe(second);
+          const retained = ledger.read(run, step(id));
+          expect(retained).toEqual(published.get(id));
+          return retained;
+        },
+        async finishTaskTemplateStep(_input, run, id, review, manifest) {
+          expect(review).toEqual(routeReview('route-' + id));
+          expect(manifest).toEqual(ref);
+          const { attempt, activityId, workflowExecution } = activityInfo();
+          attempts.push({ id, attempt, activityId, runId: workflowExecution!.runId });
+          const selected = step(id);
+          if (attempt > 1) {
+            expect(id).toBe(second);
+            const retained = ledger.read(run, selected);
+            expect(retained).toEqual(published.get(id));
+            if (exhaustRetries) throw new Error('injected loss of second completion');
+            return retained!;
+          }
+          await gates.get(id)?.ready;
+          const stored = ledger.publish(
+            run,
+            selected,
+            selected.outputs.map((output) => ({
+              output,
+              content: f.store.publish(Buffer.from('planning evidence for ' + id)),
+            })),
+          );
+          published.set(id, stored);
+          if (id === second) throw new Error('injected loss after durable publication');
+          return stored;
+        },
+      };
+      const bounded = <T>(run: () => Promise<T>) =>
+        environment.connection.withDeadline(Date.now() + 12000, run);
+      const historyOf = async (handle: WorkflowHandle) =>
+        (await bounded(() => handle.fetchHistory())).events!;
+      type HistoryEvents = Awaited<ReturnType<typeof historyOf>>;
+      const scheduled = (events: HistoryEvents, activity: string, id: string) =>
+        events.filter(
+          ({ activityTaskScheduledEventAttributes: event }) =>
+            event?.activityType?.name === activity &&
+            defaultPayloadConverter.fromPayload<string>(event.input!.payloads![2]!) === id,
+        );
+      const completed = (
+        events: HistoryEvents,
+        id: string,
+        activity = 'finishTaskTemplateStep',
+      ) => {
+        const [event] = scheduled(events, activity, id);
+        return events.findIndex(
+          ({ activityTaskCompletedEventAttributes }) =>
+            event !== undefined &&
+            activityTaskCompletedEventAttributes?.scheduledEventId?.toString() ===
+              event.eventId!.toString(),
+        );
+      };
+      const until = async (ready: () => boolean | Promise<boolean>) => {
+        for (let attempt = 0; attempt < 100; attempt += 1) {
+          if (await ready()) return;
+          await delay(50);
+        }
+        throw new Error('expected scheduled route steps');
+      };
+      const control = await Worker.create({
+        connection: environment.nativeConnection,
+        taskQueue: taskQueue + '.control',
+        activities: {
+          prepareTaskExecution: () => ref,
+          prepareTaskHuman: () => f.admitted.manifest,
+          captureTaskExecutionBudget: () => ({ limit: 15, used: 0, manifest: ref }),
+          stopLocalTask: () => ref,
+          verifyTaskHumanCommand: (
+            _context: TaskHumanCommandContext,
+            command: TaskHumanCommand,
+          ) => ({
+            kind: 'verified-task-human-command',
+            action: command.action,
+            command,
+            ...(command.action === 'DECIDE' ? { accepted: command.accepted } : {}),
+            proof: ref,
+          }),
+          finishTaskHuman: () => ({ status: 'done', result: ref, projection: ref }),
+        },
+      });
+      const main = await Worker.create({
+        connection: environment.nativeConnection,
+        taskQueue,
+        workflowBundle: await bundleWorkflowCode({ workflowsPath }),
+        maxCachedWorkflows: 0,
+        activities: {
+          ...routes,
+          prepareSubstantialPlanning: () => routeReview('planning'),
+          prepareReviewPlan: ({ request }: { request: ArtifactRef }) => ({
+            manifest: request,
+            decisions: [],
+          }),
+          finishReview: ({ plan }: { plan: ArtifactRef }) => ({ complete: true, manifest: plan }),
+          prepareLocalTask: () => ref,
+          checkLocalTask: () => ({ status: 'PASS', manifest: ref }),
+          writeLocalTask: () => ({ session: 'fixture', answer: ref, stop: ref, tree: ref }),
+          planLocalIntegration: () => ref,
+          integrateLocalTask: () => ref,
+          prepareLocalAcceptance: () => routeReview('acceptance'),
+        },
+      });
+      await fixture.withApproval(() =>
+        control.runUntil(() =>
+          main.runUntil(async () => {
+            const inputPath = join(f.root, 'input12.json');
+            const preparedPath = join(f.root, 'prepared.json');
+            const config = ['--temporal-registration', f.registrationPath];
+            const flags = ['--temporal-input', preparedPath, ...config];
+            writeFileSync(inputPath, JSON.stringify(f.input), { mode: 0o600 });
+            const prepared =
+              caller === 'CLI'
+                ? await cli(f, ['prepare-template', '--temporal-input', inputPath, ...config])
+                : await prepareTemplatedLocalTask(f.workspace, f.input, settings);
+            writeFileSync(preparedPath, JSON.stringify(prepared), { mode: 0o600 });
+            const preview =
+              caller === 'CLI'
+                ? await cli(f, ['preview', ...flags])
+                : await previewPreparedLocalTask(f.workspace, prepared, settings);
+            expect(preview).toMatchObject({
+              status: 'preview',
+              summary: { taskTemplate: { route: { name: route, version: 1 } } },
+            });
+            const previewDigest = String(preview.previewDigest);
+            const publication = fixture.confirm(
+              String(preview.publicationText),
+              String(preview.approvalText),
+            );
+            const approval = await approveTemplatedLocalTask(
+              f.workspace,
+              prepared,
+              settings,
+              publication,
+            );
+            const approvalPath = join(f.root, 'approval.json');
+            writeFileSync(approvalPath, JSON.stringify(approval), { mode: 0o600 });
+            const submit = () =>
+              caller === 'CLI'
+                ? cli(f, [
+                    'start',
+                    ...flags,
+                    '--preview-digest',
+                    previewDigest,
+                    '--template-approval',
+                    approvalPath,
+                  ])
+                : startPreparedLocalTask(f.workspace, prepared, settings, {
+                    registrationPath: f.registrationPath,
+                    previewDigest,
+                    templateApproval: approval,
+                  });
+            const workflowId = localTaskKey(f.input);
+            const handle = environment.client.workflow.getHandle(workflowId);
+            try {
+              const accepted = await submit();
+              expect(accepted).toMatchObject({ status: 'accepted', workflowId });
+              expect(await submit()).toEqual(accepted);
+              await until(() => attempts.length === 2);
+              expect(attempts.map(({ id }) => id).sort()).toEqual([...producers].sort());
+              gates.get(first)!.release();
+              await until(async () => completed(await historyOf(handle), first) >= 0);
+              const partial = await historyOf(handle);
+              expect(completed(partial, second)).toBe(-1);
+              expect(scheduled(partial, 'prepareTaskTemplateStep', 'check')).toHaveLength(0);
+            } finally {
+              for (const gate of gates.values()) gate.release();
+            }
+            let pausedRunId: string | undefined;
+            if (exhaustRetries) {
+              pausedRunId = await bounded(() => phase(handle, 'template-output-unknown'));
+              const held = await historyOf(handle);
+              expect(scheduled(held, 'prepareTaskTemplateStep', 'check')).toHaveLength(0);
+              expect(scheduled(held, 'verifyTaskTemplateStepOutput', planningStep)).toHaveLength(1);
+              ledgerAvailable = true;
+              await bounded(() => handle.signal('localTaskReconcile'));
+            }
+            const runId = await bounded(() => phase(handle, 'waiting-human-gates'));
+            if (exhaustRetries) expect(runId).toBe(pausedRunId);
+            for (const action of ['ASK', 'DECIDE'] as const) {
+              const { state } = await bounded(() =>
+                handle.query<TaskHumanCommandContext>('taskHumanState'),
+              );
+              const command = {
+                action,
+                ...(action === 'DECIDE' ? { accepted: true } : {}),
+                schemaVersion: 1,
+                commandId: action.toLowerCase(),
+                hash: '0'.repeat(64),
+                target: state.current.manifest.target,
+                manifest: state.current.ref,
+                expectedRevision: state.revision,
+                author: registration.owner,
+                source: ref,
+                questionId: 'question',
+                criterionId: human,
+              } as TaskHumanCommand;
+              command.hash = digest(taskHumanCommandText(command));
+              await bounded(() => handle.executeUpdate('taskHuman', { args: [command] }));
+            }
+            const result = (await bounded(() => handle.result())) as TaskExecutionCompletion;
+            expect(result).toMatchObject({ status: 'done', result: ref });
+            const events = await historyOf(handle);
+            const started = events[0]!.workflowExecutionStartedEventAttributes!;
+            expect(started.workflowType?.name).toBe('LocalTaskWorkflow');
+            const input = defaultPayloadConverter.fromPayload<HumanManagedTaskInput>(
+              started.input!.payloads![0]!,
+            );
+            expect(input).toMatchObject({
+              schemaVersion: 12,
+              templateRoute: {
+                schemaVersion: 1,
+                prepared: prepared.result,
+                approval,
+                previewDigest,
+              },
+            });
+            expect(consumerInputs.map(({ step }) => step)).toEqual(producers);
+            for (const output of consumerInputs) {
+              expect(output.run).toMatchObject({ workflowId, runId });
+              ledger.verify(output.run, step(output.step), output);
+            }
+            const retry = attempts.filter(({ id }) => id === second);
+            expect(retry).toHaveLength(2);
+            expect(retry[0]).toMatchObject({ attempt: 1, runId });
+            expect(retry[1]).toEqual({ ...retry[0], attempt: 2 });
+            expect(attempts.filter(({ id }) => id !== second)).toMatchObject([
+              { id: first, attempt: 1, runId },
+              { id: 'check', attempt: 1, runId },
+            ]);
+            const children = events.filter(
+              ({ childWorkflowExecutionCompletedEventAttributes }) =>
+                childWorkflowExecutionCompletedEventAttributes?.workflowType?.name ===
+                'ReviewWorkflow',
+            );
+            expect(children).toHaveLength(5);
+            const recipient = reviewKey(routeReview('route-check'));
+            expect(
+              events.filter(
+                ({ childWorkflowExecutionStartedEventAttributes }) =>
+                  childWorkflowExecutionStartedEventAttributes?.workflowExecution?.workflowId ===
+                  recipient,
+              ),
+            ).toHaveLength(1);
+            const retrySchedule = scheduled(events, 'finishTaskTemplateStep', second);
+            expect(retrySchedule).toHaveLength(1);
+            const retried = retrySchedule[0]!;
+            expect(retried.activityTaskScheduledEventAttributes?.activityId).toBe(
+              retry[0]!.activityId,
+            );
+            expect(
+              events.flatMap(({ activityTaskStartedEventAttributes: activity }) =>
+                (activity?.attempt ?? 0) > 1 &&
+                activity!.scheduledEventId!.toString() === retried.eventId!.toString()
+                  ? [[activity!.scheduledEventId!.toString(), activity!.attempt]]
+                  : [],
+              ),
+            ).toEqual([[retried.eventId!.toString(), 2]]);
+            const consumerSchedule = scheduled(events, 'prepareTaskTemplateStep', 'check');
+            expect(scheduled(events, 'verifyTaskTemplateStepOutput', planningStep)).toHaveLength(
+              exhaustRetries ? 2 : 1,
+            );
+            expect(consumerSchedule).toHaveLength(1);
+            const [consumer] = consumerSchedule;
+            expect(completed(events, first)).toBeGreaterThan(-1);
+            const confirmation = exhaustRetries
+              ? 'recoverTaskTemplateStep'
+              : 'finishTaskTemplateStep';
+            expect(scheduled(events, 'recoverTaskTemplateStep', second)).toHaveLength(
+              exhaustRetries ? 1 : 0,
+            );
+            if (exhaustRetries) expect(completed(events, second)).toBe(-1);
+            const prior = completed(events, second, confirmation);
+            expect(prior).toBeGreaterThan(completed(events, first));
+            expect(events.indexOf(consumer!)).toBeGreaterThan(prior);
+            expect(events.at(-1)?.workflowExecutionCompletedEventAttributes).toBeDefined();
+          }),
+        ),
+      );
+    } finally {
+      try {
+        if (sender?.listening) {
+          sender.close();
+          await once(sender, 'close');
+        }
+      } finally {
+        await environment.teardown();
+      }
+    }
+  },
+  45_000,
+);
+
+it.each(['analyst', 'tester'])(
+  'recovers a template route on the same Run when %s finishes first',
+  async (first) => {
+    const root = realpathSync(await mkdtemp(join(tmpdir(), 'task-template-route-stand-')));
+    directories.push(root);
+    const store = artifacts.artifactStore(root, { existingOnly: true });
+    const firstPhase = [
+      {
+        id: 'analyst',
+        role: 'analyst',
+        phase: 'planning',
+        task: 'Clients',
+        optional: false,
+        outputs: [{ name: 'clients', kind: 'clients', version: 1 }],
+        inputs: [],
+      },
+      {
+        id: 'tester',
+        role: 'tester',
+        phase: 'planning',
+        task: 'Coverage',
+        optional: false,
+        outputs: [{ name: 'coverage', kind: 'coverage', version: 1 }],
+        inputs: [],
+      },
+    ] satisfies RouteStep[];
+    const steps: RouteStep[] = [
+      ...firstPhase,
+      {
+        id: 'architect',
+        role: 'architect',
+        phase: 'planning',
+        task: 'Check both',
+        optional: false,
+        inputs: firstPhase.map(({ id, outputs }) => ({ step: id, ...outputs[0]! })),
+        outputs: [],
+      },
+    ];
+    const order = new Map(steps.map((step) => [step.id, step]));
+    const other = firstPhase.find(({ id }) => id !== first)!.id;
+    const releases = new Map(
+      firstPhase.map(({ id }) => {
+        let release!: () => void;
+        const promise = new Promise<void>((complete) => {
+          release = complete;
+        });
+        return [id, { promise, release }] as const;
+      }),
+    );
+    const called: string[] = [],
+      executed: string[] = [],
+      recovered: string[] = [];
+    let received: readonly TaskRouteStoredOutput[] = [];
+    const environment = await TestWorkflowEnvironment.createLocal({
+      server: {
+        ip: '127.0.0.1',
+        ui: false,
+        dbFilename: join(root, 'temporal.sqlite'),
+        executable: { type: 'existing-path', path: executable },
+      },
+    });
+    const { client, nativeConnection, connection } = environment;
+    const queue = 'route-' + first;
+    const bounded = <T>(run: () => Promise<T>) => connection.withDeadline(Date.now() + 12000, run);
+    const waitFor = async (test: () => boolean | Promise<boolean>) => {
+      for (let attempt = 0; attempt < 120; attempt += 1) {
+        if (await test()) return;
+        await delay(50);
+      }
+      throw new Error('task-template-route-expected-state');
+    };
+    let worker: Worker | undefined;
+    let running: Promise<void> | undefined;
+    async function stop() {
+      if (worker?.getState() === 'RUNNING') worker.shutdown();
+      await running;
+      worker = undefined;
+      running = undefined;
+    }
+    try {
+      const workflowBundle = await bundleWorkflowCode({
+        workflowsPath: fileURLToPath(
+          new URL('./temporal/task-template-route-stand.mjs', import.meta.url),
+        ),
+      });
+      const start = async () => {
+        worker = await Worker.create({
+          connection: nativeConnection,
+          taskQueue: queue,
+          workflowBundle,
+          maxCachedWorkflows: 0,
+          activities: {
+            verifyStepOutput(
+              run: TaskRouteRun,
+              producer: RouteStep,
+              output: TaskRouteStoredOutput,
+            ) {
+              taskTemplateRouteOutputs(root).verify(run, producer, output);
+            },
+            async executeStep(
+              run: TaskRouteRun,
+              step: RouteStep,
+              inputs: readonly TaskRouteStoredOutput[],
+            ) {
+              const ledger = taskTemplateRouteOutputs(root);
+              called.push(step.id);
+              const retained = ledger.read(run, step);
+              if (retained !== null) {
+                recovered.push(step.id);
+                return retained;
+              }
+              executed.push(step.id);
+              if (step.id === 'architect') {
+                received = inputs;
+                for (const input of inputs) ledger.verify(run, order.get(input.step)!, input);
+              } else await releases.get(step.id)!.promise;
+              const outputs = ledger.publish(
+                run,
+                step,
+                step.outputs.map((output) => ({
+                  output,
+                  content: store.publish(Buffer.from(JSON.stringify({ kind: output.kind }))),
+                })),
+              );
+              if (step.id === other) throw new Error('response lost after publication');
+              return outputs;
+            },
+          },
+        });
+        running = worker.run();
+      };
+      await start();
+      const task = await bounded(() =>
+        client.workflow.start('routeStand', {
+          workflowId: queue,
+          taskQueue: queue,
+          args: [
+            {
+              steps,
+              identity: {
+                projectId: 'fixture',
+                workspaceId: 'fixture',
+                taskId: first,
+                generation: 1,
+                revision: 1,
+                attempt: 0,
+                prepared: store.publish(Buffer.from('pinned fixture route')),
+              },
+            },
+          ],
+        }),
+      );
+      await waitFor(() => called.length === 2);
+      expect(called.slice().sort()).toEqual(['analyst', 'tester']);
+      releases.get(first)!.release();
+      await waitFor(
+        async () =>
+          (await bounded(() => task.fetchHistory())).events!.filter(
+            (event) => event.activityTaskCompletedEventAttributes,
+          ).length === 1,
+      );
+      expect(await bounded(() => task.query('receiverReady'))).toBe(false);
+      releases.get(other)!.release();
+      await waitFor(() => bounded(() => task.query<boolean>('receiverReady')));
+      expect(executed).not.toContain('architect');
+      expect(recovered).toEqual([other]);
+      const before = (await bounded(() => task.fetchHistory())).events!;
+      await stop();
+      await start();
+      await bounded(() => task.signal('releaseReceiver'));
+      expect(await bounded(() => task.result())).toEqual(received);
+      expect(received.map(({ step }) => step)).toEqual(['analyst', 'tester']);
+      const after = await bounded(() => task.fetchHistory());
+      expect(after.events!.slice(0, before.length)).toEqual(before);
+      expect((await bounded(() => task.describe())).runId).toBe(task.firstExecutionRunId);
+      expect(executed.slice().sort()).toEqual(['analyst', 'architect', 'tester']);
+      await Worker.runReplayHistory({ workflowBundle }, after, queue);
+    } finally {
+      for (const gate of releases.values()) gate.release();
+      await stop();
+      await environment.teardown();
+    }
+  },
+  45_000,
+);
