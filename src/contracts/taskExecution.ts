@@ -108,3 +108,83 @@ export interface TaskExecutionControls {
     revision: number,
   ): Promise<{ input: AnyManagedTaskInput; ack: ReaderCommandAck }>;
 }
+
+// An intent covers the operation kind and every exact parameter, including canonical paths.
+export interface TaskAction {
+  operationId: string;
+  intentHash: string;
+}
+
+interface TaskActionImpact {
+  scope: 'local' | 'external' | null;
+  reversible: boolean | null;
+  verifiable: boolean | null;
+  materialChanges:
+    | readonly (
+        | 'goal'
+        | 'acceptance'
+        | 'compatibility'
+        | 'data'
+        | 'authority'
+        | 'commitments'
+        | 'cost'
+        | 'risk'
+      )[]
+    | null;
+}
+
+interface TaskActionGrant {
+  id: string;
+  bindingHash: string;
+  revision: number;
+  // Half-open validity interval in the same trusted clock units as now.
+  from: number;
+  until: number;
+  uses: 'once' | 'repeated';
+  scope: { exact: string } | { fixedHash: string; directory: string };
+}
+
+export interface TaskActionAttempt extends TaskAction {
+  grantId: string;
+  uses: TaskActionGrant['uses'];
+  bindingHash: string;
+  revision: number;
+  outcome: 'admitted' | 'PASS' | 'FAIL' | 'UNKNOWN';
+}
+
+// Internal facts from the authority for this exact intent, never a model payload.
+// The owner authenticates the original grant, resolves actual effects and verifies
+// binding (owner, task, source/workspace, destination, registration and common rules).
+export interface TaskActionFacts extends TaskAction {
+  planned: readonly string[];
+  impact: TaskActionImpact;
+  cumulative: TaskActionImpact;
+  criticalChecks: 'verified' | 'pending';
+  bindingHash: string | null;
+  revision: number;
+  // Current requires proven ordering with stop/revision changes at the owner.
+  control: 'current' | 'paused' | 'cancelled' | 'revoked' | 'unknown';
+  boundary: 'within' | 'forbidden' | 'owner-only' | 'unknown';
+  paths: readonly string[];
+  allowedPaths: readonly ({ file: string } | { directory: string })[];
+  // Hash of kind and all non-path parameters. Null unless only paths may vary.
+  fixedHash: string | null;
+  // Cost and available units after all applicable limits and reserves, supplied by the owner.
+  remaining: number | null;
+  cost: number;
+  now: number;
+  grant: TaskActionGrant | null;
+  // Complete lookup across copies by original grant and operation, plus dependent
+  // unresolved effects even under other IDs. Null if completeness is unproven.
+  attempts: readonly TaskActionAttempt[] | null;
+}
+
+export interface TaskActionDecision {
+  plan: 'planned' | 'deviation';
+  critical: boolean;
+  permission:
+    'applicable' | 'missing' | 'boundary' | 'inactive' | 'mismatch' | 'spent' | 'reconcile';
+  // Proposed pre-dispatch record only. The owner must recheck and atomically
+  // persist it with consumption and stop ordering before a single sender acts.
+  attempt: (TaskActionAttempt & { outcome: 'admitted' }) | null;
+}

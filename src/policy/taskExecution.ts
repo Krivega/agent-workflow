@@ -1,8 +1,21 @@
 import type { AnyManagedTaskInput, ManagedTaskInput } from '../contracts/localTask.js';
 import type { HumanManagedTaskInput } from '../contracts/localTask.js';
 import type { TaskHumanWaitResume, TaskHumanExecutionResume } from '../contracts/taskHuman.js';
-import type { TaskExecutionResume, TaskExecutionDiagnostic } from '../contracts/taskExecution.js';
-import { exactFields, object, requireContract, text } from '../contracts/project.js';
+import type {
+  TaskExecutionResume,
+  TaskExecutionDiagnostic,
+  TaskAction,
+  TaskActionFacts,
+  TaskActionDecision,
+} from '../contracts/taskExecution.js';
+import {
+  exactFields,
+  identifier,
+  object,
+  relativePath,
+  requireContract,
+  text,
+} from '../contracts/project.js';
 import { controlRef, parsePayloadReaderCommand } from './readerControl.js';
 import { parseSubstantialAdmission } from './substantialTask.js';
 import {
@@ -147,4 +160,141 @@ export function taskExecutionDiagnostics(value: unknown): TaskExecutionDiagnosti
     );
     return { phase: v.phase, error: v.error };
   });
+}
+
+function checkActionFacts(action: TaskAction, facts: TaskActionFacts) {
+  identifier(action.operationId);
+  const hashes = [action.intentHash, facts.intentHash, ...facts.planned],
+    numbers = [facts.now, facts.revision, facts.cost],
+    { grant } = facts;
+  if (facts.bindingHash !== null) hashes.push(facts.bindingHash);
+  if (facts.fixedHash !== null) hashes.push(facts.fixedHash);
+  if (facts.remaining !== null) numbers.push(facts.remaining);
+  if (grant !== null) {
+    identifier(grant.id);
+    hashes.push(grant.bindingHash);
+    numbers.push(grant.from, grant.until, grant.revision);
+    requireContract(grant.uses === 'once' || grant.uses === 'repeated', 'task-action-uses');
+    if ('exact' in grant.scope) {
+      exactFields(grant.scope, ['exact']);
+      hashes.push(grant.scope.exact);
+    } else {
+      exactFields(grant.scope, ['fixedHash', 'directory']);
+      hashes.push(grant.scope.fixedHash);
+      relativePath(grant.scope.directory);
+    }
+  }
+  for (const attempt of facts.attempts ?? []) {
+    identifier(attempt.operationId);
+    identifier(attempt.grantId);
+    hashes.push(attempt.intentHash, attempt.bindingHash);
+    numbers.push(attempt.revision);
+  }
+  for (const hash of hashes) controlRef({ sha256: hash, bytes: 0 });
+  for (const n of numbers) requireContract(Number.isSafeInteger(n) && n >= 0, 'task-action-limit');
+  for (const path of facts.paths) relativePath(path);
+  for (const path of facts.allowedPaths) {
+    exactFields(path, ['file' in path ? 'file' : 'directory']);
+    relativePath('file' in path ? path.file : path.directory);
+  }
+}
+
+function withinActionBounds(facts: TaskActionFacts) {
+  return (
+    facts.boundary === 'within' &&
+    facts.remaining !== null &&
+    facts.cost <= facts.remaining &&
+    facts.paths.every((path) =>
+      facts.allowedPaths.some((rule) =>
+        'file' in rule ? rule.file === path : path.startsWith(rule.directory + '/'),
+      ),
+    )
+  );
+}
+
+function actionPermission(
+  action: TaskAction,
+  facts: TaskActionFacts,
+  within: boolean,
+): TaskActionDecision['permission'] {
+  const { attempts, grant } = facts;
+  if (action.operationId !== facts.operationId || action.intentHash !== facts.intentHash)
+    return 'mismatch';
+  if (attempts === null) return 'reconcile';
+  for (const previous of attempts) {
+    if (previous.operationId === action.operationId) {
+      if (previous.intentHash !== action.intentHash) return 'mismatch';
+      return 'reconcile';
+    }
+    if (previous.outcome !== 'PASS' && previous.outcome !== 'FAIL') return 'reconcile';
+  }
+  if (!within) return 'boundary';
+  if (grant === null) return 'missing';
+  if (facts.control !== 'current' || facts.now < grant.from || facts.now >= grant.until)
+    return 'inactive';
+  if (facts.bindingHash !== grant.bindingHash || facts.revision !== grant.revision)
+    return 'mismatch';
+  const { scope } = grant;
+  if ('exact' in scope) {
+    if (scope.exact !== action.intentHash) return 'mismatch';
+  } else if (
+    scope.fixedHash !== facts.fixedHash ||
+    facts.paths.length === 0 ||
+    !facts.paths.every((path) => path.startsWith(scope.directory + '/'))
+  )
+    return 'mismatch';
+  if (
+    attempts.some(
+      (previous) =>
+        previous.grantId === grant.id && (grant.uses === 'once' || previous.uses !== 'repeated'),
+    )
+  )
+    return 'spent';
+  return 'applicable';
+}
+
+function impactLevel(impact: TaskActionFacts['impact']) {
+  if (
+    (impact.scope !== 'local' && impact.scope !== 'external') ||
+    typeof impact.reversible !== 'boolean' ||
+    impact.verifiable !== true ||
+    !Array.isArray(impact.materialChanges)
+  )
+    return 'unresolved';
+  return impact.scope === 'local' && impact.reversible && impact.materialChanges.length === 0
+    ? 'local'
+    : 'critical';
+}
+
+export function assessTaskAction(action: TaskAction, facts: TaskActionFacts): TaskActionDecision {
+  checkActionFacts(action, facts);
+  const within = withinActionBounds(facts),
+    impacts = [impactLevel(facts.impact), impactLevel(facts.cumulative)],
+    resolved = action.intentHash === facts.intentHash && !impacts.includes('unresolved'),
+    critical = !within || !resolved || impacts.includes('critical'),
+    permission = actionPermission(action, facts, within),
+    { grant } = facts;
+  let attempt: TaskActionDecision['attempt'] = null;
+  if (
+    grant !== null &&
+    permission === 'applicable' &&
+    resolved &&
+    (!critical || facts.criticalChecks === 'verified')
+  ) {
+    attempt = {
+      operationId: action.operationId,
+      intentHash: action.intentHash,
+      grantId: grant.id,
+      uses: grant.uses,
+      bindingHash: grant.bindingHash,
+      revision: grant.revision,
+      outcome: 'admitted',
+    };
+  }
+  return {
+    plan: facts.planned.includes(action.intentHash) ? 'planned' : 'deviation',
+    critical,
+    permission,
+    attempt,
+  };
 }
