@@ -1,13 +1,20 @@
+import { parseLocalTask } from '../policy/localTask.js';
+import { controlRef } from '../policy/readerControl.js';
+import { requireOrdinaryTaskCard } from '../adapters/project/taskBackend.js';
+import {
+  resolveRegisteredTaskTemplate,
+  taskTemplateArtifacts,
+} from '../adapters/project/taskTemplates.js';
 import { lstatSync } from 'node:fs';
 import { isDeepStrictEqual as same } from 'node:util';
 import type { HumanManagedTaskInput, TaskSnapshot } from '../contracts/localTask.js';
-import type { LocalProjectRegistration } from '../contracts/preparation.js';
+import type { ArtifactRef, LocalProjectRegistration } from '../contracts/preparation.js';
 import type { SubstantialCriterionCheck } from '../contracts/substantialTask.js';
 import type { VerifiedStartAdmission } from '../contracts/taskStartAdmission.js';
 import type { PreparedTaskTemplate } from '../contracts/taskTemplates.js';
 import { checkSubstantialStartInputs } from '../activities/substantialTask.js';
 import { digest } from '../adapters/artifacts/files.js';
-import { requireContract } from '../contracts/project.js';
+import { exactFields, object, requireContract } from '../contracts/project.js';
 
 type Inspected = ReturnType<typeof checkSubstantialStartInputs>;
 type Criterion = VerifiedStartAdmission['admission']['criteria'][number];
@@ -204,4 +211,79 @@ export function buildPreparedTaskPreview(
       },
     },
   };
+}
+
+export function preparedTaskInput(value: unknown) {
+  const envelope = object(value);
+  let templateResult: ArtifactRef | undefined;
+  if (envelope.kind === 'templated-task-start') {
+    exactFields(envelope, ['schemaVersion', 'kind', 'input', 'result']);
+    requireContract(envelope.schemaVersion === 1, 'task-template-input-version');
+    templateResult = controlRef(envelope.result);
+    value = envelope.input;
+  }
+  const input = parseLocalTask(value);
+  requireContract(input.schemaVersion === 12, 'task-chat-temporal-input-version');
+  requireContract(input.continuation.attempt === 0, 'task-continuation-start-forbidden');
+  requireContract(input.templateRoute === undefined, 'task-template-prepared-input-required');
+  return { input, ...(templateResult === undefined ? {} : { templateResult }) };
+}
+
+type Prepared = ReturnType<typeof preparedTaskInput> & {
+  route: { registration: LocalProjectRegistration };
+  policy: { home: string };
+};
+
+export function registeredTemplate(prepared: Prepared) {
+  const {
+    route: { registration },
+    input,
+  } = prepared;
+  requireContract(registration.taskTemplates !== undefined, 'task-template-catalog-required');
+  return resolveRegisteredTaskTemplate(
+    registration,
+    input.admission.preparation,
+    registration.taskTemplates,
+  );
+}
+
+export function checkedTaskSummary(prepared: Prepared, admission: VerifiedStartAdmission) {
+  const { route, input, templateResult } = prepared;
+  const { summary, fingerprint, taskTemplate } = buildPreparedTaskPreview(
+    route.registration,
+    input,
+    admission,
+    templateResult === undefined
+      ? undefined
+      : () => {
+          const expected = registeredTemplate(prepared);
+          const { sha256, bytes } = admission.admission.card;
+          requireContract(
+            same(expected.target.content, { sha256, bytes }),
+            'task-start-card-changed',
+          );
+          return taskTemplateArtifacts(route.registration, prepared.policy.home).verify(
+            templateResult,
+            expected,
+          );
+        },
+  );
+  if (taskTemplate === undefined) {
+    requireOrdinaryTaskCard(route.registration.workspaceRoot, input.admission.preparation.card);
+    return { summary, fingerprint, templated: false as const };
+  }
+  const templated = {
+    ...summary,
+    taskTemplate,
+    effects: {
+      preview: summary.effects.preview,
+      start:
+        'Сверяет закреплённый маршрут, исходный вход и согласие владельца, затем запрашивает запуск в Temporal.',
+      worker: [
+        'Выполняет шаги закреплённого маршрута. Независимые шаги работают параллельно, зависимые получают проверенные результаты.',
+        ...summary.effects.worker,
+      ],
+    },
+  };
+  return { summary: templated, fingerprint, templated: true as const };
 }

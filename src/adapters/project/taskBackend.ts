@@ -759,6 +759,14 @@ export function reserveTaskBackendOnHost(
     () => sealTaskBackendBinding(home, row, currentBinding),
   );
 }
+function readProjectAssignment(directory: string, projectId: string, name: string) {
+  const row = readAssignment(join(directory, name));
+  requireContract(
+    row.projectId === projectId && name === row.taskId + '.json',
+    'backend-assignment-location',
+  );
+  return row;
+}
 function reserveAssignment(
   home: string,
   row: AnyTaskBackendAssignment,
@@ -786,11 +794,7 @@ function reserveAssignment(
   mkdirSync(lock, { mode: 0o700 });
   try {
     for (const name of readdirSync(directory).filter((name) => name.endsWith('.json'))) {
-      const prior = readAssignment(join(directory, name));
-      requireContract(
-        prior.projectId === row.projectId && name === prior.taskId + '.json',
-        'backend-assignment-location',
-      );
+      const prior = readProjectAssignment(directory, row.projectId, name);
       requireContract(
         prior.taskId === row.taskId ||
           (prior.cardName !== row.cardName && prior.origin !== row.origin),
@@ -858,11 +862,7 @@ export function listTemporalTaskIds(workspace: string, projectId: string, route:
   return readdirSync(directory)
     .filter((name) => name.endsWith('.json'))
     .flatMap((name) => {
-      const row = readAssignment(join(directory, name));
-      requireContract(
-        row.projectId === projectId && name === row.taskId + '.json',
-        'backend-assignment-location',
-      );
+      const row = readProjectAssignment(directory, projectId, name);
       return row.schemaVersion === 2 &&
         row.route?.address === route.address &&
         row.route.namespace === route.namespace &&
@@ -945,4 +945,71 @@ export function taskBackendGuard(workspace: string, required = false) {
         : assignedBackend(policy.home, projectId, taskId, backend, consumer, card);
     },
   };
+}
+
+// Only the internal host preparation can tolerate additions. Existing SDK and
+// assignment checks still require their original policy in full.
+export function scopedTaskPolicy(workspace: string, projectId: string, taskId: string) {
+  const policy = taskBackendPolicy(workspace);
+  requireContract(policy?.startAdmission !== undefined, 'task-start-policy-required');
+  requireContract(policy.newTasks === 'temporal', 'backend-new-tasks-blocked');
+  const { bindings, ...common } = policy;
+  const binding = bindings?.find((row) => row.projectId === projectId && row.taskId === taskId);
+  requireContract(bindings !== undefined && binding !== undefined, 'backend-registration-binding');
+  // Match the assignment owner's alias rule even before an assignment exists.
+  const tasks = new Set<string>(),
+    names = new Map<string, string>(),
+    origins = new Map<string, string>();
+  for (const row of bindings) {
+    if (row.projectId !== projectId) continue;
+    const name = basename(row.card);
+    const origin = digest(readProjectFile(row.workspaceRoot, row.card));
+    requireContract(!names.has(name) && !origins.has(origin), 'backend-task-alias');
+    tasks.add(row.taskId);
+    names.set(name, row.taskId);
+    origins.set(origin, row.taskId);
+  }
+  const directory = projectDirectory(policy.home, projectId);
+  safeParent(directory);
+  if (existsSync(directory)) {
+    for (const name of readdirSync(directory).filter((name) => name.endsWith('.json'))) {
+      const prior = readProjectAssignment(directory, projectId, name);
+      requireContract(prior.taskId !== taskId, 'backend-assignment-conflict');
+      const expected = tasks.has(prior.taskId) ? prior.taskId : undefined;
+      requireContract(
+        names.get(prior.cardName) === expected && origins.get(prior.origin) === expected,
+        'backend-task-alias',
+      );
+    }
+  }
+  return { policy: { ...common, bindings }, scope: { ...common, binding } };
+}
+
+export function checkTaskPolicyExtension(
+  previous: ReturnType<typeof scopedTaskPolicy>,
+  current: ReturnType<typeof scopedTaskPolicy>,
+) {
+  const { binding } = previous.scope;
+  let index = 0;
+  for (const row of current.policy.bindings) {
+    if (same(row, previous.policy.bindings[index])) {
+      index++;
+      continue;
+    }
+    // Only a distinct task/card within this same registered project and copy
+    // has a proven independent scope in this version.
+    requireContract(
+      row.projectId === binding.projectId &&
+        row.workspaceId === binding.workspaceId &&
+        row.workspaceRoot === binding.workspaceRoot &&
+        same(row.registration, binding.registration),
+      'backend-policy-changed',
+    );
+  }
+  requireContract(
+    index === previous.policy.bindings.length &&
+      same(previous.scope, current.scope) &&
+      same({ ...current.policy, bindings: previous.policy.bindings }, previous.policy),
+    'backend-policy-changed',
+  );
 }

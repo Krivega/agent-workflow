@@ -21,6 +21,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { declareBackendFixture } from '../backendPolicyFixture.js';
 import * as files from '../../src/adapters/artifacts/files.js';
 import {
+  scopedTaskPolicy,
+  checkTaskPolicyExtension,
   listTemporalTaskIds,
   prepareBackendInventory,
   privateBackendFileOwner,
@@ -716,5 +718,79 @@ describe('card-backed v1 reservations', () => {
     f.policy('blocked');
     expect(reserveTaskBackend(f.root, f.row)).toEqual(f.row);
     expect(readFileSync(f.path)).toEqual(original);
+  });
+});
+
+describe('host preparation policy', () => {
+  function setup() {
+    const f = fixture();
+    f.qualify();
+    const path = join(f.home, 'backend-policy.json');
+    const policy = JSON.parse(readFileSync(path, 'utf8')) as {
+      bindings: ReturnType<typeof scopedTaskPolicy>['policy']['bindings'];
+    };
+    const a = policy.bindings[0]!;
+    const b = { ...a, taskId: 'two', card: f.alternate };
+    const set = (bindings: typeof policy.bindings) =>
+      writeFileSync(
+        path,
+        JSON.stringify({ ...policy, startAdmission: 'task-start-admission/1', bindings }),
+      );
+    const read = () => scopedTaskPolicy(f.root, 'project', 'task');
+    set([a]);
+    return { f, a, b, set, read };
+  }
+  it('permits only independent insertions preserving all prior bindings', () => {
+    const { a, b, set, read } = setup();
+    const first = read();
+    set([b, a]);
+    const both = read();
+    checkTaskPolicyExtension(first, both);
+    set([a, b]);
+    expect(() => checkTaskPolicyExtension(both, read())).toThrow('backend-policy-changed');
+    for (const change of [
+      { projectId: 'other' },
+      { workspaceId: 'other' },
+      { registration: { ...b.registration, path: b.registration.path + '.other' } },
+    ]) {
+      set([a, { ...b, ...change }]);
+      expect(() => checkTaskPolicyExtension(first, read())).toThrow('backend-policy-changed');
+    }
+    set([a, { ...b, card: 'tasks/renamed.md' }]);
+    expect(read).toThrow('backend-task-alias');
+    set([b]);
+    expect(read).toThrow('backend-registration-binding');
+  });
+  it('refuses an existing assignment for A or another task with its origin', () => {
+    const { f, a, b, set, read } = setup();
+    mkdirSync(dirname(f.path), { recursive: true });
+    writeFileSync(f.path, JSON.stringify(f.row));
+    expect(read).toThrow('backend-assignment-conflict');
+    unlinkSync(f.path);
+    const other = join(dirname(f.path), 'other.json');
+    writeFileSync(other, JSON.stringify({ ...f.row, taskId: 'other', cardName: 'renamed.md' }));
+    expect(read).toThrow('backend-task-alias');
+    writeFileSync(
+      other,
+      JSON.stringify({
+        ...f.row,
+        taskId: 'other',
+        cardName: 'other.md',
+        origin: files.digest('different'),
+      }),
+    );
+    expect(read().scope.binding.taskId).toBe('task');
+    set([a, { ...b, taskId: 'other' }]);
+    expect(read).toThrow('backend-task-alias');
+    writeFileSync(
+      other,
+      JSON.stringify({
+        ...f.row,
+        taskId: 'other',
+        cardName: 'two.md',
+        origin: files.digest('Alternate card'),
+      }),
+    );
+    expect(read().scope.binding.taskId).toBe('task');
   });
 });

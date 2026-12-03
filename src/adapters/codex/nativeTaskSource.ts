@@ -265,12 +265,12 @@ export function nativeTaskSource(
     );
     return { ...observed, selected, index, latestUser, lastTurn, prefix };
   }
-  async function verify(
+  function verifyCurrent(
     binding: TaskStartPrincipalBinding,
     consent?: TaskStartConsent,
     journal?: TemplateApprovalAuthority['journal'],
     turnWorkspace = workspace,
-  ): Promise<void> {
+  ) {
     requireContract(
       binding.owner === owner && binding.threadId === threadId,
       'task-native-principal-owner',
@@ -342,8 +342,13 @@ export function nativeTaskSource(
         'task-start-consent',
       );
     }
+    return source.transcript;
+  }
+  async function verify(...args: Parameters<typeof verifyCurrent>) {
+    verifyCurrent(...args);
   }
   return {
+    verifyCurrent,
     issuer: { ...issuer, sessionsRoot, chatWorkspace: workspace, threadId, owner },
     assertCurrentHost,
     readPrimary: (source: NativeTaskPrimarySource, prefix?: ArtifactRef) => primary(source, prefix),

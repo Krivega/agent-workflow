@@ -58,14 +58,18 @@ import {
   trustedTaskBackendRegistration,
 } from '../adapters/project/taskBackend.js';
 import {
-  resolveRegisteredTaskTemplate,
   taskTemplateApproval,
   taskTemplateArtifacts,
   templateStartPrincipalAuthority,
 } from '../adapters/project/taskTemplates.js';
 import { checkTaskStartAdmission } from '../adapters/project/taskStartAdmission.js';
 import { checkSubstantialStartInputs } from '../activities/substantialTask.js';
-import { buildPreparedTaskPreview } from './taskStartPreview.js';
+import {
+  buildPreparedTaskPreview,
+  checkedTaskSummary,
+  preparedTaskInput,
+  registeredTemplate,
+} from './taskStartPreview.js';
 
 export async function startLocalTask(
   client: Client,
@@ -192,22 +196,6 @@ export function parsePreparedTaskRegistration(config: unknown, workspace: string
   return { address, namespace, taskQueue, registration };
 }
 
-function preparedTaskInput(value: unknown) {
-  const envelope = object(value);
-  let templateResult: ArtifactRef | undefined;
-  if (envelope.kind === 'templated-task-start') {
-    exactFields(envelope, ['schemaVersion', 'kind', 'input', 'result']);
-    requireContract(envelope.schemaVersion === 1, 'task-template-input-version');
-    templateResult = controlRef(envelope.result);
-    value = envelope.input;
-  }
-  const input = parseLocalTask(value);
-  requireContract(input.schemaVersion === 12, 'task-chat-temporal-input-version');
-  requireContract(input.continuation.attempt === 0, 'task-continuation-start-forbidden');
-  requireContract(input.templateRoute === undefined, 'task-template-prepared-input-required');
-  return { input, ...(templateResult === undefined ? {} : { templateResult }) };
-}
-
 function preparedTaskStart(
   workspace: string,
   value: unknown,
@@ -278,44 +266,15 @@ function checkedPreview(
   prepared: ReturnType<typeof preparedTaskStart>,
   admission: VerifiedStartAdmission,
 ) {
-  const { route, input, templateResult } = prepared;
-  const { summary, fingerprint, taskTemplate } = buildPreparedTaskPreview(
-    route.registration,
-    input,
-    admission,
-    templateResult === undefined
-      ? undefined
-      : () => {
-          const expected = registeredTemplate(prepared);
-          const { sha256, bytes } = admission.admission.card;
-          requireContract(
-            same(expected.target.content, { sha256, bytes }),
-            'task-start-card-changed',
-          );
-          return taskTemplateArtifacts(route.registration, prepared.policy.home).verify(
-            templateResult,
-            expected,
-          );
-        },
-  );
-  if (taskTemplate === undefined) {
-    requireOrdinaryTaskCard(route.registration.workspaceRoot, input.admission.preparation.card);
-    const previewDigest = digest(JSON.stringify({ ...prepared, fingerprint }));
-    return { summary, previewDigest };
-  }
-  const templated = {
-    ...summary,
-    taskTemplate,
-    effects: {
-      preview: summary.effects.preview,
-      start:
-        'Сверяет закреплённый маршрут, исходный вход и согласие владельца, затем запрашивает запуск в Temporal.',
-      worker: [
-        'Выполняет шаги закреплённого маршрута. Независимые шаги работают параллельно, зависимые получают проверенные результаты.',
-        ...summary.effects.worker,
-      ],
-    },
-  };
+  const checked = checkedTaskSummary(prepared, admission);
+  const { fingerprint } = checked;
+  if (!checked.templated)
+    return {
+      summary: checked.summary,
+      previewDigest: digest(JSON.stringify({ ...prepared, fingerprint })),
+    };
+  const { input } = prepared;
+  const templated = checked.summary;
   const previewDigest = digest(JSON.stringify({ ...prepared, fingerprint, summary: templated }));
   const approvalText =
     'Подтверждаю сводку задачи ' + input.admission.preparation.taskId + ' ' + previewDigest;
@@ -363,19 +322,6 @@ export function verifyCurrentTaskTemplate(
   taskTemplateApproval(registration, publisher, preview).verify(templateRoute.approval);
   requireContract(same(taskBackendPolicy(workspace), policy), 'backend-policy-changed');
   return input;
-}
-
-function registeredTemplate(prepared: ReturnType<typeof preparedTaskStart>) {
-  const {
-    route: { registration },
-    input,
-  } = prepared;
-  requireContract(registration.taskTemplates !== undefined, 'task-template-catalog-required');
-  return resolveRegisteredTaskTemplate(
-    registration,
-    input.admission.preparation,
-    registration.taskTemplates,
-  );
 }
 
 function checkTemplateInputs(

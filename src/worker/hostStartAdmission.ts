@@ -22,6 +22,8 @@ import type { ArtifactRef } from '../contracts/preparation.js';
 import { identifier, object, requireContract } from '../contracts/project.js';
 import { controlRef } from '../policy/readerControl.js';
 import { parseTaskHumanTarget } from '../policy/taskHuman.js';
+import { checkTaskPolicyExtension } from '../adapters/project/taskBackend.js';
+import { inspectHostPreparation, type HostPreparation } from './hostStartPreparation.js';
 import { withAdmissionLock } from './taskDispatchLock.js';
 
 type Source = ReturnType<typeof nativeTaskSource>;
@@ -37,7 +39,13 @@ type Receipt = {
   startNonce: string | null;
   mayHaveSent: boolean;
 };
+type Checked = ReturnType<typeof inspectHostPreparation>;
+type Evidence = Pick<Checked, 'policy'> & {
+  version: 1;
+};
 type State = {
+  preparation?: Evidence;
+  consent?: ReturnType<Checked['verify']>;
   binding: Binding;
   transcript: string;
   identity: Journal['identity'];
@@ -128,11 +136,12 @@ export function hostStartAdmission(settings: {
   source: Source;
   transcript: string;
   scope: StartScope;
+  preparation?: HostPreparation;
   authorize(binding: Binding, current: Journal): ArtifactRef;
   // Only a host that can establish comparable clocks may convert source time.
   sourceTimeMs?(created: number): number;
 }) {
-  const { source, transcript, authorize, sourceTimeMs } = settings;
+  const { source, transcript, authorize, sourceTimeMs, preparation } = settings;
   const { target, preparationId, consentId, summaryRevision, summary } = settings.scope;
   const binding = {
     target: parseTaskHumanTarget(target),
@@ -178,6 +187,21 @@ export function hostStartAdmission(settings: {
     );
     return observed;
   }
+  function inspect(previous?: Evidence) {
+    if (preparation === undefined) return;
+    const checked = inspectHostPreparation(source, transcript, binding, preparation.readInput());
+    requireContract(same(checked.scope.summary, binding.summary), conflict);
+    const evidence: Evidence = { version: 1, policy: checked.policy };
+    if (previous !== undefined) {
+      requireContract(previous.version === 1, conflict);
+      checkTaskPolicyExtension(previous.policy, evidence.policy);
+    }
+    return { evidence, ...checked };
+  }
+  function recheck(state: State) {
+    requireContract((state.preparation === undefined) === (preparation === undefined), conflict);
+    return inspect(state.preparation);
+  }
   function check(state: State) {
     requireContract(state.receipt === null, revoked);
     requireContract(!state.mayHaveSent, unknown);
@@ -185,24 +209,42 @@ export function hostStartAdmission(settings: {
     const observed = current(state);
     const snapshot = { ...observed.snapshot };
     const admission = controlRef(authorize(structuredClone(binding), observed));
+    const consent = preparation?.consent();
+    const checked = recheck(state);
+    if (checked !== undefined) {
+      requireContract(
+        consent !== undefined && same(admission, checked.dispatch.input.startAdmission),
+        conflict,
+      );
+      const proof = checked.verify(consent, state.prefix);
+      requireContract(state.reservation === null || same(proof, state.consent), conflict);
+      state.preparation = { version: 1, policy: checked.currentPolicy() };
+      state.consent = proof;
+    }
     requireContract(same(current(state).snapshot, snapshot), unknown);
     requireContract(
       state.reservation === null || same(state.reservation.admission, admission),
       conflict,
     );
-    return admission;
+    return {
+      admission,
+      dispatch:
+        checked === undefined ? undefined : { ...checked.dispatch, consent: state.consent! },
+    };
   }
   return {
     // Only the host enrolling a known new preparation may initialize storage.
     // All resumed operations, including showing the preview, require the record.
     registerPreparation() {
       return locked(() => {
-        if (journal.exists()) load();
+        if (journal.exists()) recheck(load().state);
         else {
+          const checked = inspect();
           const observed = source.read(transcript);
           mkdirSync(directory, { mode: 0o700 });
           syncDirectory(root);
           journal.append([], {
+            ...(checked === undefined ? {} : { preparation: checked.evidence }),
             binding,
             transcript,
             identity: observed.identity,
@@ -217,22 +259,29 @@ export function hostStartAdmission(settings: {
     },
     preview() {
       return locked(() => {
-        load();
-        return { ...preview };
+        const checked = recheck(load().state);
+        return { ...preview, ...checked?.preview };
       });
     },
     reserve() {
       return locked(() => {
         const { names, state } = load();
-        const admission = check(state);
+        const { admission } = check(state);
         if (state.reservation !== null) return state.reservation.startNonce;
         const startNonce = randomBytes(32).toString('hex');
         journal.append(names, { ...state, reservation: { startNonce, admission } });
         return startNonce;
       });
     },
-    send<T>(startNonce: string, send: (nonce: string, admission: ArtifactRef) => T) {
-      const admission = locked(() => {
+    send<T>(
+      startNonce: string,
+      send: (
+        nonce: string,
+        admission: ArtifactRef,
+        dispatch?: ReturnType<typeof check>['dispatch'],
+      ) => T,
+    ) {
+      const { admission, dispatch } = locked(() => {
         const { names, state } = load();
         const checked = check(state);
         requireContract(state.reservation?.startNonce === startNonce, conflict);
@@ -240,7 +289,9 @@ export function hostStartAdmission(settings: {
         return checked;
       });
       // Only this caller crossed the durable boundary. Never await transport under the lock.
-      return send(startNonce, admission);
+      return dispatch === undefined
+        ? send(startNonce, admission)
+        : send(startNonce, admission, dispatch);
     },
     beginEffect<T>(startNonce: string, begin: () => T) {
       return locked(() => {

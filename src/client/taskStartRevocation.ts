@@ -12,9 +12,13 @@ export interface StartScope {
   consentId: string;
 }
 
+export function revocationWarning(binding: Pick<StartScope, 'preparationId' | 'summaryRevision'>) {
+  return `Подготовка ${binding.preparationId}, редакция сводки ${binding.summaryRevision}. Отзыв действует с момента подтверждённого приёма на хосте. До приёма запуск ещё возможен. Если отправка уже допущена, потребуется отдельно подтвердить остановку.`;
+}
+
 export function revocationPreview(binding: StartScope & { threadId: string; workspace: string }) {
   return {
-    warning: `Подготовка ${binding.preparationId}, редакция сводки ${binding.summaryRevision}. Отзыв действует с момента подтверждённого приёма на хосте. До приёма запуск ещё возможен. Если отправка уже допущена, потребуется отдельно подтвердить остановку.`,
+    warning: revocationWarning(binding),
     revoke: 'Отзываю запуск ' + digest(taskHumanCanonical(binding)).slice(0, 32),
   };
 }

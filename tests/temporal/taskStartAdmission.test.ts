@@ -101,6 +101,7 @@ import {
 } from '../../src/client/localTask.js';
 import { readPreparedLocalTask } from '../../src/client/localTaskRead.js';
 import * as dispatchClient from '../../src/client/taskDispatch.js';
+import { inspectHostPreparation } from '../../src/worker/hostStartPreparation.js';
 import { createTaskDispatchService, hostStartAdmission } from '../../src/worker/taskDispatch.js';
 import { parseTaskTemplateCatalog } from '../../src/policy/taskTemplates.js';
 import { declareBackendFixture, pinBackendFixture } from '../backendPolicyFixture.js';
@@ -1677,7 +1678,11 @@ async function templatedStartFixture(
   withTemplate = true,
   publishCatalog = true,
   alternate = false,
-  options: { criterion?: { id: string; text: string }; phase?: RouteStep['phase'] } = {},
+  options: {
+    offline?: boolean;
+    criterion?: { id: string; text: string };
+    phase?: RouteStep['phase'];
+  } = {},
 ) {
   const { criterion = { id: 'K1', text: 'Проверить вычисление' }, phase = 'planning' } = options;
   const selection = {
@@ -1751,7 +1756,9 @@ async function templatedStartFixture(
     '-qm',
     'Pin catalog',
   ]);
-  const directory = realpathSync(mkdtempSync('/tmp/aw-approval-'));
+  const directory = realpathSync(
+    mkdtempSync(options.offline ? join(f.root, 'approval-') : '/tmp/aw-approval-'),
+  );
   roots.push(directory);
   const socketPath = join(directory, 'socket');
   const observer = generateKeyPairSync('ed25519');
@@ -1798,9 +1805,11 @@ async function templatedStartFixture(
       approvals.journal,
     ),
   );
-  desktop.listen(observationSocket);
-  await once(desktop, 'listening');
-  templateServers.push(desktop);
+  if (!options.offline) {
+    desktop.listen(observationSocket);
+    await once(desktop, 'listening');
+    templateServers.push(desktop);
+  }
   type ApprovalRequest = Parameters<typeof observeTemplateApproval>[2];
   let controlled: ((request: ApprovalRequest) => Promise<unknown>) | undefined;
   const issuer = createTemplateApprovalServer((request) =>
@@ -1815,9 +1824,11 @@ async function templatedStartFixture(
           () => {},
         ),
   );
-  issuer.listen(socketPath);
-  await once(issuer, 'listening');
-  templateServers.push(issuer);
+  if (!options.offline) {
+    issuer.listen(socketPath);
+    await once(issuer, 'listening');
+    templateServers.push(issuer);
+  }
   async function serveApproval<T>(
     run: () => Promise<T>,
     response: (signed: Awaited<ReturnType<typeof signObservedTemplateApproval>>) => unknown = (
@@ -1944,6 +1955,41 @@ async function templatedStartFixture(
     agree,
     git,
     serveApproval,
+    signOffline: async (
+      preview: ApprovalRequest['preview'],
+      source: ApprovalRequest['challenge']['source'],
+    ) => {
+      const request: ApprovalRequest = {
+        schemaVersion: 2,
+        kind: 'observe-template-approval',
+        preview,
+        challenge: {
+          nonce: 'a'.repeat(64),
+          previewDigest: preview.previewDigest,
+          publicationDigest: digest(preview.publicationText),
+          approvalDigest: digest(preview.approvalText),
+          source,
+        },
+      };
+      const observe = (input: ApprovalRequest) =>
+        observeTemplateApproval(
+          config.registration,
+          authority,
+          input,
+          observer.privateKey,
+          approvals.journal,
+        );
+      const signed = await signObservedTemplateApproval(
+        await observe(request),
+        approvals.observerKey,
+        publisher.privateKey,
+        request,
+        directory,
+        observe,
+        () => {},
+      );
+      return f.store.publish(Buffer.from(JSON.stringify(signed)));
+    },
     rejections,
   };
 }
@@ -3660,5 +3706,217 @@ describe('host revocation', () => {
           /unrelated private text|internal_chat_message_metadata_passthrough/,
         );
     }
+  });
+});
+
+describe('host preparation', () => {
+  async function setup(template: boolean) {
+    const f = await templatedStartFixture(template, true, false, { offline: true });
+    const adapter = await import('../../src/adapters/project/taskTemplates.js');
+    vi.spyOn(adapter, 'templateStartPrincipalAuthority').mockReturnValue({ verify: f.verify });
+    if (!template) f.pin();
+    const value = template
+      ? await prepareTemplatedLocalTask(f.workspace, f.input, f.config)
+      : f.input;
+    const file = join(f.home, 'backend-policy.json');
+    const policy = JSON.parse(readFileSync(file, 'utf8')) as {
+      bindings: ReturnType<typeof inspectHostPreparation>['policy']['policy']['bindings'];
+    };
+    const a = policy.bindings[0]!;
+    const b = { ...a, taskId: 'two', card: 'tasks/two.md' };
+    writeFileSync(join(f.workspace, b.card), 'Independent B');
+    const write = (next: unknown) => writeFileSync(file, JSON.stringify(next));
+    const add = () => write({ ...policy, bindings: [a, b] });
+    const directory = join(f.root, 'dispatch');
+    const source = nativeTaskSource(f.store, {
+      sessionsRoot: dirname(f.transcript),
+      chatWorkspace: f.workspace,
+      threadId: f.threadId,
+      owner: f.config.registration.owner,
+    });
+    const identity = {
+      target: f.admitted.admission.target,
+      preparationId: 'prep-A',
+      consentId: 'consent-A',
+      summaryRevision: 1,
+    };
+    const inspect = () => inspectHostPreparation(source, f.transcript, identity, value);
+    const { scope, preview } = inspect();
+    const authorize = vi.fn(() => {
+      expect(existsSync(join(directory, 'admission-lock'))).toBe(true);
+      return f.input.startAdmission;
+    });
+    const base = { directory, source, transcript: f.transcript, scope, authorize };
+    let consent: { source: ReturnType<typeof f.agree>; signature?: ArtifactRef };
+    const open = () =>
+      hostStartAdmission({
+        ...base,
+        preparation: { readInput: () => value, consent: () => consent },
+      });
+    async function approve() {
+      f.show(preview.publicationText);
+      const source = f.agree(preview.approvalText);
+      consent = {
+        source,
+        ...(template ? { signature: await f.signOffline(preview, source) } : {}),
+      };
+      return consent;
+    }
+    return {
+      f,
+      value,
+      base,
+      inspect,
+      preview,
+      open,
+      approve,
+      authorize,
+      add,
+      file,
+      policy,
+      a,
+      b,
+      write,
+    };
+  }
+
+  for (const template of [false, true]) {
+    it.each(['before', 'during', 'after'])(
+      'keeps ' + (template ? 'signed template' : 'ordinary') + ' consent with B added %s reserve',
+      async (phase) => {
+        const { f, open, approve, authorize, add, file, policy, a, b, inspect, preview, base } =
+          await setup(template);
+        open().registerPreparation();
+        await approve();
+        if (phase === 'before') add();
+        if (phase === 'during')
+          authorize.mockImplementationOnce(() => {
+            add();
+            return f.input.startAdmission;
+          });
+        const nonce = open().reserve();
+        if (phase === 'after') add();
+        expect(inspect().preview).toEqual(preview);
+        expect(open().preview()).toMatchObject({ publicationText: preview.publicationText });
+        const send = vi.fn(() => undefined);
+        expect(() => hostStartAdmission(base).send(nonce, send)).toThrow();
+        open().send(nonce, send);
+        expect(() => open().send(nonce, send)).toThrow();
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(send).toHaveBeenCalledWith(
+          nonce,
+          f.input.startAdmission,
+          expect.objectContaining({
+            input: f.input,
+            route: expect.objectContaining({ taskQueue: f.config.taskQueue }) as unknown,
+          }),
+        );
+        expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ ...policy, bindings: [a, b] });
+      },
+    );
+    it('refuses drift and loss between reserve and send, template=' + template, async () => {
+      const { f, value, open, approve, add, policy, a, b, write } = await setup(template);
+      open().registerPreparation();
+      await approve();
+      add();
+      const nonce = open().reserve();
+      const send = vi.fn(() => undefined);
+      const path = a.registration.path + '.other';
+      const bytes = Buffer.from(
+        JSON.stringify({
+          ...(JSON.parse(readFileSync(a.registration.path, 'utf8')) as object),
+          taskQueue: 'foreign',
+        }),
+      );
+      writeFileSync(path, bytes, { mode: 0o600 });
+      for (const change of [
+        policy,
+        { ...policy, bindings: [a, { ...b, taskId: 'renamed' }] },
+        { ...policy, bindings: [a, b, { ...b, taskId: 'alias' }] },
+        { ...policy, bindings: [a, b, a] },
+        { ...policy, bindings: [a, b], unknown: true },
+        { ...policy, bindings: [a, b], newTasks: 'blocked' },
+        { ...policy, bindings: [a, b], startAdmission: undefined },
+        {
+          ...policy,
+          bindings: [
+            {
+              ...a,
+              registration: { path, sha256: digest(bytes), bytes: bytes.length },
+            },
+            b,
+          ],
+        },
+      ]) {
+        write(change);
+        expect(() => open().send(nonce, send)).toThrow();
+      }
+      add();
+      const input = 'input' in value ? value.input : value;
+      const baseline = input.baseline;
+      input.baseline = 'validate';
+      expect(() => open().send(nonce, send)).toThrow();
+      input.baseline = baseline;
+      writeFileSync(join(f.workspace, f.input.admission.preparation.card), 'changed');
+      expect(() => open().send(nonce, send)).toThrow();
+      expect(send).not.toHaveBeenCalled();
+    });
+  }
+  it('requires actual consent and template signatures, and keeps a received prohibition', async () => {
+    const { f, open, approve } = await setup(true);
+    const { revoke } = open().registerPreparation();
+    expect(() => open().reserve()).toThrow();
+    const consent = await approve();
+    const signature = consent.signature!;
+    delete consent.signature;
+    expect(() => open().reserve()).toThrow();
+    consent.signature = f.input.startAdmission;
+    expect(() => open().reserve()).toThrow();
+    consent.signature = signature;
+    const nonce = open().reserve();
+    open().accept(f.agree(revoke, 'revoke'));
+    expect(() => open().send(nonce, () => undefined)).toThrow('task-dispatch-start-revoked');
+  });
+
+  it('rejects a foreign authorization and rechecks policy after primary verification', async () => {
+    const { open, approve, authorize, base, file, policy, write } = await setup(false);
+    open().registerPreparation();
+    await approve();
+    authorize.mockReturnValueOnce(base.scope.summary);
+    expect(() => open().reserve()).toThrow('task-dispatch-origin-conflict');
+    const read = artifactFiles.readPrivateFile;
+    let changed = false;
+    vi.spyOn(artifactFiles, 'readPrivateFile').mockImplementation((path) => {
+      const bytes = read(path);
+      if (path === file && !changed) {
+        changed = true;
+        write({ ...policy, newTasks: 'blocked' });
+      }
+      return bytes;
+    });
+    expect(() => open().reserve()).toThrow('backend-new-tasks-blocked');
+  });
+  it('rejects a signed observation when the published primary history changes', async () => {
+    const { open, approve, f } = await setup(true);
+    open().registerPreparation();
+    await approve();
+    const body = readFileSync(f.transcript, 'utf8');
+    writeFileSync(f.transcript, body.replace('"phase":"final_answer"', '"phase":"commentary"'));
+    expect(() => open().reserve()).toThrow('task-template-approval-mismatch');
+  });
+  it('does not upgrade a preparation registered without the new evidence', async () => {
+    const { base, open, approve } = await setup(false);
+    hostStartAdmission(base).registerPreparation();
+    await approve();
+    expect(() => open().registerPreparation()).toThrow('task-dispatch-origin-conflict');
+    expect(() => open().reserve()).toThrow('task-dispatch-origin-conflict');
+  });
+  it('requires an actual publication after preparation and stops on superseding input', async () => {
+    const { open, approve, f } = await setup(false);
+    await approve();
+    open().registerPreparation();
+    expect(() => open().reserve()).toThrow('task-chat-temporal-preview-changed');
+    f.agree('Отмена', 'later');
+    expect(() => open().reserve()).toThrow('task-template-approval-superseded');
   });
 });

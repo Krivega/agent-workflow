@@ -441,7 +441,7 @@ type TemplatePreviewApproval = {
   publicationText: string;
 };
 
-function verifyTemplatePublication(
+export function verifyTemplatePublication(
   authority: NativeAuthority,
   source: NativeTaskPrimarySource,
   preview: TemplatePreviewApproval,
@@ -848,6 +848,7 @@ export function taskTemplateApproval(
     );
     controlRef(observation.prefix);
     controlRef({ sha256: publication.hash, bytes: 0 });
+    return { source: observed, publication, prefix: observation.prefix };
   }
   return {
     async issue(source: NativeTaskPrimarySource, checkCurrent: () => void) {
@@ -864,6 +865,16 @@ export function taskTemplateApproval(
     },
     verify(ref: ArtifactRef) {
       verifyReceipt(JSON.parse(store.read(ref).toString('utf8')) as unknown);
+    },
+    verifyCurrent(
+      ref: ArtifactRef,
+      expected: { source: NativeTaskPrimarySource } & Pick<
+        ReturnType<typeof verifyTemplatePublication>,
+        'publication' | 'prefix'
+      >,
+    ) {
+      const observed = verifyReceipt(JSON.parse(store.read(ref).toString('utf8')) as unknown);
+      requireContract(same(observed, expected), 'task-template-approval-mismatch');
     },
   };
 }
