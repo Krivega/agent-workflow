@@ -7,7 +7,7 @@ export function hostPreparationDirectory(root: string, projectId: string, taskId
 }
 
 export function hasHostPreparation(directory: string) {
-  return ['', '.head', '.head.next', '.time'].some(
+  return ['', '.head', '.head.next', '.time', '.stop'].some(
     (suffix) => lstatSync(directory + suffix, { throwIfNoEntry: false }) !== undefined,
   );
 }

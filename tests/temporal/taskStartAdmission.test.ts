@@ -79,6 +79,7 @@ import { digest } from '../../src/adapters/artifacts/files.js';
 import * as artifactFiles from '../../src/adapters/artifacts/files.js';
 import { artifactStore } from '../../src/client/taskExecution.js';
 import {
+  historicalTaskBackendV1,
   requireTaskBackend,
   reserveTaskBackendOnHost,
   taskBackendHome,
@@ -2323,6 +2324,16 @@ it('checks the signed template at the host before reservation and again before t
   ).toEqual({ status: 403, body: { error: 'task-template-input-binding' } });
   const grant = await dispatch('/issue-start', payload);
   expect(grant.status).toBe(200);
+  // A surviving sender record must also stop old grants and the early
+  // recovery branch, even if the assignment-side inventory was rolled back.
+  const sender = join(f.root, 'dispatch-journal');
+  const marker = join(sender, 'start-v2-' + digest(JSON.stringify(['neutral', 'one'])) + '.stop');
+  writeFileSync(marker, 'retained prohibition');
+  const denied = { status: 403, body: { error: 'task-dispatch-refused' } };
+  expect(await dispatch('/issue-start', payload)).toEqual(denied);
+  expect(await dispatch('/start', { ...payload, grant: grant.body })).toEqual(denied);
+  expect(await reserve(input)).toEqual(denied);
+  unlinkSync(marker);
   const planPath = join(f.workspace, input.admission.plan.path);
   const plan = readFileSync(planPath);
   writeFileSync(planPath, Buffer.concat([plan, Buffer.from('\n')]));
@@ -3813,6 +3824,221 @@ describe('host preparation', () => {
     return { current, host, request, register };
   }
 
+  function priorReservation(test: Awaited<ReturnType<typeof setup>>) {
+    const { f, a, base } = test;
+    const { address, namespace, taskQueue, registration } = f.ordinaryConfig;
+    return () =>
+      reserveTaskBackendOnHost(
+        f.workspace,
+        {
+          schemaVersion: 2,
+          projectId: a.projectId,
+          taskId: a.taskId,
+          backend: 'temporal',
+          cardName: 'one.md',
+          origin: digest(readFileSync(join(f.workspace, a.card))),
+          startAdmission: f.input.startAdmission,
+          route: { address, namespace, taskQueue },
+        },
+        { registration, authority: base.source, preparation: f.input.admission.preparation },
+      );
+  }
+
+  it('excludes a valid competing assignment even after a revocation and keeps the checked input', async () => {
+    const test = await setup(false);
+    const { open, approve, f, base, a } = test;
+    const { revoke } = open().registerPreparation();
+    await approve();
+    const nonce = open().reserve();
+    expect(open().reserve()).toBe(nonce);
+    const directory = historyDirectory(base.directory);
+    const head = readFileSync(directory + '.head', 'utf8');
+    expect(JSON.parse(readFileSync(join(directory, head), 'utf8'))).toMatchObject({
+      state: { reservation: { startNonce: nonce, dispatch: test.inspect().dispatch } },
+    });
+    open().accept(f.agree(revoke, 'withdraw'));
+    await expect(priorReservation(test)()).rejects.toThrow('backend-prepared-conflict');
+    expect(() =>
+      requireTaskBackend(f.workspace, a.projectId, a.taskId, 'temporal', 'sdk', a.card),
+    ).toThrow();
+    expect(() => open().send(nonce, () => true)).toThrow(/revoked/);
+  });
+
+  it('blocks a previously valid ordinary reservation after explicit enrollment even before consent', async () => {
+    const test = await setup(false);
+    const { revoke } = test.open().registerPreparation();
+    test.open().accept(test.f.agree(revoke, 'withdraw'));
+    await expect(priorReservation(test)()).rejects.toThrow('backend-prepared-conflict');
+  });
+
+  it.each(['backend-assignments', 'backend-preparations'])(
+    'holds after loss of %s evidence, including a rolled back sender',
+    async (parent) => {
+      const test = await setup(false);
+      const { f, a, open, base } = test;
+      open().registerPreparation();
+      await test.approve();
+      const nonce = open().reserve();
+      const witness = join(f.home, parent, '.prepared-' + a.projectId);
+      const send = vi.fn(() => true);
+      renameSync(witness, witness + '.lost');
+      expect(open().status(null)).toMatchObject({ hold: true, unknown: true });
+      expect(() => open().reserve()).toThrow();
+      expect(() => open().send(nonce, send)).toThrow();
+      await expect(priorReservation(test)()).rejects.toThrow();
+      renameSync(witness + '.lost', witness);
+      const directory = historyDirectory(base.directory);
+      const head = readFileSync(directory + '.head');
+      open().send(nonce, send);
+      unlinkSync(join(directory, readFileSync(directory + '.head', 'utf8')));
+      writeFileSync(directory + '.head', head);
+      expect(() => open().send(nonce, send)).toThrow();
+      expect(send).toHaveBeenCalledTimes(1);
+      rmSync(directory, { recursive: true });
+      unlinkSync(directory + '.head');
+      expect(() => open().registerPreparation()).toThrow();
+      expect(() => hostStartAdmission(base).registerPreparation()).toThrow();
+    },
+  );
+
+  it('keeps a torn reservation closed, accepts revocation despite lost inventory and never restores missing records', async () => {
+    const test = await setup(true);
+    const { f, a, open } = test;
+    const { revoke } = open().registerPreparation();
+    await test.approve();
+    const project = '.prepared-' + a.projectId;
+    const missing = join(f.home, 'backend-preparations', project);
+    const publish = artifactFiles.publishFile;
+    const fail = vi.spyOn(artifactFiles, 'publishFile').mockImplementation((path, bytes, mode) => {
+      if (path.includes(join('backend-assignments', project))) throw Error('torn reserve');
+      publish(path, bytes, mode);
+    });
+    expect(() => open().reserve()).toThrow('torn reserve');
+    fail.mockRestore();
+    expect(() => open().reserve()).toThrow('backend-prepared-unknown');
+    renameSync(missing, missing + '.lost');
+    const request = f.agree(revoke, 'withdraw');
+    const receipt = open().accept(request);
+    expect(open().accept(request)).toEqual(receipt);
+    expect(open().status(null)).toMatchObject({ unknown: true, hold: true, receipt });
+    expect(existsSync(missing)).toBe(false);
+    expect(() => open().preview()).toThrow(/revoked/);
+    expect(() => open().reserve()).toThrow(/revoked/);
+  });
+
+  it('checks the exact owner again after authorization, including before returning a prior nonce', async () => {
+    const test = await setup(false);
+    const { f, open, a, authorize } = test;
+    open().registerPreparation();
+    await test.approve();
+    const nonce = open().reserve();
+    const keys = join(
+      f.home,
+      'backend-preparations',
+      '.prepared-' + a.projectId,
+      'archive-' + a.taskId,
+    );
+    const witness = join(keys, readdirSync(keys)[0]!);
+    const bytes = readFileSync(witness);
+    const change = () => {
+      writeFileSync(witness, 'foreign');
+      return f.input.startAdmission;
+    };
+    authorize.mockImplementationOnce(change);
+    expect(() => open().reserve()).toThrow('backend-prepared-unknown');
+    writeFileSync(witness, bytes);
+    const send = vi.fn(() => true);
+    authorize.mockImplementationOnce(change);
+    expect(() => open().send(nonce, send)).toThrow('backend-prepared-unknown');
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('keeps old intents and occupied assignment locks exclusive, including archive and card aliases', async () => {
+    const test = await setup(false);
+    const { a, f, base, open } = test;
+    const intent = join(base.directory, digest(base.scope.target.workflowId) + '.intent.json');
+    mkdirSync(base.directory, { recursive: true });
+    writeFileSync(intent, 'interrupted');
+    expect(() => open().registerPreparation()).toThrow(/conflict/);
+    unlinkSync(intent);
+    const lock = join(f.home, 'backend-assignments', a.projectId, 'assignment-lock');
+    mkdirSync(lock, { recursive: true });
+    expect(() => open().registerPreparation()).toThrow(/conflict/);
+    rmSync(lock, { recursive: true });
+    open().registerPreparation();
+    const origin = digest(readFileSync(join(f.workspace, a.card)));
+    for (const patch of [{ taskId: 'ONE.run' }, { cardName: 'ONE.MD' }, { origin }]) {
+      expect(() =>
+        reserveTaskBackendOnHost(f.workspace, {
+          schemaVersion: 1,
+          projectId: a.projectId.toUpperCase(),
+          taskId: 'other',
+          backend: 'legacy',
+          cardName: 'other.md',
+          origin: digest('other'),
+          ...patch,
+        }),
+      ).toThrow('backend-prepared-conflict');
+    }
+  });
+
+  it('serializes enrollment with an older writer even outside the sender lock', async () => {
+    const test = await setup(false);
+    const { f, open, a } = test;
+    const path = join(f.home, 'backend-bindings', a.projectId, a.taskId + '.json');
+    const publish = artifactFiles.publishFile;
+    let competed = false;
+    vi.spyOn(artifactFiles, 'publishFile').mockImplementation((file, bytes, mode) => {
+      if (file === path) {
+        competed = true;
+        expect(() => open().registerPreparation()).toThrow(/EEXIST/);
+      }
+      publish(file, bytes, mode);
+    });
+    const earlier = await priorReservation(test)();
+    expect(competed).toBe(true);
+    expect(() => open().registerPreparation()).toThrow('backend-assignment-conflict');
+    expect(
+      requireTaskBackend(f.workspace, a.projectId, a.taskId, 'temporal', 'sdk', a.card),
+    ).toEqual(earlier);
+  });
+
+  it('keeps an unrelated historical assignment readable but refuses a conflicting restored early return', async () => {
+    const test = await setup(false);
+    const { f, a, b, write, add, open } = test;
+    write({ schemaVersion: 3, newTasks: 'temporal', bindings: [a, b] });
+    const row = {
+      schemaVersion: 1 as const,
+      projectId: b.projectId,
+      taskId: b.taskId,
+      backend: 'legacy' as const,
+      cardName: 'two.md',
+      origin: digest('Independent B'),
+    };
+    reserveTaskBackendOnHost(f.workspace, row, { card: b.card });
+    add();
+    open().registerPreparation();
+    await test.approve();
+    const nonce = open().reserve();
+    const retained = () =>
+      requireTaskBackend(f.workspace, b.projectId, b.taskId, 'legacy', 'legacy', b.card);
+    expect(retained()).toEqual(row);
+    const other = {
+      ...row,
+      taskId: a.taskId,
+      cardName: 'one.md',
+      origin: digest(readFileSync(join(f.workspace, a.card))),
+    };
+    const path = join(f.home, 'backend-assignments', a.projectId, a.taskId + '.json');
+    writeFileSync(path, JSON.stringify(other));
+    expect(() => reserveTaskBackendOnHost(f.workspace, other)).toThrow('backend-prepared-conflict');
+    expect(() => historicalTaskBackendV1(f.home, a.projectId, a.taskId)).toThrow(
+      'backend-prepared-conflict',
+    );
+    expect(() => open().send(nonce, () => true)).toThrow();
+    expect(retained()).toEqual(row);
+  });
+
   it('refuses a future archive collision before publishing and before sending an already reserved task', async () => {
     const test = await setup(false);
     const { host, request } = registration(test);
@@ -3998,6 +4224,20 @@ describe('host preparation', () => {
         ...(template ? { signature: await f.signOffline(preview, answer) } : {}),
       };
       const second = gate().reserve();
+      expect(gate().reserve()).toBe(second);
+      expect(second).not.toBe(nonce);
+      expect(register().binding).toEqual(b);
+      for (const task of [a, b])
+        expect(() =>
+          reserveTaskBackendOnHost(f.workspace, {
+            schemaVersion: 1,
+            projectId: task.projectId,
+            taskId: task.taskId,
+            backend: 'legacy',
+            cardName: task.card.split('/').at(-1)!,
+            origin: digest(readFileSync(join(f.workspace, task.card))),
+          }),
+        ).toThrow('backend-prepared-conflict');
       writeFileSync(join(f.workspace, b.card), readFileSync(join(f.workspace, a.card)));
       expect(() => gate().send(second, send)).toThrow();
       expect(send).toHaveBeenCalledTimes(1);
@@ -4144,9 +4384,14 @@ describe('host preparation', () => {
         .slice(0, -5),
     );
   }
-  it.each([false, true])(
-    'holds version 1 evidence but preserves nonce, receipt and possible send (%s)',
-    async (sent) => {
+  it.each([
+    [1, false],
+    [1, true],
+    [2, false],
+    [2, true],
+  ] as const)(
+    'holds version %i evidence but preserves nonce, receipt and possible send (%s)',
+    async (version, sent) => {
       const { open, approve, f, base } = await setup(false);
       const { revoke } = open().registerPreparation();
       await approve();
@@ -4162,7 +4407,7 @@ describe('host preparation', () => {
           state: { preparation: { version: number } };
         };
         row.previous = previous;
-        row.state.preparation.version = 1;
+        row.state.preparation.version = version;
         const bytes = Buffer.from(JSON.stringify(row));
         previous = i + '-' + digest(bytes);
         unlinkSync(path);

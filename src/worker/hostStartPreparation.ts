@@ -127,6 +127,7 @@ export function inspectHostPreparation(
     policy,
     verify,
     currentPolicy,
+    origin: admitted.admission.card.sha256,
     dispatch: structuredClone({ ...parsed, route }),
   };
 }

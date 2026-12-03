@@ -20,7 +20,12 @@ import {
   requireContract,
   text,
 } from '../../contracts/project.js';
-import { privateDirectory, publishFile, readPrivateFile } from '../artifacts/files.js';
+import {
+  privateDirectory,
+  publishFile,
+  readPrivateFile,
+  syncDirectory,
+} from '../artifacts/files.js';
 import { digest, readProjectFile } from '../artifacts/files.js';
 import { taskTemplateBlockStart, type ArtifactRef } from '../../contracts/preparation.js';
 import type { TaskStartAdmissionContext } from '../../contracts/taskStartAdmission.js';
@@ -208,7 +213,10 @@ function readBackendPolicy(
   const metadata = lstatSync(path, { throwIfNoEntry: false });
   if (metadata === undefined) {
     requireContract(
-      !workspaceRequired && !commonRequired && !existsSync(join(home, 'backend-assignments')),
+      !workspaceRequired &&
+        !commonRequired &&
+        !existsSync(join(home, 'backend-assignments')) &&
+        !existsSync(join(home, 'backend-preparations')),
       'backend-policy-required',
     );
     return null;
@@ -501,6 +509,120 @@ export function prepareBackendInventory(home: string, directory: string) {
   return 0o640;
 }
 
+// A prepared start has no compatible v1/v2 assignment. Keep two independent
+// references to every immutable sender snapshot. Either surviving copy excludes
+// a competing writer. Only the complete pair can authorize the new protocol.
+type PreparedOwner = {
+  projectId: string;
+  taskId: string;
+  cardName: string;
+  origin: string;
+  directory: string;
+};
+const preparedConflict = 'backend-prepared-conflict';
+const preparedUnknown = 'backend-prepared-unknown';
+
+// Use the same key for a task's run archive and another task whose ID
+// ends in ".run". Readers can check their own keys without opening unrelated
+// preparations or seeing their private sender evidence.
+function preparedDirectories(
+  home: string,
+  projectId: string,
+  taskId: string,
+  row?: { cardName: string; origin: string },
+) {
+  const project = '.prepared-' + identifier(projectId).toLowerCase();
+  const id = identifier(taskId).toLowerCase();
+  const keys = ['archive-' + id, 'archive-' + id + '.run'];
+  if (row !== undefined)
+    keys.push(
+      'card-' + digest(row.cardName.normalize('NFC').toUpperCase()),
+      'origin-' + digest(row.origin),
+    );
+  return ['backend-preparations', 'backend-assignments'].flatMap((parent) =>
+    keys.map((key) => join(home, parent, project, key)),
+  );
+}
+
+export function requireUnpreparedTask(
+  home: string,
+  projectId: string,
+  taskId: string,
+  row?: { cardName: string; origin: string },
+) {
+  for (const directory of preparedDirectories(home, projectId, taskId, row)) {
+    safeParent(dirname(directory));
+    requireContract(
+      lstatSync(directory, { throwIfNoEntry: false }) === undefined,
+      preparedConflict,
+    );
+  }
+}
+
+export function checkPreparedTask(home: string, owner: PreparedOwner, heads: string[]) {
+  for (const path of [
+    assignmentPath(home, owner.projectId, owner.taskId),
+    bindingPath(home, owner),
+  ]) {
+    safeParent(dirname(path));
+    requireContract(lstatSync(path, { throwIfNoEntry: false }) === undefined, preparedConflict);
+  }
+  const expected = [...heads].sort();
+  for (const directory of preparedDirectories(home, owner.projectId, owner.taskId, owner)) {
+    requireContract(same(inventoryEntries(directory).sort(), expected), preparedUnknown);
+    for (const name of heads) {
+      const path = join(directory, name);
+      const bytes = Buffer.from(JSON.stringify({ owner, head: name }));
+      requireContract(
+        lstatSync(path).nlink === 1 && readPrivateFile(path).equals(bytes),
+        preparedUnknown,
+      );
+    }
+  }
+}
+
+export function pinPreparedTask(
+  home: string,
+  owner: PreparedOwner,
+  head: string,
+  initial: boolean,
+) {
+  const bytes = Buffer.from(JSON.stringify({ owner, head }));
+  for (const directory of preparedDirectories(home, owner.projectId, owner.taskId, owner)) {
+    safeParent(directory);
+    const project = dirname(directory),
+      parent = dirname(project);
+    if (initial) {
+      prepareBackendInventory(home, parent);
+      prepareBackendInventory(home, project);
+      syncDirectory(home);
+      syncDirectory(parent);
+    } else requireContract(lstatSync(directory).isDirectory(), preparedUnknown);
+    const mode = prepareBackendInventory(home, directory);
+    syncDirectory(project);
+    publishFile(join(directory, head), bytes, mode);
+  }
+}
+
+// The sender also holds admission-lock. Local assignment writers need this
+// shorter lock too, including on filesystems where project case is significant.
+export function withTaskAssignmentLock<T>(home: string, projectId: string, run: () => T) {
+  safeParent(home);
+  const lock = join(home, '.assignment-lock-' + identifier(projectId).toLowerCase());
+  mkdirSync(lock, { mode: 0o700 });
+  const identity = lstatSync(lock, { bigint: true });
+  try {
+    return run();
+  } finally {
+    const current = lstatSync(lock, { bigint: true });
+    requireContract(
+      current.dev === identity.dev && current.ino === identity.ino,
+      'backend-root-changed',
+    );
+    rmdirSync(lock);
+  }
+}
+
 // Explicit inventory/creation only; this records a route and grants no execution authority.
 export function historicalTaskBackendV1(home: string, projectId: string, taskId: string) {
   const path = assignmentPath(home, projectId, taskId);
@@ -511,6 +633,7 @@ export function historicalTaskBackendV1(home: string, projectId: string, taskId:
     row.projectId === projectId && row.taskId === taskId,
     'backend-assignment-location',
   );
+  requireUnpreparedTask(home, projectId, taskId, row);
   return row.schemaVersion === 1 ? row : null;
 }
 
@@ -778,6 +901,7 @@ function reserveAssignment(
   safeParent(directory);
   const path = assignmentPath(home, row.projectId, row.taskId);
   const bytes = Buffer.from(JSON.stringify(row));
+  requireUnpreparedTask(home, row.projectId, row.taskId, row);
   if (existsSync(path)) {
     const identity = lstatSync(directory, { bigint: true });
     requireContract(readPrivateFile(path).equals(bytes), 'backend-assignment-conflict');
@@ -789,36 +913,39 @@ function reserveAssignment(
     return readAssignment(path);
   }
   assertNewTaskAllowed?.();
-  const mode = prepareBackendInventory(home, directory);
-  const identity = lstatSync(directory, { bigint: true });
-  const lock = join(directory, 'assignment-lock');
-  mkdirSync(lock, { mode: 0o700 });
-  try {
-    for (const name of readdirSync(directory).filter((name) => name.endsWith('.json'))) {
-      const prior = readProjectAssignment(directory, row.projectId, name);
-      requireContract(
-        prior.taskId === row.taskId ||
-          (prior.cardName !== row.cardName && prior.origin !== row.origin),
-        'backend-task-alias',
-      );
-    }
-    assertNewTaskAllowed?.();
-    bindAssignment?.();
+  return withTaskAssignmentLock(home, row.projectId, () => {
+    requireUnpreparedTask(home, row.projectId, row.taskId, row);
+    const mode = prepareBackendInventory(home, directory);
+    const identity = lstatSync(directory, { bigint: true });
+    const lock = join(directory, 'assignment-lock');
+    mkdirSync(lock, { mode: 0o700 });
     try {
-      publishFile(path, bytes, mode);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      for (const name of readdirSync(directory).filter((name) => name.endsWith('.json'))) {
+        const prior = readProjectAssignment(directory, row.projectId, name);
+        requireContract(
+          prior.taskId === row.taskId ||
+            (prior.cardName !== row.cardName && prior.origin !== row.origin),
+          'backend-task-alias',
+        );
+      }
+      assertNewTaskAllowed?.();
+      bindAssignment?.();
+      try {
+        publishFile(path, bytes, mode);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+      requireContract(readPrivateFile(path).equals(bytes), 'backend-assignment-conflict');
+      return readAssignment(path);
+    } finally {
+      const current = lstatSync(directory, { bigint: true });
+      requireContract(
+        current.dev === identity.dev && current.ino === identity.ino,
+        'backend-root-changed',
+      );
+      rmdirSync(lock);
     }
-    requireContract(readPrivateFile(path).equals(bytes), 'backend-assignment-conflict');
-    return readAssignment(path);
-  } finally {
-    const current = lstatSync(directory, { bigint: true });
-    requireContract(
-      current.dev === identity.dev && current.ino === identity.ino,
-      'backend-root-changed',
-    );
-    rmdirSync(lock);
-  }
+  });
 }
 
 export function requireTaskBackend(
@@ -850,6 +977,7 @@ function assignedBackend(
     row.projectId === projectId && row.taskId === taskId && row.backend === backend,
     'backend-route-conflict',
   );
+  requireUnpreparedTask(home, projectId, taskId, row);
   if (card !== undefined)
     requireContract(row.cardName === basename(relativePath(card)), 'backend-card-conflict');
   return row;
@@ -905,6 +1033,7 @@ export function taskBackendGuard(workspace: string, required = false) {
           join(dirname(location), 'agent-workflow-backend.json'),
           join(location, 'backend-policy.json'),
           join(location, 'backend-assignments'),
+          join(location, 'backend-preparations'),
         ]),
   ].some((path) => lstatSync(path, { throwIfNoEntry: false }) !== undefined);
   function assert() {

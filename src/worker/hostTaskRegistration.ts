@@ -7,7 +7,7 @@ import {
   renameSync,
   rmdirSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import {
   digest,
@@ -19,6 +19,7 @@ import {
 import {
   inspectTaskBindings,
   parseTaskBackendPolicy,
+  requireUnpreparedTask,
   taskBackendGuard,
   taskDispatchControlPath,
   taskDispatchOriginPath,
@@ -288,6 +289,11 @@ function inspectRegistration(
   );
   checkHistory(log.rows, inventory);
   requireContract(digest(readProjectFile(workspace, card)) === request.sha256, conflict);
+  if (!complete)
+    requireUnpreparedTask(home, projectId, taskId, {
+      cardName: basename(card),
+      origin: request.sha256,
+    });
   const bytes = Buffer.from(
     JSON.stringify({
       schemaVersion: 3,

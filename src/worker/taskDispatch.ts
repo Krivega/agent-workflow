@@ -64,6 +64,8 @@ import {
   parseTaskBackendRoute,
   parseTaskBackendPolicy,
   prepareBackendInventory,
+  requireUnpreparedTask,
+  taskBackendHome,
   reserveTaskBackendOnHost,
   taskBackendPolicy,
   taskBackendWorktrees,
@@ -73,7 +75,12 @@ import {
 } from '../adapters/project/taskBackend.js';
 import { takeTaskRecoveryLock } from '../adapters/project/taskPermissionLock.js';
 import { assertNoUnretiredDispatchReader } from './taskDispatchReaders.js';
-import { takeAdmissionLock, withAdmissionLock } from './taskDispatchLock.js';
+import {
+  hasHostPreparation,
+  hostPreparationDirectory,
+  takeAdmissionLock,
+  withAdmissionLock,
+} from './taskDispatchLock.js';
 
 export { hostStartAdmission } from './hostStartAdmission.js';
 
@@ -536,6 +543,17 @@ export function createTaskDispatchService(settings: {
   function file(start: Start) {
     return join(root, digest(start.workflowId));
   }
+  function compatibleStart(
+    registration: LocalProjectRegistration,
+    projectId: string,
+    taskId: string,
+  ) {
+    requireContract(
+      !hasHostPreparation(hostPreparationDirectory(root, projectId, taskId)),
+      'backend-prepared-conflict',
+    );
+    requireUnpreparedTask(taskBackendHome(registration.workspaceRoot), projectId, taskId);
+  }
   function requireAdmission(requested: Start) {
     requireContract(
       !existsSync(join(root, 'quiesced')) || existsSync(file(requested) + '.intent.json'),
@@ -754,6 +772,7 @@ export function createTaskDispatchService(settings: {
       const release = takeAdmissionLock(root);
       try {
         assertOpen();
+        compatibleStart(registration, projectId, text(row.taskId));
         if (row.schemaVersion === 1) {
           exactFields(data, ['assignment', 'card']);
           return reserveTaskBackendOnHost(registration.workspaceRoot, row, { card });
@@ -792,6 +811,7 @@ export function createTaskDispatchService(settings: {
       exactFields(data, ['request', 'input']);
       const requested = data.request as Start;
       const { registration } = authorize(fingerprint, requested, 'start');
+      compatibleStart(registration, requested.target.projectId, requested.target.taskId);
       requireAdmission(requested);
       const { preparation, input } = checkedStart(requested, registration, data.input);
       const local =
@@ -811,6 +831,7 @@ export function createTaskDispatchService(settings: {
     if (action === '/start') {
       const requested = data.request as Start;
       const { registration, archiveAuthority } = authorize(fingerprint, requested, 'start');
+      compatibleStart(registration, requested.target.projectId, requested.target.taskId);
       const grant = object(data.grant);
       requireContract(same(grant.request, requested), 'task-dispatch-grant-invalid');
       consume(fingerprint, 'start', requested, text(grant.token));
@@ -858,6 +879,7 @@ export function createTaskDispatchService(settings: {
         templateInput,
       );
       const submission = withAdmissionLock(root, () => {
+        compatibleStart(registration, requested.target.projectId, requested.target.taskId);
         const existing = readIntent(path, requested);
         if (existing?.mayHaveSent) return existing;
         requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');

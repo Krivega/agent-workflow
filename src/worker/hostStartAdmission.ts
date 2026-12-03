@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import type {
   nativeTaskSource,
@@ -22,7 +22,16 @@ import type { ArtifactRef } from '../contracts/preparation.js';
 import { identifier, object, requireContract } from '../contracts/project.js';
 import { controlRef } from '../policy/readerControl.js';
 import { parseTaskHumanTarget } from '../policy/taskHuman.js';
-import { checkTaskPolicyExtension } from '../adapters/project/taskBackend.js';
+import {
+  checkTaskPolicyExtension,
+  checkPreparedTask,
+  pinPreparedTask,
+  requireUnpreparedTask,
+  taskBackendHome,
+  taskDispatchControlPath,
+  taskDispatchOriginPath,
+  withTaskAssignmentLock,
+} from '../adapters/project/taskBackend.js';
 import { inspectHostPreparation, type HostPreparation } from './hostStartPreparation.js';
 import { checkRegisteredTasks } from './hostTaskRegistration.js';
 import {
@@ -45,18 +54,21 @@ type Receipt = {
   mayHaveSent: boolean;
 };
 type Checked = ReturnType<typeof inspectHostPreparation>;
-// Version 1 could forget a policy observed on a repeated operation. The old
-// binding still identifies a revocation, but cannot prove permission to act.
-const evidenceVersion = 2;
-type Evidence = Pick<Checked, 'policy'> & { version: number };
+// Previous snapshots lacked the assignment owner's durable exclusion. They
+// still identify a prohibition, but cannot be promoted to a send permission.
+const evidenceVersion = 3;
+type Evidence = Pick<Checked, 'policy' | 'origin'> & { version: number };
 type State = {
   preparation?: Evidence;
-  consent?: ReturnType<Checked['verify']>;
   binding: Binding;
   transcript: string;
   identity: Journal['identity'];
   prefix: ArtifactRef;
-  reservation: { startNonce: string; admission: ArtifactRef } | null;
+  reservation: {
+    startNonce: string;
+    admission: ArtifactRef;
+    dispatch?: (Checked['dispatch'] & { consent: ReturnType<Checked['verify']> }) | undefined;
+  } | null;
   mayHaveSent: boolean;
   receipt: Receipt | null;
 };
@@ -74,6 +86,7 @@ function history(directory: string) {
   const head = directory + '.head';
   const next = head + '.next';
   const timing = directory + '.time';
+  const stop = directory + '.stop';
   // A surviving side file is evidence even if it is unreadable or a broken link.
   const present = (path: string) => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
   function read() {
@@ -98,18 +111,31 @@ function history(directory: string) {
       // Each verified name commits to the exact predecessor, including its hash.
       const state = latest as State;
       requireContract(!present(next) && (state.receipt !== null || !present(timing)), unknown);
+      if (state.preparation?.version === evidenceVersion)
+        requireContract(
+          state.receipt === null
+            ? !present(stop)
+            : readPrivateFile(stop).toString() === names.at(-1),
+          unknown,
+        );
       return { names, state };
     } catch (cause) {
       throw new Error(unknown, { cause });
     }
   }
-  function append(names: string[], state: State) {
+  function append(names: string[], state: State, pin: (name: string) => void) {
     const bytes = Buffer.from(JSON.stringify({ previous: names.at(-1) ?? null, state }));
     const name = names.length + '-' + digest(bytes);
+    // Publish the exclusion before advancing the sender. A torn advance
+    // cannot restore the preceding permission, even if the sender rolls back.
+    if (state.preparation?.version === evidenceVersion && state.receipt !== null)
+      publishFile(stop, Buffer.from(name));
+    pin(name);
     publishFile(join(directory, name), bytes);
     publishFile(next, Buffer.from(name));
     renameSync(next, head);
     syncDirectory(dirname(head));
+    return name;
   }
   return { read, append, timing, exists: () => hasHostPreparation(directory) };
 }
@@ -176,10 +202,60 @@ export function hostStartAdmission(settings: {
   function locked<T>(run: () => T) {
     return withAdmissionLock(root, run);
   }
-  function load() {
+  function deciding<T>(run: () => T) {
+    return locked(() =>
+      preparation === undefined
+        ? run()
+        : withTaskAssignmentLock(taskBackendHome(binding.workspace), target.projectId, run),
+    );
+  }
+  function ownerOf(evidence: Evidence) {
+    const { binding: task } = evidence.policy.scope;
+    return {
+      projectId: task.projectId,
+      taskId: task.taskId,
+      cardName: basename(task.card),
+      origin: evidence.origin,
+      directory,
+    };
+  }
+  function checkOwner(names: string[], state: State) {
+    const evidence = state.preparation;
+    if (evidence?.version === evidenceVersion) {
+      const home = taskBackendHome(binding.workspace);
+      requireContract(home === evidence.policy.policy.home, unknown);
+      checkPreparedTask(home, ownerOf(evidence), names);
+    } else if (evidence === undefined) {
+      requireUnpreparedTask(taskBackendHome(binding.workspace), target.projectId, target.taskId);
+    }
+  }
+  function append(names: string[], state: State) {
+    const evidence = state.preparation;
+    if (names.length > 0 && state.receipt === null)
+      requireContract(same(load().names, names), unknown);
+    const head = journal.append(names, state, (name) => {
+      if (evidence?.version !== evidenceVersion) return;
+      const pin = () =>
+        pinPreparedTask(evidence.policy.policy.home, ownerOf(evidence), name, names.length === 0);
+      if (state.receipt === null) pin();
+      else {
+        // The sender's independent stop is already durable. A damaged inventory
+        // must not prevent receipt of a prohibition or recreate lost evidence.
+        try {
+          pin();
+        } catch {
+          return;
+        }
+      }
+    });
+    if (evidence?.version === evidenceVersion && state.receipt === null)
+      requireContract(same(load().names, [...names, head]), unknown);
+  }
+  function load(accepting = false) {
     const entry = journal.read();
     const { state } = entry;
     requireContract(same(state.binding, binding) && state.transcript === transcript, conflict);
+    if (!accepting && state.receipt === null) checkOwner(entry.names, state);
     return entry;
   }
   function current(state: State) {
@@ -201,7 +277,23 @@ export function hostStartAdmission(settings: {
   function evidence(checked: Checked): Evidence {
     const policy = checked.currentPolicy();
     checkRegisteredTasks(root, policy);
-    return { version: evidenceVersion, policy };
+    const { workspace } = binding;
+    const { projectId, workflowId } = target;
+    const archive = taskDispatchOriginPath(workspace, workflowId);
+    const prior = join(root, digest(workflowId));
+    requireContract(
+      ![
+        join(policy.policy.home, 'backend-assignments', projectId, 'assignment-lock'),
+        taskDispatchControlPath(workspace, projectId, workflowId),
+        archive + '.json',
+        archive + '.run.json',
+        prior + '.intent.json',
+        prior + '.run.json',
+        prior + '.sending',
+      ].some((path) => lstatSync(path, { throwIfNoEntry: false }) !== undefined),
+      conflict,
+    );
+    return { version: evidenceVersion, policy, origin: checked.origin };
   }
   function inspect(previous?: Evidence) {
     if (preparation === undefined) return;
@@ -219,8 +311,10 @@ export function hostStartAdmission(settings: {
     requireContract(supported(state), conflict);
     const checked = inspect(state.preparation);
     if (checked === undefined) return;
+    requireContract(state.receipt === null, revoked);
     const next = evidence(checked);
-    if (!same(state.preparation, next)) journal.append(names, { ...state, preparation: next });
+    if (!same(state.preparation, next)) append(names, { ...state, preparation: next });
+    else requireContract(same(load().names, names), unknown);
     return checked.preview;
   }
   function check(state: State) {
@@ -233,40 +327,47 @@ export function hostStartAdmission(settings: {
     const admission = controlRef(authorize(structuredClone(binding), observed));
     const consent = preparation?.consent();
     const checked = inspect(state.preparation);
+    let dispatch: NonNullable<State['reservation']>['dispatch'];
     if (checked !== undefined) {
       requireContract(
         consent !== undefined && same(admission, checked.dispatch.input.startAdmission),
         conflict,
       );
-      const proof = checked.verify(consent, state.prefix);
-      requireContract(state.reservation === null || same(proof, state.consent), conflict);
+      dispatch = { ...checked.dispatch, consent: checked.verify(consent, state.prefix) };
+      requireContract(
+        state.reservation === null || same(state.reservation.dispatch, dispatch),
+        conflict,
+      );
       state.preparation = evidence(checked);
-      state.consent = proof;
     }
     requireContract(same(current(state).snapshot, snapshot), unknown);
     requireContract(
       state.reservation === null || same(state.reservation.admission, admission),
       conflict,
     );
-    return {
-      admission,
-      dispatch:
-        checked === undefined ? undefined : { ...checked.dispatch, consent: state.consent! },
-    };
+    return { admission, dispatch };
   }
   return {
     // Only the host enrolling a known new preparation may initialize storage.
     // All resumed operations, including showing the preview, require the record.
     registerPreparation() {
-      return locked(() => {
+      return deciding(() => {
         if (journal.exists()) refresh();
         else {
           const checked = inspect();
           const observed = source.read(transcript);
           const initial = checked === undefined ? {} : { preparation: evidence(checked) };
+          requireUnpreparedTask(
+            taskBackendHome(binding.workspace),
+            target.projectId,
+            target.taskId,
+            checked === undefined
+              ? undefined
+              : { cardName: basename(checked.policy.scope.binding.card), origin: checked.origin },
+          );
           mkdirSync(directory, { mode: 0o700 });
           syncDirectory(root);
-          journal.append([], {
+          append([], {
             ...initial,
             binding,
             transcript,
@@ -281,21 +382,22 @@ export function hostStartAdmission(settings: {
       });
     },
     preview() {
-      return locked(() => {
+      return deciding(() => {
         return { ...preview, ...refresh() };
       });
     },
     reserve() {
-      return locked(() => {
+      return deciding(() => {
         const { names, state } = load();
         const previous = state.preparation;
-        const { admission } = check(state);
+        const { admission, dispatch } = check(state);
         if (state.reservation !== null) {
-          if (!same(previous, state.preparation)) journal.append(names, state);
+          if (!same(previous, state.preparation)) append(names, state);
+          else requireContract(same(load().names, names), unknown);
           return state.reservation.startNonce;
         }
         const startNonce = randomBytes(32).toString('hex');
-        journal.append(names, { ...state, reservation: { startNonce, admission } });
+        append(names, { ...state, reservation: { startNonce, admission, dispatch } });
         return startNonce;
       });
     },
@@ -307,11 +409,11 @@ export function hostStartAdmission(settings: {
         dispatch?: ReturnType<typeof check>['dispatch'],
       ) => T,
     ) {
-      const { admission, dispatch } = locked(() => {
+      const { admission, dispatch } = deciding(() => {
         const { names, state } = load();
         const checked = check(state);
         requireContract(state.reservation?.startNonce === startNonce, conflict);
-        journal.append(names, { ...state, mayHaveSent: true });
+        append(names, { ...state, mayHaveSent: true });
         return checked;
       });
       // Only this caller crossed the durable boundary. Never await transport under the lock.
@@ -334,7 +436,7 @@ export function hostStartAdmission(settings: {
     },
     accept(request: NativeTaskPrimarySource) {
       return locked(() => {
-        const { names, state } = load();
+        const { names, state } = load(true);
         if (state.receipt !== null) {
           requireContract(same(state.receipt.source, request), conflict);
           return timedReceipt(timing, state.receipt);
@@ -364,7 +466,7 @@ export function hostStartAdmission(settings: {
           startNonce: state.reservation?.startNonce ?? null,
           mayHaveSent: state.mayHaveSent,
         };
-        journal.append(names, { ...state, receipt });
+        append(names, { ...state, receipt });
         try {
           const acceptedAtMs = Date.now();
           const created = object(selected.internal_chat_message_metadata_passthrough).create_time;
@@ -392,8 +494,24 @@ export function hostStartAdmission(settings: {
     status(waitedMs: number | null) {
       try {
         return locked(() => {
-          const { state } = load();
+          const { names, state } = load();
           const receipt = state.receipt === null ? null : timedReceipt(timing, state.receipt);
+          if (receipt !== null) {
+            try {
+              checkOwner(names, state);
+            } catch {
+              return {
+                unknown: true,
+                receipt,
+                hold: true,
+                mayHaveSent: receipt.mayHaveSent,
+                startNonce: receipt.startNonce,
+                message:
+                  revocationMessage(receipt, waitedMs) +
+                  ' Записи назначения расходятся. Сохраните запрет и сверьте первичные сведения.',
+              };
+            }
+          }
           const unsupported = !supported(state);
           const obsolete =
             state.preparation !== undefined && state.preparation.version !== evidenceVersion;
