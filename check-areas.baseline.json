@@ -987,6 +987,18 @@
       "project": "unit"
     },
     {
+      "path": "tests/temporal/taskTokenEvidence.test.ts",
+      "project": "unit"
+    },
+    {
+      "path": "tests/temporal/taskTokenTotals.test.ts",
+      "project": "unit"
+    },
+    {
+      "path": "tests/temporal/taskTokenUsage.test.ts",
+      "project": "unit"
+    },
+    {
       "path": "tests/temporal/taskWriter.integration.test.ts",
       "project": "integration"
     },

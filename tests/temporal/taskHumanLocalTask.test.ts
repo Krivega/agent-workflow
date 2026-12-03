@@ -18,6 +18,7 @@ import { digest } from '../../src/adapters/artifacts/files.js';
 import * as artifacts from '../../src/adapters/artifacts/files.js';
 import { controlRef } from '../../src/policy/readerControl.js';
 import { taskControlTarget } from '../../src/policy/taskContinuation.js';
+import { readTaskTokenUsage } from '../../src/client/taskTokenEvidence.js';
 import { makeTaskExecutionCommand } from '../../src/client/taskExecution.js';
 import { taskBackendHome } from '../../src/adapters/project/taskBackend.js';
 import type { RouteStep } from '../../src/contracts/taskTemplates.js';
@@ -42,10 +43,86 @@ import {
 
 vi.mock('@krivega/agent-workflow/local-task', () => import('../../src/client/localTask.js'));
 
-async function technical(human = true) {
+function measure(f: Awaited<ReturnType<typeof taskHumanLocalFixture>>) {
+  const home = join(f.root, 'measured');
+  mkdirSync(join(home, 'sessions'), { recursive: true });
+  vi.stubEnv('CODEX_HOME', home);
+  const counts = (n: number) => ({
+    input_tokens: 10 * n,
+    cached_input_tokens: 3 * n,
+    output_tokens: 2 * n,
+  });
+  const usage = (id: string, turn: string, index: number) => ({
+    type: 'token_usage_record',
+    payload: {
+      session_id: id,
+      thread_id: id,
+      turn_id: turn,
+      response_id: turn,
+      usage: counts(1),
+      thread_token_usage: counts(index + 1),
+    },
+  });
+  const create = f.host.createRuntime;
+  f.host.createRuntime = (root) => {
+    const runtime = create(root),
+      request = runtime.request.bind(runtime);
+    runtime.request = async (method, params) => {
+      const response = await request(method, params);
+      if (method === 'thread/read') {
+        const { thread } = response as { thread: { path: string; turns: { id: string }[] } };
+        writeFileSync(
+          thread.path,
+          thread.turns
+            .map((t, index) => JSON.stringify(usage('writer', t.id, index)) + '\n')
+            .join(''),
+          { flag: 'a' },
+        );
+      }
+      return response;
+    };
+    return runtime;
+  };
+  const read = f.rpc.request.bind(f.rpc);
+  f.rpc.request = async (method, params) => {
+    const response = await read(method, params);
+    if (method !== 'thread/read') return response;
+    const { thread } = response as { thread: { id: string; cwd: string; turns: { id: string }[] } };
+    const path = join(home, 'sessions', 'rollout-' + thread.id + '.jsonl');
+    const { model, effort, clientVersion } = f.profile;
+    const records = [
+      {
+        type: 'session_meta',
+        payload: { id: thread.id, cwd: thread.cwd, cli_version: clientVersion },
+      },
+      ...thread.turns.flatMap(({ id: turn_id }, index) => [
+        { type: 'event_msg', payload: { type: 'task_started', turn_id } },
+        {
+          type: 'turn_context',
+          payload: {
+            turn_id,
+            cwd: thread.cwd,
+            model,
+            effort,
+            approval_policy: 'never',
+            sandbox_policy: { type: 'read-only' },
+          },
+        },
+        usage(thread.id, turn_id, index),
+        { type: 'event_msg', payload: { type: 'task_complete', turn_id } },
+      ]),
+    ];
+    writeFileSync(path, records.map((r) => JSON.stringify(r) + '\n').join(''), { mode: 0o600 });
+    return {
+      thread: { ...thread, path, model, reasoningEffort: effort, cliVersion: clientVersion },
+    };
+  };
+}
+async function technical(human = true, measured = false) {
   const f = await taskHumanLocalFixture(human),
     input = f.input,
     a = f.service.activities;
+  if (measured) measure(f);
   await f.service.executionControls.prepareTaskExecution(input);
   const initialBudget = await f.service.executionControls.captureTaskExecutionBudget(input, null);
   const manifest = await f.service.humanActivities.prepareTaskHuman(input);
@@ -121,7 +198,10 @@ async function technical(human = true) {
   return { ...f, run, context, apply, request, directory, initialBudget };
 }
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
 
 describe('v12 local task admission and durable human completion', { timeout: 30000 }, () => {
   it('loads retained route steps and seals only matching reviews before handing off durable content', async () => {
@@ -551,7 +631,7 @@ describe('v12 local task admission and durable human completion', { timeout: 300
     expect(f.state.creates).toBe(0);
   });
   it('finishes from a cold host after real technical acceptance and stopped writer without obtaining a new writer lease', async () => {
-    const f = await technical();
+    const f = await technical(true, true);
     const starts = f.state.starts,
       creates = f.state.creates;
     expect(creates).toBe(1);
@@ -622,6 +702,26 @@ describe('v12 local task admission and durable human completion', { timeout: 300
     expect(await cold.humanActivities.finishTaskHuman(request)).toEqual(done);
     expect(f.read(done.result)).toMatchObject({ complete: true, input: f.input });
     expect(controlRef(f.read(done.result).humanCompletion)).toBeDefined();
+    const usage = readTaskTokenUsage(f.store, f.input, {
+      result: done.result,
+      history: [],
+      commands: [],
+    });
+    const total = { input: 110, cached: 33, output: 22, total: 132 };
+    const review = { input: 40, cached: 12, output: 8, total: 48 };
+    const stages = {
+      planning: review,
+      execution: { input: 30, cached: 9, output: 6, total: 36 },
+      acceptance: review,
+    };
+    expect(usage).toEqual({
+      complete: true,
+      gaps: [],
+      total,
+      stages,
+      retries: { input: 0, cached: 0, output: 0, total: 0 },
+      attempts: [{ attempt: 0, total, stages }],
+    });
     const intent = f.read(
       JSON.parse(readFileSync(join(f.directory, 'completion-intent.json'), 'utf8')) as {
         sha256: string;
@@ -658,6 +758,11 @@ describe('v12 local task admission and durable human completion', { timeout: 300
         })),
       }),
       retainedBefore = retained();
+    for (const file of ['measured', 'writer-transcript.jsonl'])
+      renameSync(join(f.root, file), join(f.root, file + '.offline'));
+    expect(
+      readTaskTokenUsage(f.store, f.input, { result: done.result, history: [], commands: [] }),
+    ).toEqual(usage);
     await expect(f.service.humanActivities.finishTaskHuman(request)).rejects.toThrow(
       'local-task-host-closing',
     );

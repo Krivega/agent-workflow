@@ -108,6 +108,52 @@ describe('writer native profile, primary proof and physical stop', { timeout: 15
     expect(f.state.starts).toBe(3);
   });
 
+  it('pins profile, LOAD and implementation usage even when one turn has no reading', async () => {
+    const f = fixture((method, response) => {
+      if (method === 'thread/read') {
+        const { thread } = response as { thread: { path: string; turns: { id: string }[] } };
+        const records = thread.turns
+          .filter((_, i) => i !== 1)
+          .map(({ id }, i) => ({
+            type: 'token_usage_record',
+            payload: {
+              session_id: 'writer',
+              thread_id: 'writer',
+              turn_id: id,
+              response_id: 'response-' + id,
+              usage: { input_tokens: 5, cached_input_tokens: 2, output_tokens: 1 },
+              thread_token_usage: {
+                input_tokens: 5 * (i + 1),
+                cached_input_tokens: 2 * (i + 1),
+                output_tokens: i + 1,
+              },
+            },
+          }));
+        writeFileSync(
+          thread.path,
+          readFileSync(thread.path, 'utf8') +
+            records.map((row) => JSON.stringify(row) + '\n').join(''),
+        );
+      }
+      return response;
+    });
+    const snapshot = await f.service.activities.prepareLocalTask(f.input);
+    const written = await f.service.activities.writeLocalTask(f.input, snapshot);
+    unlinkSync(join(f.root, 'writer-transcript.jsonl'));
+    expect(f.read(written.answer).tokenUsage).toEqual({
+      schemaVersion: 1,
+      turns: [1, 2, 3].map((index) => ({
+        session: 'writer',
+        turn: 'writer-turn-' + index,
+        complete: index !== 2,
+        entries:
+          index === 2
+            ? []
+            : [{ id: 'response-writer-turn-' + index, input: 5, cached: 2, output: 1 }],
+      })),
+    });
+  });
+
   it('rejects the live JSON-array LOAD failure shape even with raw JSONL text and never starts implement', async () => {
     const f = fixture((method, response) => {
       if (method !== 'thread/read') return response;

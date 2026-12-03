@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
   "baseline": {
-    "rootFiles": 262,
-    "workflowOwnedRootFiles": 257,
+    "rootFiles": 265,
+    "workflowOwnedRootFiles": 260,
     "harness2OwnedRootFiles": 1,
-    "standaloneFiles": 82,
+    "standaloneFiles": 85,
     "toolingFiles": 4
   },
   "temporal": {
@@ -135,6 +135,9 @@
           "tests/temporal/taskPermissionLock.test.ts",
           "tests/temporal/taskRecovery.test.ts",
           "tests/temporal/taskStartAdmission.test.ts",
+          "tests/temporal/taskTokenEvidence.test.ts",
+          "tests/temporal/taskTokenTotals.test.ts",
+          "tests/temporal/taskTokenUsage.test.ts",
           "tests/temporal/taskWriter.integration.test.ts",
           "tests/temporal/taskWriter.test.ts",
           "tests/temporal/writerProcesses.test.ts",
@@ -473,6 +476,9 @@
           "tests/temporal/taskPermissionLock.test.ts",
           "tests/temporal/taskRecovery.test.ts",
           "tests/temporal/taskStartAdmission.test.ts",
+          "tests/temporal/taskTokenEvidence.test.ts",
+          "tests/temporal/taskTokenTotals.test.ts",
+          "tests/temporal/taskTokenUsage.test.ts",
           "tests/temporal/taskWriter.integration.test.ts",
           "tests/temporal/taskWriter.test.ts",
           "tests/temporal/writerProcesses.test.ts"

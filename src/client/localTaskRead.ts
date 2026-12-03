@@ -136,7 +136,13 @@ export async function readPreparedLocalTask(
       if (['COMPLETED', 'FAILED', 'CANCELLED', 'TERMINATED', 'TIMED_OUT'].includes(executionStatus))
         return {
           ...execution,
-          ...(await finishedTask(client, workflowId, runId, executionStatus)),
+          ...(await finishedTask(
+            client,
+            workflowId,
+            runId,
+            executionStatus,
+            action === 'result' ? { root: registration.artifactRoot, initial: input } : undefined,
+          )),
         };
       requireContract(
         executionStatus === 'RUNNING' || executionStatus === 'PAUSED',

@@ -32,6 +32,7 @@ export {
   prepareTaskResumeGrant,
 } from '../adapters/codex/taskResumeGrant.js';
 export { nativeTaskSource } from '../adapters/codex/nativeTaskSource.js';
+export type { TaskTokenUsage, TokenTotals, UsageStage } from '../contracts/taskTokenUsage.js';
 export { readPreparedLocalTask } from './localTaskRead.js';
 export type {
   NativeTaskIssuer,

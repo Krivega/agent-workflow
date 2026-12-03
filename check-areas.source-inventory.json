@@ -1023,6 +1023,18 @@
       "owner": "workflow"
     },
     {
+      "path": "tests/temporal/taskTokenEvidence.test.ts",
+      "owner": "workflow"
+    },
+    {
+      "path": "tests/temporal/taskTokenTotals.test.ts",
+      "owner": "workflow"
+    },
+    {
+      "path": "tests/temporal/taskTokenUsage.test.ts",
+      "owner": "workflow"
+    },
+    {
       "path": "tests/temporal/taskWriter.integration.test.ts",
       "owner": "workflow"
     },

@@ -105,6 +105,13 @@ import { createTaskDispatchService } from '../../src/worker/taskDispatch.js';
 import { parseTaskTemplateCatalog } from '../../src/policy/taskTemplates.js';
 import { declareBackendFixture, pinBackendFixture } from '../backendPolicyFixture.js';
 import { preparedTaskCliFixture } from './preparedTaskCliFixture.js';
+import { tokenEvidence } from './taskTokenEvidenceFixture.js';
+import { runTemporalTaskChat } from '../../cli/temporalStart.js';
+
+vi.mock(
+  '@krivega/agent-workflow/task-execution',
+  () => import('../../src/client/taskExecution.js'),
+);
 
 vi.mock('@krivega/agent-workflow/local-task', () => import('../../src/client/localTask.js'));
 
@@ -1178,9 +1185,13 @@ it('retains the archived route, distinguishes completed results, and returns UNK
     history: [],
     commands: [],
   });
+  const closedStatus = await f.read('status');
+  expect(closedStatus).toMatchObject({ status: 'done', runId: f.runId });
+  expect(closedStatus).not.toHaveProperty('tokenUsage');
   expect(await f.read('result')).toMatchObject({
     status: 'done',
     runId: f.runId,
+    tokenUsage: { complete: false, total: null },
     evidence: { result: f.proof },
   });
   rmSync(f.path + '.json');
@@ -1311,6 +1322,51 @@ it('observes running and waiting phases and follows the current run without modi
   expect(transport.result).not.toHaveBeenCalled();
 });
 
+it('returns the same retained token report through direct SDK and CLI result reads only', async () => {
+  const f = await preparedReadFixture();
+  const result = tokenEvidence(f.input, f.save).result();
+  transport.describe.mockResolvedValue(f.description('COMPLETED'));
+  transport.result.mockResolvedValue({
+    status: 'done',
+    result,
+    projection: f.proof,
+    history: [],
+    commands: [],
+    checkpoint: null,
+  });
+  const before = readdirSync(f.config.registration.artifactRoot).sort();
+  const sdk = await f.read('result');
+  expect(sdk).toMatchObject({
+    status: 'done',
+    tokenUsage: {
+      complete: true,
+      gaps: [],
+      total: { input: 53, cached: 7, output: 7, total: 60 },
+      retries: { total: 0 },
+      stages: { planning: { total: 10 }, execution: { total: 20 }, acceptance: { total: 30 } },
+    },
+  });
+  expect(await f.read()).not.toHaveProperty('tokenUsage');
+  const cli = async (action: 'status' | 'result') => {
+    const lines: string[] = [];
+    const code = await runTemporalTaskChat(
+      [action, '--workflow-id', f.workflowId, '--temporal-registration', f.registrationPath],
+      f.workspace,
+      (line) => lines.push(line),
+      (line) => {
+        throw new Error(line);
+      },
+    );
+    expect(code).toBe(0);
+    return JSON.parse(lines[0]!) as unknown;
+  };
+  expect(await cli('result')).toEqual({ ...sdk, next_action: null });
+  expect(await cli('status')).not.toHaveProperty('tokenUsage');
+  expect(await f.read('result')).toEqual(sdk);
+  expect(readdirSync(f.config.registration.artifactRoot).sort()).toEqual(before);
+  expect(transport.query).not.toHaveBeenCalled();
+});
+
 it('reads closed outcomes from history without querying a Worker', async () => {
   const f = await preparedReadFixture(),
     ref = f.input.startAdmission;
@@ -1326,6 +1382,7 @@ it('reads closed outcomes from history without querying a Worker', async () => {
     status: 'done',
     reason: null,
     evidence: { ...summary, result: ref, projection: ref },
+    tokenUsage: { complete: false, total: null },
   });
   transport.result.mockResolvedValueOnce({
     ...summary,
@@ -1365,15 +1422,21 @@ it('reads closed outcomes from history without querying a Worker', async () => {
     new WorkflowFailedError('cancelled', undefined, RetryState.CANCEL_REQUESTED),
   );
   expect(await f.read()).toMatchObject({ status: 'cancelled', reason: 'cancelled' });
-  transport.describe.mockResolvedValueOnce(f.description('FAILED'));
-  transport.result.mockRejectedValueOnce(
-    new WorkflowFailedError(
-      'workflow failed',
-      Error('failed activity'),
-      RetryState.NON_RETRYABLE_FAILURE,
-    ),
+  transport.describe.mockResolvedValue(f.description('FAILED'));
+  const failure = new WorkflowFailedError(
+    'workflow failed',
+    Error('failed activity'),
+    RetryState.NON_RETRYABLE_FAILURE,
   );
-  expect(await f.read()).toMatchObject({ status: 'failed', reason: 'failed activity' });
+  transport.result.mockRejectedValueOnce(failure).mockRejectedValueOnce(failure);
+  const failed = await f.read();
+  expect(failed).toMatchObject({ status: 'failed', reason: 'failed activity' });
+  expect(failed).not.toHaveProperty('tokenUsage');
+  expect(await f.read('result')).toMatchObject({
+    status: 'failed',
+    reason: 'failed activity',
+    tokenUsage: { complete: false, total: null },
+  });
   transport.result.mockResolvedValueOnce({ ...summary, status: 'invalid' });
   await expect(f.read()).rejects.toThrow('task-chat-temporal-result-invalid');
   expect(transport.query).not.toHaveBeenCalled();

@@ -323,6 +323,10 @@ describe('Temporal Codex reader activities', () => {
       proof = object(JSON.parse(f.store.read(load).toString()));
     expect(proof.promptVersion).toBe(4);
     expect(proof.commandOutputs).not.toBeNull();
+    expect(proof.tokenUsage).toEqual({
+      schemaVersion: 1,
+      turns: [{ session: 'session', turn: '1', complete: false, entries: [] }],
+    });
     expect(object((object(proof.observed).items as unknown[])[1]).aggregatedOutput).toBeNull();
     await expect(
       f.activities.answerReader(f.input, prepared, session, load),
@@ -334,6 +338,93 @@ describe('Temporal Codex reader activities', () => {
     ).rejects.toThrow('reader-load-prompt-version');
   });
 
+  it('pins each reader turn separately and leaves a foreign native journal unmeasured', async () => {
+    const f = fixture();
+    vi.stubEnv('CODEX_HOME', f.root);
+    const path = join(f.root, 'sessions', 'rollout-session.jsonl');
+    mkdirSync(join(f.root, 'sessions'));
+    const original = f.rpc.request.getMockImplementation()!;
+    f.rpc.request.mockImplementation(async (method, params) => {
+      const result = await original(method, params);
+      if (method === 'thread/read')
+        Object.assign(object(object(result).thread), {
+          path,
+          cwd: f.root,
+          model: f.profile.model,
+          reasoningEffort: f.profile.effort,
+          cliVersion: f.profile.clientVersion,
+        });
+      return result;
+    });
+    const meta = { id: 'session', cwd: f.root, cli_version: f.profile.clientVersion };
+    const rows: unknown[] = [{ type: 'session_meta', payload: meta }];
+    f.rpc.completed.mockImplementation(async () => {
+      const id = f.turns.at(-1)!.id;
+      const count = f.turns.length;
+      const usage = { input_tokens: 10, cached_input_tokens: 3, output_tokens: 2 };
+      rows.push(
+        { type: 'event_msg', payload: { type: 'task_started', turn_id: id } },
+        {
+          type: 'turn_context',
+          payload: {
+            turn_id: id,
+            cwd: f.root,
+            model: f.profile.model,
+            effort: f.profile.effort,
+            approval_policy: 'never',
+            sandbox_policy: { type: 'read-only' },
+          },
+        },
+        {
+          type: 'token_usage_record',
+          payload: {
+            session_id: 'session',
+            thread_id: 'session',
+            turn_id: id,
+            response_id: 'response-' + count,
+            usage,
+            thread_token_usage: {
+              input_tokens: 10 * count,
+              cached_input_tokens: 3 * count,
+              output_tokens: 2 * count,
+            },
+          },
+        },
+        { type: 'event_msg', payload: { type: 'task_complete', turn_id: id } },
+      );
+      writeFileSync(path, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+    });
+    const prepared = await f.activities.prepareProject(f.input.preparation);
+    const session = await f.activities.createReader(f.input, prepared);
+    const load = await f.activities.loadReader(f.input, prepared, session);
+    const answer = await f.activities.answerReader(f.input, prepared, session, load);
+    meta.cwd = '/foreign';
+    const other = await f.activities.loadReader(f.input, prepared, session, {
+      permit: f.save({}),
+      revision: 1,
+      attempt: 1,
+    });
+    expect(JSON.parse(f.store.read(other).toString())).toMatchObject({
+      tokenUsage: { turns: [{ turn: '3', complete: false, entries: [] }] },
+    });
+    rmSync(path);
+    for (const [index, ref] of [load, answer].entries()) {
+      const turn = String(index + 1);
+      expect(JSON.parse(f.store.read(ref).toString())).toMatchObject({
+        tokenUsage: {
+          schemaVersion: 1,
+          turns: [
+            {
+              session: 'session',
+              turn,
+              complete: true,
+              entries: [{ id: 'response-' + turn, input: 10, cached: 3, output: 2 }],
+            },
+          ],
+        },
+      });
+    }
+  });
   it('invalidates LOAD on native compaction and accepts only a fresh read in the same session', async () => {
     const f = fixture();
     const prepared = await f.activities.prepareProject(f.input.preparation);

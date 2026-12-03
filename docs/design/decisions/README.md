@@ -129,6 +129,7 @@ Git. При отсутствии целевой ссылки локальный 
 | Подтверждение команд владельца с телефона | [0077](0077-confirm-mobile-owner-commands.md) | `accepted` |
 | Автономный каталог на TNAS | [0078](0078-serve-mobile-catalog-on-tnas.md) | `proposed` |
 | Версии шаблонов задач и маршрутов ролей проекта | [0079](0079-version-project-task-templates-and-routes.md) | `proposed` |
+| Расход токенов по этапам и попыткам | [0080](0080-record-task-token-usage.md) | `proposed` |
 
 ## Унаследованные решения
 

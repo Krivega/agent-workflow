@@ -13,6 +13,7 @@ import { effectJournal } from '../adapters/artifacts/effects.js';
 import { confirmObservedLoad } from '../adapters/codex/observedLoad.js';
 import {
   captureReaderLoadCommandOutputs,
+  captureReaderTurnUsage,
   readerLoadObserved,
 } from '../adapters/codex/readerLoadCommandOutputs.js';
 import { recoverSentTurn } from '../adapters/codex/recoveredSend.js';
@@ -394,6 +395,19 @@ export function readerActivities(
       if (scopedReader(value)) confirmScopedPreparation(registration, value, prepared);
       return save({
         kind: 'reader-load',
+        tokenUsage: {
+          schemaVersion: 1,
+          turns: [
+            captureReaderTurnUsage(
+              store,
+              primary,
+              observed,
+              registration.workspaceRoot,
+              profile,
+              commandOutputs,
+            ),
+          ],
+        },
         promptVersion: 4,
         session: session.id,
         roleId: value.roleId,
@@ -452,7 +466,7 @@ export function readerActivities(
           ? readerReportSchema(value, basis.snapshot!)
           : undefined,
       );
-      const { observed } = await turn(session, id);
+      const { observed, primary } = await turn(session, id);
       checkBoundary(value, epoch);
       requireContract(Array.isArray(observed.items), 'reader-answer-missing');
       context({ thread: { id: session.id, turns: [observed] } }, session.id, id);
@@ -482,6 +496,19 @@ export function readerActivities(
         : {};
       return save({
         kind: 'reader-answer',
+        tokenUsage: {
+          schemaVersion: 1,
+          turns: [
+            captureReaderTurnUsage(
+              store,
+              primary,
+              observed,
+              registration.workspaceRoot,
+              profile,
+              null,
+            ),
+          ],
+        },
         session: session.id,
         roleId: value.roleId,
         prepared,

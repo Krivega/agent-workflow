@@ -66,6 +66,7 @@ import { makeTaskExecutionCommand } from '../src/client/taskExecution.js';
 import { authenticatedTaskDispatch } from '../src/adapters/project/taskDispatchTransport.js';
 import { preparedTaskCliFixture } from './temporal/preparedTaskCliFixture.js';
 import { temporalTemplateStartFixture } from './temporal/temporalTemplateStartFixture.js';
+import { tokenEvidence } from './temporal/taskTokenEvidenceFixture.js';
 import {
   approveTemplatedLocalTask,
   prepareTemplatedLocalTask,
@@ -745,6 +746,28 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
     expect(versionOne.requests).toEqual(['/reserve']);
   }
   const ref = (input: HumanManagedTaskInput) => task(input).proof;
+  // The test Activities retain a stopped attempt and a successful retry. The only
+  // link back to the first attempt is the continuation in the final result.
+  const first = tokenEvidence(success.input, success.save);
+  const held = success.save({
+    kind: 'task-execution-held',
+    input: success.input,
+    progress: { phase: 'candidate-checks', records: first.records.slice(0, 3) },
+  });
+  const previous = success.save({
+    kind: 'task-execution-continuation',
+    admission: success.input.admission,
+    startAdmission: success.input.startAdmission,
+    input: success.input,
+    held,
+  });
+  const retainedResult = tokenEvidence(
+    {
+      ...success.input,
+      continuation: { attempt: 1, previous },
+    },
+    success.save,
+  ).result();
   let passBaseline = false;
   const controls = {
     prepareTaskExecution: ref,
@@ -758,7 +781,7 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
     holdTaskExecution: (input: HumanManagedTaskInput) => ({ status: 'held', held: ref(input) }),
     finishTaskHuman: ({ input }: TaskHumanCommandContext) => ({
       status: 'done',
-      result: ref(input),
+      result: retainedResult,
       projection: ref(input),
     }),
     verifyTaskHumanCommand: ({ input }: TaskHumanCommandContext, command: TaskHumanCommand) => ({
@@ -903,6 +926,7 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
             runId,
           });
           const pending = await read('result');
+          expect(pending).not.toHaveProperty('tokenUsage');
           expect(pending).toMatchObject({
             status: 'pending',
             reason: 'task-human-decision-required',
@@ -1065,7 +1089,9 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
             workflowId,
             status,
             evidence:
-              status === 'done' ? { result: f.proof, projection: f.proof } : { stop: f.proof },
+              status === 'done'
+                ? { result: retainedResult, projection: f.proof }
+                : { stop: f.proof },
           });
         }
         const client = bindTaskBackendClient(
@@ -1669,8 +1695,36 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
         expect(readFileSync(archivePath)).toEqual(receipt);
       });
     });
-    for (const { f, workflowId, status, evidence } of closed)
-      expect(await active(f, workflowId)('result')).toMatchObject({ status, workflowId, evidence });
+    for (const { f, workflowId, status, evidence } of closed) {
+      const read = active(f, workflowId);
+      const result = await read('result');
+      expect(result).toMatchObject({ status, workflowId, evidence });
+      if (status === 'done') {
+        expect(result.tokenUsage).toMatchObject({
+          complete: true,
+          gaps: [],
+          total: { input: 78, cached: 12, output: 12, total: 90 },
+          retries: { input: 53, cached: 7, output: 7, total: 60 },
+          stages: { planning: { total: 20 }, execution: { total: 40 }, acceptance: { total: 30 } },
+          attempts: [
+            { attempt: 0, total: { total: 30 } },
+            { attempt: 1, total: { total: 60 } },
+          ],
+        });
+        expect(await read('result')).toEqual(result);
+        expect(await read('status')).not.toHaveProperty('tokenUsage');
+        vi.stubEnv('CODEX_HOME', f.root);
+        const sdk = await readDispatchedLocalTask(
+          f.workspace,
+          JSON.parse(readFileSync(successful.registration, 'utf8')) as unknown,
+          workflowId,
+          'result',
+        );
+        expect(result).toEqual({ ...sdk, next_action: null });
+      } else {
+        expect(result.tokenUsage).toMatchObject({ complete: false, total: null });
+      }
+    }
     expect(foreignConnections).toBe(0);
     expect(
       boundary.calls.filter(

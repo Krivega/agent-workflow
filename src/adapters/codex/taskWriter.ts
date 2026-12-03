@@ -1,3 +1,5 @@
+import { captureTurnUsage } from './taskTokenUsage.js';
+import type { TurnUsage } from '../../contracts/taskTokenUsage.js';
 import { join, dirname } from 'node:path';
 import { readFileSync, realpathSync, existsSync, readdirSync } from 'node:fs';
 import { isDeepStrictEqual as same } from 'node:util';
@@ -411,6 +413,7 @@ export function taskWriter(
   const store = files.store,
     journal = effectJournal(join(gate.directory, 'writer-effects'));
   const effectiveProfiles: ArtifactRef[] = [];
+  const turns: TurnUsage[] = [];
   let runtime: TaskWriterRuntime | null = null,
     identity: TaskRuntimeProof | null = null,
     stopping: Promise<ArtifactRef> | null = null,
@@ -526,6 +529,7 @@ export function taskWriter(
       );
     }
     await noTools();
+    turns.push(captureTurnUsage(records, identity!.session!, turnId));
     return { thread, turn: matches[0]! };
   }
   async function send(operation: string, prompt: string) {
@@ -889,6 +893,7 @@ export function taskWriter(
     const candidate = files.candidate(snapshot),
       answer = save({
         kind: 'task-writer-answer',
+        tokenUsage: { schemaVersion: 1, turns },
         input: snapshot.input,
         created,
         load: loaded,

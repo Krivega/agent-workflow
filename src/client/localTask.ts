@@ -763,7 +763,15 @@ export async function readDispatchedLocalTask(
         }
         return {
           ...execution,
-          ...(await finishedTask(client, workflowId, execution.runId, execution.executionStatus)),
+          ...(await finishedTask(
+            client,
+            workflowId,
+            execution.runId,
+            execution.executionStatus,
+            action === 'result'
+              ? { root: registration.artifactRoot, initial: initial! }
+              : undefined,
+          )),
         };
       }
       return unknown;

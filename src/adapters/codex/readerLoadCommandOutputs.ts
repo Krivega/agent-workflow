@@ -1,3 +1,5 @@
+import { captureTurnUsage } from './taskTokenUsage.js';
+import type { TurnUsage } from '../../contracts/taskTokenUsage.js';
 import { supportedTaskClient } from '../../policy/readerExecution.js';
 import { lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -289,18 +291,8 @@ function correlate(rows: Row[], h: Header, turn: Record<string, unknown>) {
   };
 }
 
-/** Preserve the original RPC snapshot; only independently bound native tool returns supplement it. */
-export function captureReaderLoadCommandOutputs(
-  store: Store,
-  primary: Record<string, unknown>,
-  turn: Record<string, unknown>,
-  workspace: string,
-  profile: ReaderExecution['profile'],
-): ArtifactRef | null {
-  requireContract(Array.isArray(turn.items), code);
-  if (!turn.items.map(object).some(empty)) return null;
-  const h = header(primary, workspace, profile),
-    before = lstatSync(h.path);
+function turnPrefix(h: Header, turn: Record<string, unknown>) {
+  const before = lstatSync(h.path);
   requireContract(realpathSync(h.path) === h.path && before.isFile() && before.nlink === 1, code);
   const all = readPrivateFile(h.path),
     after = lstatSync(h.path);
@@ -322,7 +314,50 @@ export function captureReaderLoadCommandOutputs(
     }
   }
   requireContract(found && size <= all.length, code);
-  const prefix = all.subarray(0, size),
+  return all.subarray(0, size);
+}
+
+/** Measurement cannot authorize a read or prevent an otherwise confirmed turn. */
+export function captureReaderTurnUsage(
+  store: Store,
+  primary: Record<string, unknown>,
+  turn: Record<string, unknown>,
+  workspace: string,
+  profile: ReaderExecution['profile'],
+  commandOutputs: ArtifactRef | null,
+): TurnUsage {
+  const session = text(primary.id),
+    id = text(turn.id);
+  try {
+    const h = header(primary, workspace, profile);
+    const prefix =
+      commandOutputs === null
+        ? turnPrefix(h, turn)
+        : store.read(controlRef(object(JSON.parse(store.read(commandOutputs).toString())).prefix));
+    const rows = records(prefix);
+    scoped(rows, h, turn);
+    return captureTurnUsage(
+      rows.map((row) => row.record),
+      session,
+      id,
+    );
+  } catch {
+    return { session, turn: id, entries: [], complete: false };
+  }
+}
+
+/** Preserve the original RPC snapshot; only independently bound native tool returns supplement it. */
+export function captureReaderLoadCommandOutputs(
+  store: Store,
+  primary: Record<string, unknown>,
+  turn: Record<string, unknown>,
+  workspace: string,
+  profile: ReaderExecution['profile'],
+): ArtifactRef | null {
+  requireContract(Array.isArray(turn.items), code);
+  if (!turn.items.map(object).some(empty)) return null;
+  const h = header(primary, workspace, profile),
+    prefix = turnPrefix(h, turn),
     { bindings } = correlate(records(prefix), h, turn);
   return store.publish(
     Buffer.from(
