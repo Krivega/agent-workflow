@@ -4204,19 +4204,123 @@ describe('host preparation', () => {
     ).toEqual(row);
   });
 
-  it('keeps a prohibition when the owner fails during receipt publication', async () => {
+  it.each(['before', 'reserved', 'sent'] as const)(
+    'keeps a prohibition when the owner fails during receipt publication (%s)',
+    async (phase) => {
+      const test = await setup(false);
+      const { open, base, f } = test;
+      const { revoke } = open().registerPreparation();
+      let nonce = '';
+      if (phase !== 'before') {
+        await test.approve();
+        nonce = open().reserve();
+        if (phase === 'sent') open().send(nonce, () => true);
+      }
+      const backup = join(f.root, 'before-withdrawal');
+      cpSync(base.directory, backup, { recursive: true });
+      const publish = artifactFiles.publishFile;
+      const fail = vi
+        .spyOn(artifactFiles, 'publishFile')
+        .mockImplementation((path, bytes, mode) => {
+          if (path.includes('.agent-workflow-preparations')) throw Error('lost inventory');
+          publish(path, bytes, mode);
+        });
+      const request = f.agree(revoke, 'withdraw');
+      const receipt = open().accept(request);
+      expect(receipt).toMatchObject({
+        mayHaveSent: phase === 'sent' ? true : null,
+        independentHold: true,
+      });
+      expect(open().status(null)).toMatchObject({ hold: true, unknown: true, receipt });
+      fail.mockRestore();
+      renameSync(base.directory, join(f.root, 'withdrawn'));
+      renameSync(backup, base.directory);
+      const effect = vi.fn(() => true);
+      if (phase === 'before') {
+        await test.approve();
+        expect(() => open().reserve()).toThrow();
+      } else if (phase === 'sent') expect(() => open().beginEffect(nonce, effect)).toThrow();
+      else expect(() => open().send(nonce, effect)).toThrow();
+      expect(effect).not.toHaveBeenCalled();
+      expect(open().status(null)).toMatchObject({ hold: true, unknown: true });
+    },
+  );
+
+  it.each([false, true])(
+    'reports a sender-only prohibition and repairs only independent marks on exact acceptance (%s)',
+    async (disputed) => {
+      const test = await setup(false);
+      const { open, base, f, a } = test;
+      const { revoke } = open().registerPreparation();
+      await test.approve();
+      const nonce = open().reserve();
+      open().send(nonce, () => true);
+      const backup = join(f.root, 'before-withdrawal');
+      cpSync(base.directory, backup, { recursive: true });
+      const missing = join(
+        f.home,
+        'backend-assignments',
+        '.prepared-' + a.projectId,
+        'archive-' + a.taskId,
+      );
+      if (disputed) renameSync(missing, missing + '.lost');
+      const publish = artifactFiles.publishFile;
+      const fail = vi
+        .spyOn(artifactFiles, 'publishFile')
+        .mockImplementation((path, bytes, mode) => {
+          if (!path.startsWith(base.directory + '/')) throw Error('all independent writes failed');
+          publish(path, bytes, mode);
+        });
+      const request = f.agree(revoke, 'withdraw');
+      const receipt = open().accept(request);
+      expect(receipt).toMatchObject({
+        independentHold: false,
+        startNonce: nonce,
+        mayHaveSent: true,
+      });
+      fail.mockRestore();
+      const writes = vi.spyOn(artifactFiles, 'publishFile');
+      expect(open().status(null)).toMatchObject({ unknown: true, hold: true, receipt });
+      expect(open().status(null).message).toMatch(/восстановлен/);
+      expect(() => open().accept(f.agree(revoke, 'different'))).toThrow();
+      expect(writes).not.toHaveBeenCalled();
+      const repaired = open().accept(request);
+      expect(repaired).toEqual({ ...receipt, independentHold: true });
+      expect(open().accept(request)).toEqual(repaired);
+      if (disputed) expect(existsSync(missing)).toBe(false);
+      renameSync(base.directory, join(f.root, 'withdrawn'));
+      renameSync(backup, base.directory);
+      if (disputed) renameSync(missing + '.lost', missing);
+      expect(() => open().beginEffect(nonce, () => true)).toThrow();
+    },
+  );
+
+  it('publishes the locator only after reserving A externally and preserves independent B on interruption', async () => {
     const test = await setup(false);
-    const { revoke } = test.open().registerPreparation();
+    const { f, a, b, write, add, open } = test;
+    write({ schemaVersion: 3, newTasks: 'temporal', bindings: [a, b] });
+    const row = {
+      schemaVersion: 1 as const,
+      projectId: b.projectId,
+      taskId: b.taskId,
+      backend: 'legacy' as const,
+      cardName: 'two.md',
+      origin: digest('Independent B'),
+    };
+    reserveTaskBackendOnHost(f.workspace, row, { card: b.card });
+    add();
+    const pin = join(dirname(f.home), 'agent-workflow-preparations', a.projectId);
     const publish = artifactFiles.publishFile;
     vi.spyOn(artifactFiles, 'publishFile').mockImplementation((path, bytes, mode) => {
-      if (path.includes('.agent-workflow-preparations')) throw Error('lost inventory');
       publish(path, bytes, mode);
+      if (path === pin) throw Error('interrupted locator');
     });
-    const request = test.f.agree(revoke, 'withdraw');
-    const receipt = test.open().accept(request);
-    expect(receipt.mayHaveSent).toBeNull();
-    expect(test.open().accept(request)).toEqual(receipt);
-    expect(test.open().status(null)).toMatchObject({ hold: true, unknown: true, receipt });
+    expect(() => open().registerPreparation()).toThrow('interrupted locator');
+    expect(
+      requireTaskBackend(f.workspace, b.projectId, b.taskId, 'legacy', 'legacy', b.card),
+    ).toEqual(row);
+    await expect(priorReservation(test)()).rejects.toThrow('backend-prepared-conflict');
+    expect(() => open().registerPreparation()).toThrow();
   });
 
   it('refuses a future archive collision before publishing and before sending an already reserved task', async () => {

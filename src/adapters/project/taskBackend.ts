@@ -689,13 +689,8 @@ export function pinPreparedTask(
 ) {
   const directories = ownerDirectories(home, owner);
   const pin = locator(home, owner.projectId);
-  if (initial && !present(pin)) {
-    privateDirectory(dirname(pin));
-    syncDirectory(dirname(dirname(pin)));
-    protectedDirectory(dirname(pin));
-    publishFile(pin, locatorBytes(pin, owner.registrationDirectory));
-  }
-  requireContract(readLocator(pin) === owner.registrationDirectory, preparedUnknown);
+  if (!initial || present(pin))
+    requireContract(readLocator(pin) === owner.registrationDirectory, preparedUnknown);
   const bytes = Buffer.from(JSON.stringify({ owner, head }));
   for (const directory of directories) {
     safeParent(directory);
@@ -714,29 +709,59 @@ export function pinPreparedTask(
     syncDirectory(project);
     publishFile(join(directory, head), bytes, mode);
   }
+  // Every key, including the independent external group, is durable before
+  // historical readers can observe a locator that requires the project.
+  if (initial && !present(pin)) {
+    privateDirectory(dirname(pin));
+    syncDirectory(dirname(dirname(pin)));
+    protectedDirectory(dirname(pin));
+    publishFile(pin, locatorBytes(pin, owner.registrationDirectory));
+  }
 }
 
-// An uncertain withdrawal must never create another successor of a stale
-// snapshot. Mark surviving inventories independently, without rebuilding any.
-export function holdPreparedTask(home: string, owner: PreparedOwner, hash: string) {
+function exactSnapshot(path: string, owner: PreparedOwner, head: string) {
+  try {
+    return readPrivateFile(path).equals(Buffer.from(JSON.stringify({ owner, head })));
+  } catch {
+    // Even an unreadable snapshot must not prevent a separate prohibition.
+    return false;
+  }
+}
+
+// A prohibition can only remove permission. Visit every surviving key even if
+// another failed. Never fill gaps in the snapshot chain or recreate a directory.
+export function independentTaskHold(
+  home: string,
+  owner: PreparedOwner,
+  head: string,
+  detachedHash: string | null,
+  repair: boolean,
+) {
+  const hash = detachedHash ?? digest(head);
+  let confirmed = false;
   for (const directory of preparedDirectories(
-    [
-      external(owner.registrationDirectory),
-      join(home, 'backend-assignments'),
-      join(home, 'backend-preparations'),
-    ],
+    [external(owner.registrationDirectory), join(home, 'backend-assignments')],
     owner.projectId,
     owner.taskId,
     owner,
   )) {
     try {
       protectedDirectory(directory);
-      publishFile(join(directory, 'withdrawal-' + hash), Buffer.from(hash));
+      const snapshot = join(directory, head);
+      const marker = join(directory, 'withdrawal-' + hash);
+      const pinned = detachedHash === null && exactSnapshot(snapshot, owner, head);
+      if (!pinned) {
+        if (repair && !present(marker)) publishFile(marker, Buffer.from(hash));
+        requireContract(readPrivateFile(marker).toString() === hash, preparedUnknown);
+      }
+      syncDirectory(directory);
+      confirmed = true;
     } catch {
-      // The sender retains the prohibition. Missing or conflicting evidence
-      // already blocks a decision, and the other inventory can still be marked.
+      // Keep checking the other keys. The sender's prohibition stands even
+      // when no independent copy can be confirmed.
     }
   }
+  return confirmed;
 }
 
 // The sender also holds admission-lock. Local assignment writers need this

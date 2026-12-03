@@ -25,7 +25,7 @@ import { parseTaskHumanTarget } from '../policy/taskHuman.js';
 import {
   checkTaskPolicyExtension,
   checkPreparedTask,
-  holdPreparedTask,
+  independentTaskHold,
   pinPreparedTask,
   requireUnpreparedTask,
   taskBackendHome,
@@ -120,8 +120,8 @@ function history(directory: string) {
             : readPrivateFile(stop).toString() === names.at(-1),
           unknown,
         );
-      const detached = present(withdrawal);
-      if (detached) {
+      let detached: string | null = null;
+      if (present(withdrawal)) {
         const row = object(JSON.parse(readPrivateFile(withdrawal).toString()) as unknown);
         const receipt = row.receipt as Receipt;
         requireContract(
@@ -131,6 +131,7 @@ function history(directory: string) {
             row.hash === digest(JSON.stringify({ head: row.head, receipt })),
           unknown,
         );
+        detached = row.hash;
         state.receipt = receipt;
       }
       requireContract(state.receipt !== null || !present(timing), unknown);
@@ -266,7 +267,7 @@ export function hostStartAdmission(settings: {
         try {
           pin();
         } catch {
-          return;
+          independentTaskHold(evidence.policy.policy.home, ownerOf(evidence), name, null, true);
         }
       }
     });
@@ -291,16 +292,31 @@ export function hostStartAdmission(settings: {
       return true;
     }
   }
-  function reported(entry: ReturnType<typeof load>, disputed: boolean) {
+  function reported(entry: ReturnType<typeof load>, repair: boolean) {
+    const evidence = entry.state.preparation;
+    const independentHold =
+      evidence?.version === evidenceVersion
+        ? independentTaskHold(
+            evidence.policy.policy.home,
+            ownerOf(evidence),
+            entry.names.at(-1)!,
+            entry.detached,
+            repair,
+          )
+        : null;
+    const disputed = independentHold === false || uncertain(entry);
     const { state } = entry;
     const receipt = state.receipt!;
-    const timed = timedReceipt(timing, receipt);
-    if (!disputed) return timed;
+    const timed = { ...timedReceipt(timing, receipt), independentHold };
+    if (!disputed) return { receipt: timed, disputed };
     return {
-      ...timed,
-      mayHaveSent: state.mayHaveSent || receipt.mayHaveSent || null,
-      startNonce: receipt.startNonce ?? state.reservation?.startNonce ?? null,
-      admission: receipt.admission ?? state.reservation?.admission ?? null,
+      disputed,
+      receipt: {
+        ...timed,
+        mayHaveSent: state.mayHaveSent || receipt.mayHaveSent || null,
+        startNonce: receipt.startNonce ?? state.reservation?.startNonce ?? null,
+        admission: receipt.admission ?? state.reservation?.admission ?? null,
+      },
     };
   }
   function current(state: State) {
@@ -485,7 +501,7 @@ export function hostStartAdmission(settings: {
         const { names, state } = entry;
         if (state.receipt !== null) {
           requireContract(same(state.receipt.source, request), conflict);
-          return reported(entry, uncertain(entry));
+          return reported(entry, true).receipt;
         }
         const observed = current(state);
         requireContract(request.transcript === transcript, conflict);
@@ -519,7 +535,13 @@ export function hostStartAdmission(settings: {
           // measurement bound to it even if a later restore recovers a nonce.
           const detached = { ...receipt, mayHaveSent: state.mayHaveSent || null };
           const hash = journal.prohibit(names.at(-1)!, detached);
-          holdPreparedTask(evidence.policy.policy.home, ownerOf(evidence), hash);
+          independentTaskHold(
+            evidence.policy.policy.home,
+            ownerOf(evidence),
+            names.at(-1)!,
+            hash,
+            true,
+          );
         } else append(names, { ...state, receipt });
         const accepted = load(true);
         const stored = accepted.state.receipt!;
@@ -544,7 +566,7 @@ export function hostStartAdmission(settings: {
         } catch {
           // The receipt is already durable. Do not retry or invent a timestamp.
         }
-        return reported(accepted, uncertain(accepted));
+        return reported(accepted, false).receipt;
       });
     },
     status(waitedMs: number | null) {
@@ -552,8 +574,10 @@ export function hostStartAdmission(settings: {
         return locked(() => {
           const entry = load(true);
           const { state } = entry;
-          const disputed = uncertain(entry);
-          const receipt = state.receipt === null ? null : reported(entry, disputed);
+          const { receipt, disputed } =
+            state.receipt === null
+              ? { receipt: null, disputed: uncertain(entry) }
+              : reported(entry, false);
           if (disputed) {
             const startNonce = receipt?.startNonce ?? state.reservation?.startNonce ?? null;
             const pending =
@@ -568,7 +592,9 @@ export function hostStartAdmission(settings: {
               startNonce,
               message:
                 revocationMessage(receipt, waitedMs, pending) +
-                ' Записи назначения расходятся. Сохраните запрет и сверьте первичные сведения.',
+                (receipt?.independentHold === false
+                  ? ' Независимая отметка запрета не подтверждена. При восстановлении отправителя запрет можно потерять. Удерживайте писателей и повторите приём того же отзыва.'
+                  : ' Записи назначения расходятся. Сохраните запрет и сверьте первичные сведения.'),
             };
           }
           const unsupported = !supported(state);
