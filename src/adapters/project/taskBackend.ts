@@ -200,6 +200,22 @@ export function privateBackendFileOwner(path: string, stat: { uid: number; mode:
   }
 }
 
+function preparationWitness(home: string) {
+  return join(dirname(home), 'agent-workflow-preparations');
+}
+function backendEvidence(home: string) {
+  return [
+    join(home, 'backend-assignments'),
+    join(home, 'backend-bindings'),
+    join(home, 'backend-registrations'),
+    join(home, 'backend-preparations'),
+    preparationWitness(home),
+  ];
+}
+function present(path: string) {
+  return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+}
+
 function readBackendPolicy(
   workspaceRequired: boolean,
   home: string | null,
@@ -213,10 +229,7 @@ function readBackendPolicy(
   const metadata = lstatSync(path, { throwIfNoEntry: false });
   if (metadata === undefined) {
     requireContract(
-      !workspaceRequired &&
-        !commonRequired &&
-        !existsSync(join(home, 'backend-assignments')) &&
-        !existsSync(join(home, 'backend-preparations')),
+      !workspaceRequired && !commonRequired && !backendEvidence(home).some(present),
       'backend-policy-required',
     );
     return null;
@@ -513,6 +526,7 @@ export function prepareBackendInventory(home: string, directory: string) {
 // references to every immutable sender snapshot. Either surviving copy excludes
 // a competing writer. Only the complete pair can authorize the new protocol.
 type PreparedOwner = {
+  registrationDirectory: string;
   projectId: string;
   taskId: string;
   cardName: string;
@@ -526,7 +540,7 @@ const preparedUnknown = 'backend-prepared-unknown';
 // ends in ".run". Readers can check their own keys without opening unrelated
 // preparations or seeing their private sender evidence.
 function preparedDirectories(
-  home: string,
+  parents: string[],
   projectId: string,
   taskId: string,
   row?: { cardName: string; origin: string },
@@ -539,9 +553,73 @@ function preparedDirectories(
       'card-' + digest(row.cardName.normalize('NFC').toUpperCase()),
       'origin-' + digest(row.origin),
     );
-  return ['backend-preparations', 'backend-assignments'].flatMap((parent) =>
-    keys.map((key) => join(home, parent, project, key)),
+  return parents.flatMap((parent) => keys.map((key) => join(parent, project, key)));
+}
+
+function locator(home: string, projectId: string) {
+  return join(preparationWitness(home), identifier(projectId).toLowerCase());
+}
+
+function external(directory: string) {
+  return join(directory, '.agent-workflow-preparations');
+}
+
+function protectedDirectory(path: string) {
+  const stat = lstatSync(path);
+  requireContract(
+    realpathSync(path) === path &&
+      stat.isDirectory() &&
+      stat.uid === process.geteuid?.() &&
+      (stat.mode & 0o022) === 0,
+    preparedUnknown,
   );
+}
+
+function locatorBytes(path: string, directory: string) {
+  return Buffer.from(
+    JSON.stringify({ directory, hash: digest(JSON.stringify([path, directory])) }),
+  );
+}
+
+function readLocator(path: string) {
+  const bytes = readPrivateFile(path);
+  const { directory } = object(JSON.parse(bytes.toString()) as unknown);
+  requireContract(
+    typeof directory === 'string' &&
+      isAbsolute(directory) &&
+      resolve(directory) === directory &&
+      bytes.equals(locatorBytes(path, directory)) &&
+      lstatSync(path).nlink === 1,
+    preparedUnknown,
+  );
+  return directory;
+}
+
+// Derive the location from the host policy, never from a submitted route.
+// Any surviving binding in the same project suffices after a Git rollback.
+// No registration contents are needed to read historical assignments.
+function exclusionRoots(home: string, projectId: string) {
+  const roots = new Set([join(home, 'backend-assignments'), join(home, 'backend-preparations')]);
+  const pin = locator(home, projectId);
+  if (present(pin)) {
+    const retained = external(readLocator(pin));
+    // A retained pointer requires its inventory. Losing that directory and
+    // restoring an older backend home cannot turn a prohibition into absence.
+    requireContract(
+      present(join(retained, '.prepared-' + projectId.toLowerCase())),
+      preparedConflict,
+    );
+    roots.add(retained);
+  }
+  const path = join(home, 'backend-policy.json');
+  if (present(path)) {
+    const policy = parseTaskBackendPolicy(home, readPrivateFile(path));
+    for (const binding of policy.bindings ?? []) {
+      if (binding.projectId.toLowerCase() === projectId.toLowerCase())
+        roots.add(external(dirname(binding.registration.path)));
+    }
+  }
+  return [...roots];
 }
 
 export function requireUnpreparedTask(
@@ -550,13 +628,28 @@ export function requireUnpreparedTask(
   taskId: string,
   row?: { cardName: string; origin: string },
 ) {
-  for (const directory of preparedDirectories(home, projectId, taskId, row)) {
+  for (const directory of preparedDirectories(
+    exclusionRoots(home, projectId),
+    projectId,
+    taskId,
+    row,
+  )) {
     safeParent(dirname(directory));
-    requireContract(
-      lstatSync(directory, { throwIfNoEntry: false }) === undefined,
-      preparedConflict,
-    );
+    requireContract(!present(directory), preparedConflict);
   }
+}
+
+function ownerDirectories(home: string, owner: PreparedOwner) {
+  const directory = owner.registrationDirectory;
+  const common = dirname(home);
+  requireContract(directory !== common && !directory.startsWith(common + sep), preparedUnknown);
+  protectedDirectory(directory);
+  return preparedDirectories(
+    [external(directory), join(home, 'backend-assignments')],
+    owner.projectId,
+    owner.taskId,
+    owner,
+  );
 }
 
 export function checkPreparedTask(home: string, owner: PreparedOwner, heads: string[]) {
@@ -567,9 +660,16 @@ export function checkPreparedTask(home: string, owner: PreparedOwner, heads: str
     safeParent(dirname(path));
     requireContract(lstatSync(path, { throwIfNoEntry: false }) === undefined, preparedConflict);
   }
+  requireContract(
+    readLocator(locator(home, owner.projectId)) === owner.registrationDirectory,
+    preparedUnknown,
+  );
+  protectedDirectory(preparationWitness(home));
   const expected = [...heads].sort();
-  for (const directory of preparedDirectories(home, owner.projectId, owner.taskId, owner)) {
+  for (const directory of ownerDirectories(home, owner)) {
     requireContract(same(inventoryEntries(directory).sort(), expected), preparedUnknown);
+    for (const path of [directory, dirname(directory), dirname(dirname(directory))])
+      protectedDirectory(path);
     for (const name of heads) {
       const path = join(directory, name);
       const bytes = Buffer.from(JSON.stringify({ owner, head: name }));
@@ -587,20 +687,55 @@ export function pinPreparedTask(
   head: string,
   initial: boolean,
 ) {
+  const directories = ownerDirectories(home, owner);
+  const pin = locator(home, owner.projectId);
+  if (initial && !present(pin)) {
+    privateDirectory(dirname(pin));
+    syncDirectory(dirname(dirname(pin)));
+    protectedDirectory(dirname(pin));
+    publishFile(pin, locatorBytes(pin, owner.registrationDirectory));
+  }
+  requireContract(readLocator(pin) === owner.registrationDirectory, preparedUnknown);
   const bytes = Buffer.from(JSON.stringify({ owner, head }));
-  for (const directory of preparedDirectories(home, owner.projectId, owner.taskId, owner)) {
+  for (const directory of directories) {
     safeParent(directory);
     const project = dirname(directory),
       parent = dirname(project);
     if (initial) {
       prepareBackendInventory(home, parent);
+      protectedDirectory(parent);
       prepareBackendInventory(home, project);
-      syncDirectory(home);
+      protectedDirectory(project);
+      syncDirectory(dirname(parent));
       syncDirectory(parent);
     } else requireContract(lstatSync(directory).isDirectory(), preparedUnknown);
     const mode = prepareBackendInventory(home, directory);
+    protectedDirectory(directory);
     syncDirectory(project);
     publishFile(join(directory, head), bytes, mode);
+  }
+}
+
+// An uncertain withdrawal must never create another successor of a stale
+// snapshot. Mark surviving inventories independently, without rebuilding any.
+export function holdPreparedTask(home: string, owner: PreparedOwner, hash: string) {
+  for (const directory of preparedDirectories(
+    [
+      external(owner.registrationDirectory),
+      join(home, 'backend-assignments'),
+      join(home, 'backend-preparations'),
+    ],
+    owner.projectId,
+    owner.taskId,
+    owner,
+  )) {
+    try {
+      protectedDirectory(directory);
+      publishFile(join(directory, 'withdrawal-' + hash), Buffer.from(hash));
+    } catch {
+      // The sender retains the prohibition. Missing or conflicting evidence
+      // already blocks a decision, and the other inventory can still be marked.
+    }
   }
 }
 
@@ -1032,10 +1167,9 @@ export function taskBackendGuard(workspace: string, required = false) {
       : [
           join(dirname(location), 'agent-workflow-backend.json'),
           join(location, 'backend-policy.json'),
-          join(location, 'backend-assignments'),
-          join(location, 'backend-preparations'),
+          ...backendEvidence(location),
         ]),
-  ].some((path) => lstatSync(path, { throwIfNoEntry: false }) !== undefined);
+  ].some(present);
   function assert() {
     const current = lstatSync(root, { bigint: true });
     requireContract(

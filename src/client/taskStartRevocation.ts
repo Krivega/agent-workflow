@@ -27,7 +27,7 @@ export function revocationMessage(
   receipt: {
     acceptedAtMs: number | null;
     delayMs: number | null;
-    mayHaveSent: boolean;
+    mayHaveSent: boolean | null;
     startNonce: string | null;
   } | null,
   waitedMs: number | null,
@@ -44,8 +44,13 @@ export function revocationMessage(
           : 'неизвестна, нет сопоставимых отметок времени сообщения и приёма';
   if (receipt === null)
     return `Приём отзыва хостом не подтверждён. Длительность ожидания ${delay}. ${pendingAction}`;
-  const action = receipt.mayHaveSent
-    ? `Хост запретил новые действия. Сверьте исход отправки ${receipt.startNonce} без повтора и передайте запрет исполнителям. Остановка не подтверждена.`
-    : 'Запуск запрещён. Отправка не допущена.';
+  const action =
+    receipt.mayHaveSent === null
+      ? 'Хост запретил новые действия. Неизвестно, была ли допущена отправка. Сверьте исход без повтора' +
+        (receipt.startNonce === null ? '' : ' по номеру ' + receipt.startNonce) +
+        '. Передайте запрет исполнителям. Остановка не подтверждена.'
+      : receipt.mayHaveSent
+        ? `Хост запретил новые действия. Сверьте исход отправки ${receipt.startNonce} без повтора и передайте запрет исполнителям. Остановка не подтверждена.`
+        : 'Запуск запрещён. Отправка не допущена.';
   return `Хост принял отзыв. Задержка до приёма ${delay}. ${action}`;
 }

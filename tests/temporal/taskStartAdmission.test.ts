@@ -22,6 +22,8 @@ import * as https from 'node:https';
 import { TLSSocket } from 'node:tls';
 import {
   appendFileSync,
+  cpSync,
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -1903,7 +1905,6 @@ async function templatedStartFixture(
   );
   const policyPath = join(f.home, 'backend-policy.json');
   // Existing v2 policy fixtures are created with the process umask.
-  const { chmodSync } = await import('node:fs');
   chmodSync(policyPath, 0o600);
   if (publishCatalog)
     publishTaskTemplateCatalog(config.registration, config.registration.taskTemplates);
@@ -3879,7 +3880,12 @@ describe('host preparation', () => {
       open().registerPreparation();
       await test.approve();
       const nonce = open().reserve();
-      const witness = join(f.home, parent, '.prepared-' + a.projectId);
+      const witness = join(
+        parent === 'backend-preparations'
+          ? join(f.root, '.agent-workflow-preparations')
+          : join(f.home, parent),
+        '.prepared-' + a.projectId,
+      );
       const send = vi.fn(() => true);
       renameSync(witness, witness + '.lost');
       expect(open().status(null)).toMatchObject({ hold: true, unknown: true });
@@ -3907,7 +3913,7 @@ describe('host preparation', () => {
     const { revoke } = open().registerPreparation();
     await test.approve();
     const project = '.prepared-' + a.projectId;
-    const missing = join(f.home, 'backend-preparations', project);
+    const missing = join(f.root, '.agent-workflow-preparations', project);
     const publish = artifactFiles.publishFile;
     const fail = vi.spyOn(artifactFiles, 'publishFile').mockImplementation((path, bytes, mode) => {
       if (path.includes(join('backend-assignments', project))) throw Error('torn reserve');
@@ -3933,8 +3939,8 @@ describe('host preparation', () => {
     await test.approve();
     const nonce = open().reserve();
     const keys = join(
-      f.home,
-      'backend-preparations',
+      f.root,
+      '.agent-workflow-preparations',
       '.prepared-' + a.projectId,
       'archive-' + a.taskId,
     );
@@ -4037,6 +4043,180 @@ describe('host preparation', () => {
     );
     expect(() => open().send(nonce, () => true)).toThrow();
     expect(retained()).toEqual(row);
+  });
+
+  it.each([false, true])(
+    'accepts a prohibition without forking a rolled back sender (retain reserve %s)',
+    async (retained) => {
+      const test = await setup(false);
+      const { open, base, f } = test;
+      const { revoke } = open().registerPreparation();
+      const directory = historyDirectory(base.directory);
+      const initial = readFileSync(directory + '.head');
+      await test.approve();
+      const nonce = open().reserve();
+      const reserve = readFileSync(directory + '.head');
+      open().send(nonce, () => true);
+      const sent = readFileSync(directory + '.head');
+      const names = readdirSync(directory).sort();
+      const lost = names.slice(retained ? 2 : 1);
+      for (const name of lost) renameSync(join(directory, name), join(f.root, name));
+      writeFileSync(directory + '.head', retained ? reserve : initial);
+      const request = f.agree(revoke, 'withdraw');
+      const gate = hostStartAdmission({ ...base, sourceTimeMs: () => 1000 });
+      vi.spyOn(Date, 'now').mockReturnValue(1250);
+      const receipt = gate.accept(request);
+      expect(receipt).toMatchObject({
+        mayHaveSent: null,
+        startNonce: retained ? nonce : null,
+        delayMs: 250,
+      });
+      expect(open().accept(request)).toEqual(receipt);
+      expect(open().status(null)).toMatchObject({
+        unknown: true,
+        hold: true,
+        receipt,
+        mayHaveSent: null,
+        startNonce: retained ? nonce : null,
+      });
+      expect(open().status(null).message).toContain('250 мс');
+      expect(open().status(null).message).not.toContain('Отправка не допущена');
+      expect(readdirSync(directory)).toHaveLength(retained ? 2 : 1);
+      for (const name of lost) renameSync(join(f.root, name), join(directory, name));
+      writeFileSync(directory + '.head', sent);
+      expect(open().status(null)).toMatchObject({
+        hold: true,
+        mayHaveSent: true,
+        startNonce: nonce,
+        receipt: { delayMs: 250 },
+      });
+      expect(open().accept(request)).toMatchObject({
+        mayHaveSent: true,
+        startNonce: nonce,
+        delayMs: 250,
+      });
+      expect(() => open().beginEffect(nonce, () => true)).toThrow();
+      expect(() => open().send(nonce, () => true)).toThrow();
+    },
+  );
+
+  it('retains a known possible send on inventory loss and qualifies a previous negative receipt', async () => {
+    for (const sent of [true, false]) {
+      const { open, f, approve } = await setup(false);
+      const { revoke } = open().registerPreparation();
+      await approve();
+      const nonce = open().reserve();
+      if (sent) open().send(nonce, () => true);
+      const request = f.agree(revoke, 'withdraw');
+      if (!sent) expect(open().accept(request).mayHaveSent).toBe(false);
+      renameSync(join(f.home, 'backend-assignments'), join(f.root, 'missing'));
+      if (sent)
+        expect(open().status(null)).toMatchObject({
+          unknown: true,
+          startNonce: nonce,
+          mayHaveSent: true,
+        });
+      const receipt = open().accept(request);
+      expect(receipt).toMatchObject({ startNonce: nonce, mayHaveSent: sent ? true : null });
+      expect(open().accept(request)).toEqual(receipt);
+      expect(open().status(null)).toMatchObject({ unknown: true, hold: true, receipt });
+      expect(open().status(null).message).toContain(nonce);
+      expect(open().status(null).message).not.toContain('Отправка не допущена');
+    }
+  });
+
+  it.each([false, true])(
+    'keeps the local assignment closed after restoring Git state (whole common directory %s)',
+    async (whole) => {
+      const test = await setup(false);
+      const { open, f, a } = test;
+      const before = join(f.root, 'before');
+      const restored = whole ? dirname(f.home) : f.home;
+      cpSync(restored, before, { recursive: true });
+      const { revoke } = open().registerPreparation();
+      await test.approve();
+      open().reserve();
+      open().accept(f.agree(revoke, 'withdraw'));
+      renameSync(restored, join(f.root, 'lost'));
+      renameSync(before, restored);
+      await expect(priorReservation(test)()).rejects.toThrow('backend-prepared-conflict');
+      for (const patch of [
+        { taskId: 'ONE.run' },
+        { cardName: 'ONE.MD' },
+        { origin: digest(readFileSync(join(f.workspace, a.card))) },
+      ])
+        expect(() =>
+          reserveTaskBackendOnHost(f.workspace, {
+            schemaVersion: 1,
+            projectId: a.projectId,
+            taskId: 'other',
+            backend: 'legacy',
+            cardName: 'other.md',
+            origin: digest('other'),
+            ...patch,
+          }),
+        ).toThrow('backend-prepared-conflict');
+    },
+  );
+
+  it('requires the external inventory named by a surviving locator even after loss of local keys', async () => {
+    const test = await setup(false);
+    test.open().registerPreparation();
+    renameSync(
+      join(test.f.root, '.agent-workflow-preparations'),
+      join(test.f.root, 'external-lost'),
+    );
+    renameSync(join(test.f.home, 'backend-assignments'), join(test.f.root, 'local-lost'));
+    await expect(priorReservation(test)()).rejects.toThrow('backend-prepared-conflict');
+  });
+
+  it('rejects an unprotected registration directory and a damaged Git locator', async () => {
+    const first = await setup(false);
+    const path = dirname(first.a.registration.path);
+    const mode = lstatSync(path).mode;
+    chmodSync(path, 0o777);
+    try {
+      expect(() => first.open().registerPreparation()).toThrow('backend-prepared-unknown');
+    } finally {
+      chmodSync(path, mode);
+    }
+    const test = await setup(false);
+    test.open().registerPreparation();
+    const pin = join(dirname(test.f.home), 'agent-workflow-preparations', test.a.projectId);
+    writeFileSync(pin, JSON.stringify({ directory: test.f.root, hash: 'changed' }));
+    expect(() => test.open().preview()).toThrow('backend-prepared-unknown');
+    await expect(priorReservation(test)()).rejects.toThrow('backend-prepared-unknown');
+  });
+
+  it('keeps an independent assignment readable without opening its registration', async () => {
+    const test = await setup(false);
+    const row = await priorReservation(test)();
+    unlinkSync(test.a.registration.path);
+    expect(
+      requireTaskBackend(
+        test.f.workspace,
+        test.a.projectId,
+        test.a.taskId,
+        'temporal',
+        'sdk',
+        test.a.card,
+      ),
+    ).toEqual(row);
+  });
+
+  it('keeps a prohibition when the owner fails during receipt publication', async () => {
+    const test = await setup(false);
+    const { revoke } = test.open().registerPreparation();
+    const publish = artifactFiles.publishFile;
+    vi.spyOn(artifactFiles, 'publishFile').mockImplementation((path, bytes, mode) => {
+      if (path.includes('.agent-workflow-preparations')) throw Error('lost inventory');
+      publish(path, bytes, mode);
+    });
+    const request = test.f.agree(revoke, 'withdraw');
+    const receipt = test.open().accept(request);
+    expect(receipt.mayHaveSent).toBeNull();
+    expect(test.open().accept(request)).toEqual(receipt);
+    expect(test.open().status(null)).toMatchObject({ hold: true, unknown: true, receipt });
   });
 
   it('refuses a future archive collision before publishing and before sending an already reserved task', async () => {

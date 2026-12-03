@@ -288,6 +288,26 @@ describe('immutable task backend assignment', () => {
     renameSync(f.path, join(dirname(f.path), 'wrong.json'));
     expect(list).toThrow('backend-assignment-location');
   });
+  it.each([
+    'backend-registrations',
+    '../agent-workflow-preparations',
+    'backend-assignments',
+    'backend-preparations',
+  ])('requires policy even if only %s survives as a broken link', (name) => {
+    const f = fixture();
+    mkdirSync(f.home);
+    const path = join(f.home, name);
+    symlinkSync('missing', path);
+    const guard = taskBackendGuard(f.root);
+    expect(() => taskBackendPolicy(f.root)).toThrow('backend-policy-required');
+    expect(() => requireLegacyCardBackend(f.root, 'project', f.card)).toThrow(
+      'backend-policy-required',
+    );
+    expect(() => refuseUnroutedBackendConsumer(f.root)).toThrow('backend-policy-required');
+    expect(() => guard.assert()).toThrow('backend-policy-required');
+    unlinkSync(path);
+    expect(() => guard.assert()).toThrow('backend-policy-required');
+  });
   it('requires an activation declaration and retains either declaration after losing the ledger', () => {
     const f = fixture();
     mkdirSync(f.home);

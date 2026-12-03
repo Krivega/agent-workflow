@@ -19,12 +19,13 @@ import {
   type StartScope,
 } from '../client/taskStartRevocation.js';
 import type { ArtifactRef } from '../contracts/preparation.js';
-import { identifier, object, requireContract } from '../contracts/project.js';
+import { identifier, object, requireContract, text } from '../contracts/project.js';
 import { controlRef } from '../policy/readerControl.js';
 import { parseTaskHumanTarget } from '../policy/taskHuman.js';
 import {
   checkTaskPolicyExtension,
   checkPreparedTask,
+  holdPreparedTask,
   pinPreparedTask,
   requireUnpreparedTask,
   taskBackendHome,
@@ -51,7 +52,7 @@ type Receipt = {
   identity: Journal['identity'];
   admission: ArtifactRef | null;
   startNonce: string | null;
-  mayHaveSent: boolean;
+  mayHaveSent: boolean | null;
 };
 type Checked = ReturnType<typeof inspectHostPreparation>;
 // Previous snapshots lacked the assignment owner's durable exclusion. They
@@ -87,6 +88,7 @@ function history(directory: string) {
   const next = head + '.next';
   const timing = directory + '.time';
   const stop = directory + '.stop';
+  const withdrawal = directory + '.withdrawal';
   // A surviving side file is evidence even if it is unreadable or a broken link.
   const present = (path: string) => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
   function read() {
@@ -110,7 +112,7 @@ function history(directory: string) {
       // A successful observation can advance the policy between start decisions.
       // Each verified name commits to the exact predecessor, including its hash.
       const state = latest as State;
-      requireContract(!present(next) && (state.receipt !== null || !present(timing)), unknown);
+      requireContract(!present(next), unknown);
       if (state.preparation?.version === evidenceVersion)
         requireContract(
           state.receipt === null
@@ -118,7 +120,21 @@ function history(directory: string) {
             : readPrivateFile(stop).toString() === names.at(-1),
           unknown,
         );
-      return { names, state };
+      const detached = present(withdrawal);
+      if (detached) {
+        const row = object(JSON.parse(readPrivateFile(withdrawal).toString()) as unknown);
+        const receipt = row.receipt as Receipt;
+        requireContract(
+          state.receipt === null &&
+            names.includes(text(row.head)) &&
+            same(receipt.binding, state.binding) &&
+            row.hash === digest(JSON.stringify({ head: row.head, receipt })),
+          unknown,
+        );
+        state.receipt = receipt;
+      }
+      requireContract(state.receipt !== null || !present(timing), unknown);
+      return { names, state, detached };
     } catch (cause) {
       throw new Error(unknown, { cause });
     }
@@ -137,7 +153,12 @@ function history(directory: string) {
     syncDirectory(dirname(head));
     return name;
   }
-  return { read, append, timing, exists: () => hasHostPreparation(directory) };
+  function prohibit(head: string, receipt: Receipt) {
+    const hash = digest(JSON.stringify({ head, receipt }));
+    publishFile(withdrawal, Buffer.from(JSON.stringify({ head, receipt, hash })));
+    return hash;
+  }
+  return { read, append, prohibit, timing, exists: () => hasHostPreparation(directory) };
 }
 
 // The prohibition must survive an interrupted time measurement. Sample the
@@ -212,6 +233,7 @@ export function hostStartAdmission(settings: {
   function ownerOf(evidence: Evidence) {
     const { binding: task } = evidence.policy.scope;
     return {
+      registrationDirectory: dirname(task.registration.path),
       projectId: task.projectId,
       taskId: task.taskId,
       cardName: basename(task.card),
@@ -257,6 +279,29 @@ export function hostStartAdmission(settings: {
     requireContract(same(state.binding, binding) && state.transcript === transcript, conflict);
     if (!accepting && state.receipt === null) checkOwner(entry.names, state);
     return entry;
+  }
+  // A surviving positive decision is evidence. Absence on just one side
+  // cannot prove a negative, even for a previously issued receipt.
+  function uncertain(entry: ReturnType<typeof load>) {
+    if (entry.detached) return true;
+    try {
+      checkOwner(entry.names, entry.state);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+  function reported(entry: ReturnType<typeof load>, disputed: boolean) {
+    const { state } = entry;
+    const receipt = state.receipt!;
+    const timed = timedReceipt(timing, receipt);
+    if (!disputed) return timed;
+    return {
+      ...timed,
+      mayHaveSent: state.mayHaveSent || receipt.mayHaveSent || null,
+      startNonce: receipt.startNonce ?? state.reservation?.startNonce ?? null,
+      admission: receipt.admission ?? state.reservation?.admission ?? null,
+    };
   }
   function current(state: State) {
     const observed = source.read(transcript);
@@ -436,10 +481,11 @@ export function hostStartAdmission(settings: {
     },
     accept(request: NativeTaskPrimarySource) {
       return locked(() => {
-        const { names, state } = load(true);
+        const entry = load(true);
+        const { names, state } = entry;
         if (state.receipt !== null) {
           requireContract(same(state.receipt.source, request), conflict);
-          return timedReceipt(timing, state.receipt);
+          return reported(entry, uncertain(entry));
         }
         const observed = current(state);
         requireContract(request.transcript === transcript, conflict);
@@ -466,7 +512,17 @@ export function hostStartAdmission(settings: {
           startNonce: state.reservation?.startNonce ?? null,
           mayHaveSent: state.mayHaveSent,
         };
-        append(names, { ...state, receipt });
+        const evidence = state.preparation;
+        if (evidence?.version === evidenceVersion && uncertain(entry)) {
+          // Do not fork the owner's chain from a possibly rolled-back head.
+          // This independent receipt can only prohibit. Keep the original
+          // measurement bound to it even if a later restore recovers a nonce.
+          const detached = { ...receipt, mayHaveSent: state.mayHaveSent || null };
+          const hash = journal.prohibit(names.at(-1)!, detached);
+          holdPreparedTask(evidence.policy.policy.home, ownerOf(evidence), hash);
+        } else append(names, { ...state, receipt });
+        const accepted = load(true);
+        const stored = accepted.state.receipt!;
         try {
           const acceptedAtMs = Date.now();
           const created = object(selected.internal_chat_message_metadata_passthrough).create_time;
@@ -483,34 +539,37 @@ export function hostStartAdmission(settings: {
             sentAt <= acceptedAtMs
               ? acceptedAtMs - sentAt
               : null;
-          const hash = digest(JSON.stringify({ receipt, acceptedAtMs, delayMs }));
+          const hash = digest(JSON.stringify({ receipt: stored, acceptedAtMs, delayMs }));
           publishFile(timing, Buffer.from(JSON.stringify({ acceptedAtMs, delayMs, hash })));
         } catch {
           // The receipt is already durable. Do not retry or invent a timestamp.
         }
-        return timedReceipt(timing, structuredClone(receipt));
+        return reported(accepted, uncertain(accepted));
       });
     },
     status(waitedMs: number | null) {
       try {
         return locked(() => {
-          const { names, state } = load();
-          const receipt = state.receipt === null ? null : timedReceipt(timing, state.receipt);
-          if (receipt !== null) {
-            try {
-              checkOwner(names, state);
-            } catch {
-              return {
-                unknown: true,
-                receipt,
-                hold: true,
-                mayHaveSent: receipt.mayHaveSent,
-                startNonce: receipt.startNonce,
-                message:
-                  revocationMessage(receipt, waitedMs) +
-                  ' Записи назначения расходятся. Сохраните запрет и сверьте первичные сведения.',
-              };
-            }
+          const entry = load(true);
+          const { state } = entry;
+          const disputed = uncertain(entry);
+          const receipt = state.receipt === null ? null : reported(entry, disputed);
+          if (disputed) {
+            const startNonce = receipt?.startNonce ?? state.reservation?.startNonce ?? null;
+            const pending =
+              'Сверьте исход без повтора' +
+              (startNonce === null ? '' : ' по номеру ' + startNonce) +
+              '.';
+            return {
+              unknown: true,
+              receipt,
+              hold: true,
+              mayHaveSent: receipt?.mayHaveSent ?? (state.mayHaveSent || null),
+              startNonce,
+              message:
+                revocationMessage(receipt, waitedMs, pending) +
+                ' Записи назначения расходятся. Сохраните запрет и сверьте первичные сведения.',
+            };
           }
           const unsupported = !supported(state);
           const obsolete =
