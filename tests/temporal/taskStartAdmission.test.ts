@@ -101,7 +101,7 @@ import {
 } from '../../src/client/localTask.js';
 import { readPreparedLocalTask } from '../../src/client/localTaskRead.js';
 import * as dispatchClient from '../../src/client/taskDispatch.js';
-import { createTaskDispatchService } from '../../src/worker/taskDispatch.js';
+import { createTaskDispatchService, hostStartAdmission } from '../../src/worker/taskDispatch.js';
 import { parseTaskTemplateCatalog } from '../../src/policy/taskTemplates.js';
 import { declareBackendFixture, pinBackendFixture } from '../backendPolicyFixture.js';
 import { preparedTaskCliFixture } from './preparedTaskCliFixture.js';
@@ -3243,4 +3243,338 @@ it('preserves registered definition files and rejects untrusted derived command 
   });
   expect(() => parse({ definitionFiles: ['../outside'] })).toThrow('invalid-relative-path');
   expect(() => parse({ packageScript: 'other' })).toThrow('unexpected-fields');
+});
+
+describe('host revocation', () => {
+  async function setup(template = false) {
+    const f = await preparedStartFixture(
+      template ? card + '\n```task-template\n{"template":{"name":"api","version":1}}\n```\n' : card,
+    );
+    const directory = join(f.root, 'dispatch');
+    const source = nativeTaskSource(f.store, {
+      sessionsRoot: dirname(f.transcript),
+      chatWorkspace: f.workspace,
+      threadId: f.threadId,
+      owner: f.config.registration.owner,
+    });
+    const scope = {
+      target: f.admitted.admission.target,
+      preparationId: 'prep-A',
+      consentId: 'consent-A',
+      summaryRevision: 2,
+      summary: f.store.publish(Buffer.from(template ? 'template' : 'ordinary')),
+    };
+    const authorize = vi.fn(() => f.input.startAdmission);
+    const settings = {
+      directory,
+      source,
+      transcript: f.transcript,
+      scope,
+      authorize,
+    };
+    const open = (options: Partial<typeof settings> = {}) =>
+      hostStartAdmission({ ...settings, ...options });
+    function message(body: string, provenance = 'user') {
+      const lines = readFileSync(f.transcript, 'utf8').trimEnd().split('\n').length;
+      const turnId = 'turn-' + lines;
+      const row = (type: string, payload: unknown) => JSON.stringify({ type, payload }) + '\n';
+      const user = row('response_item', {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text: body }],
+        internal_chat_message_metadata_passthrough: {
+          turn_id: turnId,
+          create_time: 1,
+          content_item_kinds: ['user.text'],
+          content_item_metadata: [{ provenance: { type: provenance } }],
+        },
+      });
+      appendFileSync(
+        f.transcript,
+        [
+          row('event_msg', { type: 'task_started', turn_id: turnId }),
+          row('turn_context', { turn_id: turnId, cwd: f.workspace }),
+          user,
+          row('event_msg', {
+            type: 'item_completed',
+            thread_id: f.threadId,
+            turn_id: turnId,
+            item: {
+              type: 'UserMessage',
+              content: [{ type: 'text', text: body, text_elements: [] }],
+            },
+          }),
+        ].join(''),
+      );
+      return { transcript: f.transcript, turnId, user: { line: lines + 3, sha256: digest(user) } };
+    }
+    return { f, settings, open, message };
+  }
+
+  it.each([false, true])(
+    'blocks before and after reservation, including interrupted consent (template %s)',
+    async (template) => {
+      const { open, settings, message } = await setup(template);
+      const a = open(),
+        preview = a.registerPreparation();
+      expect(preview.warning).toMatch(/до.*приёма.*запуск.*возможен/i);
+      expect(preview.warning).toContain('prep-A');
+      expect(preview.revoke).toMatch(/^Отзываю запуск [a-f0-9]{32}$/u);
+      expect(preview.revoke).not.toContain(settings.transcript);
+      expect(preview.warning).toContain('2');
+      expect(a.status(75).message).toContain('75 мс');
+      expect(a.status(null).message).toContain('неизвест');
+      const revoke = message(preview.revoke);
+      const receipt = a.accept(revoke);
+      expect(receipt).toMatchObject({
+        startNonce: null,
+        mayHaveSent: false,
+        delayMs: null,
+        source: revoke,
+      });
+      expect(receipt.prefix).toEqual({
+        bytes: readFileSync(settings.transcript).length,
+        sha256: digest(readFileSync(settings.transcript)),
+      });
+      expect(open().accept(revoke)).toEqual(receipt);
+      expect(open().status(null)).toMatchObject({ receipt, hold: true });
+      expect(open().status(null).message).toMatch(/запуск запрещён/i);
+      const send = vi.fn(() => undefined);
+      expect(() => open().reserve()).toThrow(/revoked/);
+      expect(() => open().send('other', send)).toThrow(/revoked/);
+      expect(() =>
+        open({
+          scope: { ...settings.scope, consentId: 'other', preparationId: 'other' },
+        }).registerPreparation(),
+      ).toThrow(/conflict/);
+      const target = { ...settings.scope.target, taskId: 'two', workflowId: 'aw/task/neutral/two' };
+      const b = open({
+        scope: { ...settings.scope, target, preparationId: 'prep-B', consentId: 'consent-B' },
+      });
+      const second = b.registerPreparation();
+      const nonce = b.reserve();
+      expect(b.reserve()).toEqual(nonce);
+      expect(() => b.accept(revoke)).toThrow(/binding/);
+      expect(b.accept(message(second.revoke))).toMatchObject({
+        startNonce: nonce,
+        mayHaveSent: false,
+      });
+      expect(() => b.send(nonce, send)).toThrow(/revoked/);
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([false, true])(
+    'holds effects after possible send and lost response (template %s)',
+    async (template) => {
+      const { open, settings, message } = await setup(template);
+      const a = hostStartAdmission({ ...settings, sourceTimeMs: () => 1000 });
+      const preview = a.registerPreparation(),
+        nonce = a.reserve();
+      const effect = vi.fn(() => undefined);
+      expect(() => a.beginEffect(nonce, effect)).toThrow();
+      expect(() => a.send('wrong', effect)).toThrow();
+      const send = vi.fn(async () => {
+        open().beginEffect(nonce, effect);
+        const revoke = message(preview.revoke);
+        vi.spyOn(Date, 'now').mockReturnValue(1250);
+        a.accept(revoke);
+        throw new Error('lost response');
+      });
+      await expect(a.send(nonce, send)).rejects.toThrow('lost response');
+      const status = open().status(null);
+      expect(status).toMatchObject({
+        hold: true,
+        receipt: { startNonce: nonce, mayHaveSent: true, delayMs: 250 },
+      });
+      expect(status.message).toContain('250 мс');
+      expect(status.message).toContain(nonce);
+      expect(status.message).toMatch(/хост запретил/i);
+      expect(status.message).toMatch(/остановка не подтверждена/i);
+      expect(() => open().beginEffect(nonce, effect)).toThrow();
+      expect(() => open().send(nonce, send)).toThrow();
+      expect(effect).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('rejects delegated, foreign, conflicting and changed evidence under the shared lock', async () => {
+    const { open, settings, message, f } = await setup();
+    const a = open(),
+      preview = a.registerPreparation();
+    expect(a.registerPreparation()).toEqual(preview);
+    expect(() => a.accept(message(preview.revoke, 'agent'))).toThrow(/primary-user/);
+    expect(() => a.accept(message('different'))).toThrow(/binding/);
+    const valid = message(preview.revoke);
+    mkdirSync(join(settings.directory, 'admission-lock'));
+    expect(() => a.accept(valid)).toThrow();
+    expect(() => a.reserve()).toThrow();
+    rmSync(join(settings.directory, 'admission-lock'), { recursive: true });
+    const receipt = a.accept(valid);
+    expect(() => a.accept(message(preview.revoke))).toThrow(/conflict/);
+    unlinkSync(f.transcript);
+    expect(open().accept(valid)).toEqual(receipt);
+    expect(open().status(null).receipt).toEqual(receipt);
+  });
+
+  it('never reissues a possible send, even on synchronous loss or changed admission', async () => {
+    const { open, settings, f } = await setup();
+    const a = open(),
+      send = vi.fn(() => {
+        throw new Error('lost');
+      });
+    expect(() => a.reserve()).toThrow();
+    a.registerPreparation();
+    expect(() => a.send('other', send)).toThrow();
+    const nonce = a.reserve();
+    settings.authorize.mockReturnValueOnce(f.store.publish(Buffer.from('different')));
+    expect(() => a.send(nonce, send)).toThrow(/conflict/);
+    writeFileSync(join(settings.directory, 'quiesced'), '');
+    expect(() => a.send(nonce, send)).toThrow(/quiesced/);
+    unlinkSync(join(settings.directory, 'quiesced'));
+    expect(() => a.send(nonce, send)).toThrow('lost');
+    expect(() => open().send(nonce, send)).toThrow(/unknown/);
+    expect(() => open().reserve()).toThrow(/unknown/);
+    expect(open().status(null)).toMatchObject({ mayHaveSent: true, startNonce: nonce });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a durable prohibition when timing fails, including receipt recovery after a lost reply', async () => {
+    const { settings, open, message } = await setup();
+    const a = hostStartAdmission({
+      ...settings,
+      sourceTimeMs: () => {
+        throw new Error('clock unavailable');
+      },
+    });
+    const request = message(a.registerPreparation().revoke);
+    expect(a.accept(request)).toMatchObject({ delayMs: null });
+    expect(open().status(500).message).toContain('неизвестна');
+    expect(() => open().reserve()).toThrow(/revoked/);
+  });
+  it('does not reopen a task on loss of mandatory history, a stale head or an incomplete advance', async () => {
+    const { settings, open, message } = await setup();
+    const a = open(),
+      preview = a.registerPreparation(),
+      nonce = a.reserve();
+    const root = settings.directory;
+    const head = join(
+      root,
+      readdirSync(root).find((x) => x.endsWith('.head'))!,
+    );
+    const directory = head.slice(0, -5);
+    const old = readFileSync(head);
+    a.accept(message(preview.revoke));
+    const latest = readFileSync(head);
+    const send = vi.fn(() => undefined);
+    writeFileSync(head, old);
+    expect(open().status(30)).toMatchObject({ hold: true, unknown: true });
+    expect(() => open().send(nonce, send)).toThrow(/unknown/);
+    writeFileSync(head, latest);
+    const record = join(directory, readdirSync(directory)[0]!);
+    const bytes = readFileSync(record);
+    writeFileSync(record, 'damaged');
+    expect(() => open().send(nonce, send)).toThrow(/unknown/);
+    writeFileSync(record, bytes);
+    expect(open().status(null).receipt).not.toBeNull();
+    renameSync(directory, directory + '.lost');
+    expect(() => open().registerPreparation()).toThrow(/unknown/);
+    renameSync(directory + '.lost', directory);
+    unlinkSync(head);
+    expect(() => open().registerPreparation()).toThrow(/unknown/);
+    expect(send).not.toHaveBeenCalled();
+  });
+  it('detects a replaced primary journal and requires an authorized owner and exact revision', async () => {
+    const { settings, open, f, message } = await setup();
+    const a = open(),
+      preview = a.registerPreparation();
+    const request = message(preview.revoke);
+    expect(() =>
+      open({
+        scope: { ...settings.scope, target: { ...settings.scope.target, owner: 'foreign' } },
+      }),
+    ).toThrow();
+    expect(() => open({ scope: { ...settings.scope, summaryRevision: 3 } }).reserve()).toThrow(
+      /conflict/,
+    );
+    expect(() => a.accept({ ...request, transcript: 'other' })).toThrow(/conflict/);
+    renameSync(f.transcript, f.transcript + '.original');
+    writeFileSync(f.transcript, readFileSync(f.transcript + '.original'), { mode: 0o600 });
+    expect(() => a.accept(request)).toThrow(/unknown/);
+    expect(() => a.reserve()).toThrow(/unknown/);
+  });
+
+  it('recovers the prohibition if the final receipt reply is lost and keeps unrelated B available', async () => {
+    const { open, settings, message } = await setup();
+    const a = open();
+    expect(() => a.preview()).toThrow(/unknown/);
+    const preview = a.registerPreparation();
+    expect(open().preview()).toEqual(preview);
+    const request = message(preview.revoke);
+    vi.spyOn(fs, 'renameSync').mockImplementationOnce((from, to) => {
+      realFs.renameSync(from, to);
+      throw new Error('response lost');
+    });
+    expect(() => a.accept(request)).toThrow('response lost');
+    expect(open().status(100)).toMatchObject({
+      hold: true,
+      receipt: { source: request, delayMs: null },
+    });
+    expect(() => open().reserve()).toThrow(/revoked/);
+    const target = { ...settings.scope.target, taskId: 'two', workflowId: 'aw/task/neutral/two' };
+    const b = open({
+      scope: { ...settings.scope, target, consentId: 'consent-B', preparationId: 'prep-B' },
+    });
+    b.registerPreparation();
+    const nonce = b.reserve();
+    expect(b.send(nonce, (id) => id)).toBe(nonce);
+  });
+
+  it('never retries after losing the sender between the durable mark and the first call', async () => {
+    const { open } = await setup();
+    const a = open();
+    a.registerPreparation();
+    const nonce = a.reserve(),
+      send = vi.fn(() => undefined);
+    vi.spyOn(fs, 'renameSync').mockImplementationOnce((from, to) => {
+      realFs.renameSync(from, to);
+      throw new Error('interrupted sender');
+    });
+    expect(() => a.send(nonce, send)).toThrow('interrupted sender');
+    expect(open().status(null).message).toContain(nonce);
+    expect(open().status(null).message).toMatch(/без повтор/i);
+    expect(() => open().send(nonce, send)).toThrow(/unknown/);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('stops when the journal changes during authorization and checks the admission again under lock', async () => {
+    const { open, settings, message, f } = await setup();
+    const a = open(),
+      preview = a.registerPreparation(),
+      nonce = a.reserve(),
+      send = vi.fn(() => undefined);
+    settings.authorize.mockImplementationOnce(() => {
+      expect(existsSync(join(settings.directory, 'admission-lock'))).toBe(true);
+      message(preview.revoke);
+      return f.input.startAdmission;
+    });
+    expect(() => a.send(nonce, send)).toThrow(/unknown/);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('stores no private transcript and never infers elapsed time from incomparable clocks', async () => {
+    const { settings, message } = await setup();
+    const a = hostStartAdmission({ ...settings, sourceTimeMs: () => Number.MAX_SAFE_INTEGER });
+    const request = message(a.registerPreparation().revoke);
+    message('unrelated private text');
+    expect(a.accept(request)).toMatchObject({ delayMs: null });
+    expect(a.status(-10).message).toContain('неизвестна');
+    for (const entry of readdirSync(settings.directory, { recursive: true, encoding: 'utf8' })) {
+      const file = join(settings.directory, entry);
+      if (lstatSync(file).isFile())
+        expect(readFileSync(file, 'utf8')).not.toMatch(
+          /unrelated private text|internal_chat_message_metadata_passthrough/,
+        );
+    }
+  });
 });

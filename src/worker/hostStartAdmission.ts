@@ -1,0 +1,341 @@
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { isDeepStrictEqual as same } from 'node:util';
+import type {
+  nativeTaskSource,
+  NativeTaskPrimarySource,
+} from '../adapters/codex/nativeTaskSource.js';
+import {
+  digest,
+  privateDirectory,
+  publishFile,
+  readPrivateFile,
+  syncDirectory,
+} from '../adapters/artifacts/files.js';
+import {
+  revocationMessage,
+  revocationPreview,
+  type StartScope,
+} from '../client/taskStartRevocation.js';
+import type { ArtifactRef } from '../contracts/preparation.js';
+import { identifier, object, requireContract } from '../contracts/project.js';
+import { controlRef } from '../policy/readerControl.js';
+import { parseTaskHumanTarget } from '../policy/taskHuman.js';
+import { withAdmissionLock } from './taskDispatchLock.js';
+
+type Source = ReturnType<typeof nativeTaskSource>;
+type Journal = ReturnType<Source['read']>;
+type Binding = StartScope & { threadId: string; workspace: string };
+type Receipt = {
+  binding: Binding;
+  source: NativeTaskPrimarySource;
+  prefix: ArtifactRef;
+  verifiedHistory: ArtifactRef;
+  identity: Journal['identity'];
+  admission: ArtifactRef | null;
+  startNonce: string | null;
+  mayHaveSent: boolean;
+};
+type State = {
+  binding: Binding;
+  transcript: string;
+  identity: Journal['identity'];
+  prefix: ArtifactRef;
+  reservation: { startNonce: string; admission: ArtifactRef } | null;
+  mayHaveSent: boolean;
+  receipt: Receipt | null;
+};
+const unknown = 'task-dispatch-origin-unknown';
+const conflict = 'task-dispatch-origin-conflict';
+const revoked = 'task-dispatch-start-revoked';
+
+function stamp(bytes: Buffer) {
+  return { bytes: bytes.length, sha256: digest(bytes) };
+}
+
+// Immutable snapshots and one mandatory head. A torn advance, extra snapshot or
+// missing evidence must never fall back to an earlier permission to send.
+function history(directory: string) {
+  const head = directory + '.head';
+  function read() {
+    try {
+      const names = readdirSync(directory).sort();
+      requireContract(
+        names.length > 0 && names.at(-1) === readPrivateFile(head).toString(),
+        unknown,
+      );
+      const snapshots = names.map((name, index) => {
+        const bytes = readPrivateFile(join(directory, name));
+        requireContract(name === index + '-' + digest(bytes), unknown);
+        return bytes;
+      });
+      syncDirectory(dirname(head));
+      // Only the host writes the bounded sequence (prepare, reserve, send, revoke).
+      // Verify every immutable byte string against its position before decoding.
+      return { count: names.length, state: JSON.parse(snapshots.at(-1)!.toString()) as State };
+    } catch (cause) {
+      throw new Error(unknown, { cause });
+    }
+  }
+  function append(count: number, state: State) {
+    const bytes = Buffer.from(JSON.stringify(state));
+    const name = count + '-' + digest(bytes);
+    publishFile(join(directory, name), bytes);
+    const next = head + '.next';
+    publishFile(next, Buffer.from(name));
+    renameSync(next, head);
+    syncDirectory(dirname(head));
+  }
+  return { read, append, exists: () => existsSync(directory) || existsSync(head) };
+}
+
+// The prohibition must survive an interrupted time measurement. Sample the
+// clock only after the receipt is durable. Missing timing never implies zero.
+function timedReceipt(path: string, receipt: Receipt) {
+  try {
+    const row = object(JSON.parse(readPrivateFile(path).toString()) as unknown);
+    const { acceptedAtMs, delayMs } = row;
+    requireContract(
+      typeof acceptedAtMs === 'number' &&
+        Number.isSafeInteger(acceptedAtMs) &&
+        (delayMs === null ||
+          (typeof delayMs === 'number' && Number.isSafeInteger(delayMs) && delayMs >= 0)) &&
+        row.hash === digest(JSON.stringify({ receipt, acceptedAtMs, delayMs })),
+      unknown,
+    );
+    return { ...receipt, acceptedAtMs, delayMs };
+  } catch {
+    return { ...receipt, acceptedAtMs: null, delayMs: null };
+  }
+}
+
+/**
+ * Internal host boundary for the next start protocol. Settings come from the
+ * trusted sender, never from a transport request. authorize must synchronously
+ * verify current policy, source, exact input and consent for this preparation
+ * under admission-lock, or fail. The returned ref pins that checked admission.
+ */
+export function hostStartAdmission(settings: {
+  directory: string;
+  source: Source;
+  transcript: string;
+  scope: StartScope;
+  authorize(binding: Binding, current: Journal): ArtifactRef;
+  // Only a host that can establish comparable clocks may convert source time.
+  sourceTimeMs?(created: number): number;
+}) {
+  const { source, transcript, authorize, sourceTimeMs } = settings;
+  const { target, preparationId, consentId, summaryRevision, summary } = settings.scope;
+  const binding = {
+    target: parseTaskHumanTarget(target),
+    preparationId: identifier(preparationId),
+    consentId: identifier(consentId),
+    summaryRevision,
+    summary: controlRef(summary),
+    threadId: source.issuer.threadId,
+    workspace: source.issuer.chatWorkspace,
+  };
+  requireContract(
+    target.owner === source.issuer.owner &&
+      target.workflowId === `aw/task/${target.projectId}/${target.taskId}` &&
+      Number.isSafeInteger(summaryRevision) &&
+      summaryRevision > 0,
+    conflict,
+  );
+  const root = privateDirectory(settings.directory);
+  const directory = join(
+    root,
+    'start-v2-' + digest(JSON.stringify([target.projectId, target.taskId])),
+  );
+  const journal = history(directory);
+  const timing = directory + '.time';
+  const preview = revocationPreview(binding);
+  function locked<T>(run: () => T) {
+    return withAdmissionLock(root, run);
+  }
+  function load() {
+    const entry = journal.read();
+    const { state } = entry;
+    requireContract(same(state.binding, binding) && state.transcript === transcript, conflict);
+    return entry;
+  }
+  function current(state: State) {
+    const observed = source.read(transcript);
+    const bytes = observed.bytes.subarray(0, state.prefix.bytes);
+    requireContract(
+      same(observed.identity, state.identity) &&
+        bytes.length === state.prefix.bytes &&
+        digest(bytes) === state.prefix.sha256,
+      unknown,
+    );
+    return observed;
+  }
+  function check(state: State) {
+    requireContract(state.receipt === null, revoked);
+    requireContract(!state.mayHaveSent, unknown);
+    requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');
+    const observed = current(state);
+    const snapshot = { ...observed.snapshot };
+    const admission = controlRef(authorize(structuredClone(binding), observed));
+    requireContract(same(current(state).snapshot, snapshot), unknown);
+    requireContract(
+      state.reservation === null || same(state.reservation.admission, admission),
+      conflict,
+    );
+    return admission;
+  }
+  return {
+    // Only the host enrolling a known new preparation may initialize storage.
+    // All resumed operations, including showing the preview, require the record.
+    registerPreparation() {
+      return locked(() => {
+        if (journal.exists()) load();
+        else {
+          const observed = source.read(transcript);
+          mkdirSync(directory, { mode: 0o700 });
+          syncDirectory(root);
+          journal.append(0, {
+            binding,
+            transcript,
+            identity: observed.identity,
+            prefix: stamp(observed.bytes),
+            reservation: null,
+            mayHaveSent: false,
+            receipt: null,
+          });
+        }
+        return { ...preview };
+      });
+    },
+    preview() {
+      return locked(() => {
+        load();
+        return { ...preview };
+      });
+    },
+    reserve() {
+      return locked(() => {
+        const { count, state } = load();
+        const admission = check(state);
+        if (state.reservation !== null) return state.reservation.startNonce;
+        const startNonce = randomBytes(32).toString('hex');
+        journal.append(count, { ...state, reservation: { startNonce, admission } });
+        return startNonce;
+      });
+    },
+    send<T>(startNonce: string, send: (nonce: string, admission: ArtifactRef) => T) {
+      const admission = locked(() => {
+        const { count, state } = load();
+        const checked = check(state);
+        requireContract(state.reservation?.startNonce === startNonce, conflict);
+        journal.append(count, { ...state, mayHaveSent: true });
+        return checked;
+      });
+      // Only this caller crossed the durable boundary. Never await transport under the lock.
+      return send(startNonce, admission);
+    },
+    beginEffect<T>(startNonce: string, begin: () => T) {
+      return locked(() => {
+        const { state } = load();
+        requireContract(
+          state.receipt === null &&
+            state.mayHaveSent &&
+            state.reservation?.startNonce === startNonce,
+          unknown,
+        );
+        return begin();
+      });
+    },
+    accept(request: NativeTaskPrimarySource) {
+      return locked(() => {
+        const { count, state } = load();
+        if (state.receipt !== null) {
+          requireContract(same(state.receipt.source, request), conflict);
+          return timedReceipt(timing, state.receipt);
+        }
+        const observed = current(state);
+        requireContract(request.transcript === transcript, conflict);
+        // Check the whole observed history, including delegation after the selected
+        // turn. A later unrelated turn need not erase an earlier prohibition.
+        const primary = source.readPrimary(request, stamp(observed.bytes));
+        const selected = object(primary.selected.record.payload);
+        requireContract(
+          same(primary.identity, state.identity) &&
+            same(primary.snapshot, observed.snapshot) &&
+            primary.rows
+              .slice(0, primary.index)
+              .reduce((n, row) => n + Buffer.byteLength(row.raw), 0) >= state.prefix.bytes &&
+            same(selected.content, [{ type: 'input_text', text: preview.revoke }]),
+          'task-dispatch-revocation-binding',
+        );
+        const receipt = {
+          binding,
+          source: structuredClone(request),
+          admission: state.reservation?.admission ?? null,
+          prefix: stamp(primary.prefix),
+          verifiedHistory: stamp(observed.bytes),
+          identity: primary.identity,
+          startNonce: state.reservation?.startNonce ?? null,
+          mayHaveSent: state.mayHaveSent,
+        };
+        journal.append(count, { ...state, receipt });
+        try {
+          const acceptedAtMs = Date.now();
+          const created = object(selected.internal_chat_message_metadata_passthrough).create_time;
+          requireContract(
+            typeof created === 'number' && Number.isFinite(created) && created >= 0,
+            unknown,
+          );
+          const sentAt = sourceTimeMs?.(created);
+
+          const delayMs =
+            sentAt !== undefined &&
+            Number.isSafeInteger(sentAt) &&
+            sentAt >= 0 &&
+            sentAt <= acceptedAtMs
+              ? acceptedAtMs - sentAt
+              : null;
+          const hash = digest(JSON.stringify({ receipt, acceptedAtMs, delayMs }));
+          publishFile(timing, Buffer.from(JSON.stringify({ acceptedAtMs, delayMs, hash })));
+        } catch {
+          // The receipt is already durable. Do not retry or invent a timestamp.
+        }
+        return timedReceipt(timing, structuredClone(receipt));
+      });
+    },
+    status(waitedMs: number | null) {
+      try {
+        return locked(() => {
+          const { state } = load();
+          const receipt = state.receipt === null ? null : timedReceipt(timing, state.receipt);
+          return {
+            unknown: false,
+            receipt,
+            hold: receipt !== null,
+            mayHaveSent: state.mayHaveSent,
+            startNonce: state.reservation?.startNonce ?? null,
+            message:
+              revocationMessage(receipt, waitedMs) +
+              (receipt === null && state.mayHaveSent
+                ? ' Отправка уже допущена. Сверьте исход ' +
+                  state.reservation!.startNonce +
+                  ' без повтора.'
+                : ''),
+          };
+        });
+      } catch {
+        return {
+          unknown: true,
+          receipt: null,
+          hold: true,
+          mayHaveSent: null,
+          startNonce: null,
+          message:
+            revocationMessage(null, waitedMs) +
+            ' Состояние хоста неизвестно. Удерживайте новые действия и сверьте запись без повторной отправки.',
+        };
+      }
+    },
+  };
+}

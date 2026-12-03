@@ -1,5 +1,5 @@
 import { createHmac, randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, renameSync } from 'node:fs';
 import { createServer, type ServerOptions } from 'node:https';
 import { dirname, join } from 'node:path';
 import { TLSSocket } from 'node:tls';
@@ -73,6 +73,9 @@ import {
 } from '../adapters/project/taskBackend.js';
 import { takeTaskRecoveryLock } from '../adapters/project/taskPermissionLock.js';
 import { assertNoUnretiredDispatchReader } from './taskDispatchReaders.js';
+import { takeAdmissionLock, withAdmissionLock } from './taskDispatchLock.js';
+
+export { hostStartAdmission } from './hostStartAdmission.js';
 
 type Start = Parameters<TaskBackendSender['issue']>[0];
 type Origin = Awaited<ReturnType<TaskBackendSender['send']>>;
@@ -166,21 +169,6 @@ function permits(right: Rights, operation: 'start' | 'terminate' | TaskDispatchC
   const allowed =
     operation.operation === 'signal' ? right.controls?.signals : right.controls?.updates;
   return allowed?.includes(operation.name) === true;
-}
-
-function takeAdmissionLock(root: string) {
-  const lock = join(root, 'admission-lock');
-  mkdirSync(lock, { mode: 0o700 });
-  return () => rmdirSync(lock);
-}
-
-function withAdmissionLock<T>(root: string, run: () => T) {
-  const release = takeAdmissionLock(root);
-  try {
-    return run();
-  } finally {
-    release();
-  }
 }
 
 export function quiesceTaskDispatch(directory: string) {
