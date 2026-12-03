@@ -1355,6 +1355,7 @@ function actionFacts(): TaskActionFacts {
       uses: 'once',
     },
     attempts: [],
+    relations: [],
   };
 }
 
@@ -1529,6 +1530,85 @@ describe('task action policy before dispatch', () => {
       expect(retry(reusable).attempt !== null).toBe(resolved);
     }
   });
+
+  it.each(['admitted', 'UNKNOWN'] as const)(
+    'continues only proven independent work under a repeated grant after %s',
+    (outcome) => {
+      const facts = actionFacts();
+      if (!facts.grant || !facts.fixedHash) throw new Error('missing fixture grant');
+      const grant = {
+        ...facts.grant,
+        uses: 'repeated' as const,
+        scope: { fixedHash: facts.fixedHash, directory: 'tests' },
+      };
+      const first = assessTaskAction(amendment, { ...facts, grant, paths: ['tests/a.ts'] }).attempt;
+      if (!first) throw new Error('expected first admission');
+      const previous = { ...first, outcome };
+      const next = {
+        operationId: 'test-b',
+        intentHash: 'f'.repeat(64),
+        bindingHash: grant.bindingHash,
+        revision: grant.revision,
+      };
+      const independent = { previous, current: next, relation: 'independent' as const };
+      const input = {
+        ...facts,
+        ...next,
+        grant,
+        paths: ['tests/b.ts'],
+        attempts: [previous],
+        relations: [independent],
+      };
+      expect(assessTaskAction(next, input)).toMatchObject({
+        permission: 'applicable',
+        attempt: { operationId: next.operationId, grantId: grant.id },
+      });
+      const dependent = { ...independent, relation: 'dependent' as const };
+      for (const relations of [
+        [],
+        [dependent],
+        [{ ...independent, relation: 'unknown' as const }],
+        [independent, dependent],
+        ...(['previous', 'current'] as const).flatMap((side) =>
+          [
+            { operationId: 'another' },
+            { intentHash: 'd'.repeat(64) },
+            { bindingHash: 'c'.repeat(64) },
+            { revision: 4 },
+          ].map((change) => [{ ...independent, [side]: { ...independent[side], ...change } }]),
+        ),
+      ]) {
+        expect(assessTaskAction(next, { ...input, relations })).toMatchObject({
+          permission: 'reconcile',
+          attempt: null,
+        });
+      }
+      // Independence cannot authorize the same operation or the same unknown effect under a new ID.
+      for (const current of [amendment, { ...next, intentHash: amendment.intentHash }]) {
+        expect(
+          assessTaskAction(current, {
+            ...input,
+            ...current,
+            paths: ['tests/a.ts'],
+            relations: [{ ...independent, current: { ...next, ...current } }],
+          }),
+        ).toMatchObject({ permission: 'reconcile', attempt: null });
+      }
+      expect(
+        assessTaskAction(next, {
+          ...input,
+          attempts: [previous, { ...previous, operationId: 'test-c', intentHash: 'c'.repeat(64) }],
+        }),
+      ).toMatchObject({ permission: 'reconcile', attempt: null });
+      expect(
+        assessTaskAction(next, {
+          ...input,
+          grant: { ...grant, uses: 'once' },
+          attempts: [{ ...previous, uses: 'once' }],
+        }),
+      ).toMatchObject({ permission: 'spent', attempt: null });
+    },
+  );
 
   it('derives an unplanned test from a bounded class without minting a new grant', () => {
     const facts = actionFacts();

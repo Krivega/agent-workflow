@@ -6,6 +6,8 @@ import type {
   TaskExecutionDiagnostic,
   TaskAction,
   TaskActionFacts,
+  TaskActionAttempt,
+  TaskActionTarget,
   TaskActionDecision,
 } from '../contracts/taskExecution.js';
 import {
@@ -212,6 +214,23 @@ function withinActionBounds(facts: TaskActionFacts) {
   );
 }
 
+function sameActionTarget(target: TaskActionTarget, actual: TaskActionAttempt | TaskActionFacts) {
+  return (
+    target.operationId === actual.operationId &&
+    target.intentHash === actual.intentHash &&
+    target.bindingHash === actual.bindingHash &&
+    target.revision === actual.revision
+  );
+}
+
+function independentlyVerified(previous: TaskActionAttempt, facts: TaskActionFacts) {
+  if (previous.intentHash === facts.intentHash) return false;
+  const matches = facts.relations.filter(
+    (entry) => sameActionTarget(entry.previous, previous) && sameActionTarget(entry.current, facts),
+  );
+  return matches.length === 1 && matches[0]?.relation === 'independent';
+}
+
 function actionPermission(
   action: TaskAction,
   facts: TaskActionFacts,
@@ -226,7 +245,12 @@ function actionPermission(
       if (previous.intentHash !== action.intentHash) return 'mismatch';
       return 'reconcile';
     }
-    if (previous.outcome !== 'PASS' && previous.outcome !== 'FAIL') return 'reconcile';
+    if (
+      previous.outcome !== 'PASS' &&
+      previous.outcome !== 'FAIL' &&
+      !independentlyVerified(previous, facts)
+    )
+      return 'reconcile';
   }
   if (!within) return 'boundary';
   if (grant === null) return 'missing';

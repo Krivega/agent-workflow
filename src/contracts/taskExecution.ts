@@ -144,11 +144,14 @@ interface TaskActionGrant {
   scope: { exact: string } | { fixedHash: string; directory: string };
 }
 
-export interface TaskActionAttempt extends TaskAction {
-  grantId: string;
-  uses: TaskActionGrant['uses'];
+export interface TaskActionTarget extends TaskAction {
   bindingHash: string;
   revision: number;
+}
+
+export interface TaskActionAttempt extends TaskActionTarget {
+  grantId: string;
+  uses: TaskActionGrant['uses'];
   outcome: 'admitted' | 'PASS' | 'FAIL' | 'UNKNOWN';
 }
 
@@ -174,9 +177,16 @@ export interface TaskActionFacts extends TaskAction {
   cost: number;
   now: number;
   grant: TaskActionGrant | null;
-  // Complete lookup across copies by original grant and operation, plus dependent
-  // unresolved effects even under other IDs. Null if completeness is unproven.
+  // Complete lookup across copies by original grant and operation, plus any
+  // potentially related unresolved effects. Null if completeness is unproven.
   attempts: readonly TaskActionAttempt[] | null;
+  // The owner verifies dependencies for this pair at the current decision.
+  // Missing or conflicting evidence cannot release an unresolved effect.
+  relations: readonly {
+    previous: TaskActionTarget;
+    current: TaskActionTarget;
+    relation: 'independent' | 'dependent' | 'unknown';
+  }[];
 }
 
 export interface TaskActionDecision {
