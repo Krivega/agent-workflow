@@ -3710,7 +3710,7 @@ describe('host revocation', () => {
 });
 
 describe('host preparation', () => {
-  async function setup(template: boolean) {
+  async function setup(template: boolean, extraCards = 0) {
     const f = await templatedStartFixture(template, true, false, { offline: true });
     const adapter = await import('../../src/adapters/project/taskTemplates.js');
     vi.spyOn(adapter, 'templateStartPrincipalAuthority').mockReturnValue({ verify: f.verify });
@@ -3725,6 +3725,8 @@ describe('host preparation', () => {
     const a = policy.bindings[0]!;
     const b = { ...a, taskId: 'two', card: 'tasks/two.md' };
     writeFileSync(join(f.workspace, b.card), 'Independent B');
+    for (let i = 0; i < extraCards; i++)
+      writeFileSync(join(f.workspace, 'tasks/new' + i + '.md'), 'new' + i);
     const write = (next: unknown) => writeFileSync(file, JSON.stringify(next));
     const add = () => write({ ...policy, bindings: [a, b] });
     const directory = join(f.root, 'dispatch');
@@ -3780,6 +3782,161 @@ describe('host preparation', () => {
     };
   }
 
+  function historyDirectory(root: string) {
+    return join(
+      root,
+      readdirSync(root)
+        .find((name) => name.endsWith('.head'))!
+        .slice(0, -5),
+    );
+  }
+  it.each([false, true])(
+    'holds version 1 evidence but preserves nonce, receipt and possible send (%s)',
+    async (sent) => {
+      const { open, approve, f, base } = await setup(false);
+      const { revoke } = open().registerPreparation();
+      await approve();
+      const nonce = open().reserve();
+      if (sent) open().send(nonce, () => undefined);
+      // Recreate the previous private snapshot format and its complete hash chain.
+      const directory = historyDirectory(base.directory);
+      let previous: string | null = null;
+      for (const [i, name] of readdirSync(directory).sort().entries()) {
+        const path = join(directory, name);
+        const row = JSON.parse(readFileSync(path, 'utf8')) as {
+          previous: string | null;
+          state: { preparation: { version: number } };
+        };
+        row.previous = previous;
+        row.state.preparation.version = 1;
+        const bytes = Buffer.from(JSON.stringify(row));
+        previous = i + '-' + digest(bytes);
+        unlinkSync(path);
+        writeFileSync(join(directory, previous), bytes);
+      }
+      writeFileSync(directory + '.head', previous!);
+      expect(open().status(null)).toMatchObject({
+        hold: true,
+        unknown: false,
+        mayHaveSent: sent,
+        startNonce: nonce,
+        receipt: null,
+        message: expect.stringMatching(/подготовк/) as unknown,
+      });
+      const effect = vi.fn(() => undefined);
+      expect(() => open().registerPreparation()).toThrow();
+      expect(() => open().preview()).toThrow();
+      expect(() => open().reserve()).toThrow();
+      expect(() => open().send(nonce, effect)).toThrow();
+      expect(() => open().beginEffect(nonce, effect)).toThrow();
+      expect(effect).not.toHaveBeenCalled();
+      const request = f.agree(revoke, 'revoke');
+      const receipt = open().accept(request);
+      expect(open().status(null)).toMatchObject({
+        hold: true,
+        mayHaveSent: sent,
+        startNonce: nonce,
+        receipt,
+      });
+      expect(open().accept(request)).toEqual(receipt);
+    },
+  );
+  it.each(['preview', 'registerPreparation', 'reserve'] as const)(
+    'retains B across reopening after a repeated %s',
+    async (action) => {
+      const { open, approve, add, write, policy, base } = await setup(action === 'reserve');
+      open().registerPreparation();
+      const directory = historyDirectory(base.directory);
+      const send = vi.fn(() => undefined);
+      if (action === 'reserve') await approve();
+      const nonce = action === 'reserve' ? open().reserve() : undefined;
+      add();
+      const first = open()[action]();
+      const files = readdirSync(directory);
+      expect(open()[action]()).toEqual(first);
+      expect(readdirSync(directory)).toEqual(files);
+      if (action !== 'reserve') await approve();
+      write(policy);
+      expect(() => open().send(nonce ?? open().reserve(), send)).toThrow('backend-policy-changed');
+      expect(send).not.toHaveBeenCalled();
+      expect(files).toHaveLength(action === 'reserve' ? 3 : 2);
+    },
+  );
+  it('retains an observed assignment pair across reopening even if both files disappear', async () => {
+    const { open, f, add, approve, a, b, write } = await setup(false);
+    // Generate the real historical pair before enrolling A. Install it while
+    // A is reserved to model an independent completed assignment for B.
+    write({ schemaVersion: 3, newTasks: 'temporal', bindings: [a, b] });
+    reserveTaskBackendOnHost(
+      f.workspace,
+      {
+        schemaVersion: 1,
+        projectId: b.projectId,
+        taskId: b.taskId,
+        backend: 'legacy',
+        cardName: 'two.md',
+        origin: digest('Independent B'),
+      },
+      { card: b.card },
+    );
+    const files = ['backend-bindings', 'backend-assignments'].map((parent) => {
+      const path = join(f.home, parent, b.projectId, b.taskId + '.json');
+      const bytes = readFileSync(path);
+      unlinkSync(path);
+      return { path, bytes };
+    });
+    const restore = () => {
+      for (const { path, bytes } of files) writeFileSync(path, bytes, { mode: 0o600 });
+    };
+    add();
+    open().registerPreparation();
+    await approve();
+    const nonce = open().reserve();
+    restore();
+    expect(open().reserve()).toBe(nonce);
+    for (const { path } of files) unlinkSync(path);
+    const send = vi.fn(() => undefined);
+    expect(() => open().send(nonce, send)).toThrow('backend-policy-changed');
+    expect(send).not.toHaveBeenCalled();
+    restore();
+    open().send(nonce, send);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+  it('reads a preparation chain after ten independent additions', async () => {
+    const { open, approve, write, policy, a, base } = await setup(false, 10);
+    const additions = Array.from({ length: 10 }, (_, i) => ({
+      ...a,
+      taskId: 'new' + i,
+      card: 'tasks/new' + i + '.md',
+    }));
+    open().registerPreparation();
+    for (let i = 1; i <= additions.length; i++) {
+      write({ ...policy, bindings: [a, ...additions.slice(0, i)] });
+      open().preview();
+    }
+    expect(readdirSync(historyDirectory(base.directory))).toHaveLength(11);
+    expect(open().status(null).unknown).toBe(false);
+    await approve();
+    const nonce = open().reserve();
+    expect(open().send(nonce, () => true)).toBe(true);
+  });
+  it('rejects a foreign approval thread on an ordinary card even with the same primary journal', async () => {
+    const { f, a, policy, write, inspect } = await setup(false);
+    const settings = structuredClone(f.config);
+    settings.registration.taskTemplates.approval.threadId = 'another-thread';
+    const bytes = Buffer.from(JSON.stringify(settings));
+    writeFileSync(a.registration.path, bytes);
+    write({
+      ...policy,
+      bindings: [
+        {
+          ...a,
+          registration: { path: a.registration.path, sha256: digest(bytes), bytes: bytes.length },
+        },
+      ],
+    });
+    expect(inspect).toThrow('task-native-principal-owner');
+  });
   for (const template of [false, true]) {
     it.each(['before', 'during', 'after'])(
       'keeps ' + (template ? 'signed template' : 'ordinary') + ' consent with B added %s reserve',

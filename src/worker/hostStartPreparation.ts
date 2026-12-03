@@ -47,6 +47,10 @@ export function inspectHostPreparation(
   const route = parsePreparedTaskRegistration(config, workspace);
   const { registration } = route;
   const authority = registration.taskTemplates?.approval;
+  requireContract(
+    authority === undefined || authority.threadId === threadId,
+    'task-native-principal-owner',
+  );
   const admitted = checkInitialStartOnHost(
     registration,
     parsed.input.startAdmission,
@@ -60,7 +64,7 @@ export function inspectHostPreparation(
     admitted,
   );
   requireContract(
-    !templated || (authority !== undefined && authority.threadId === threadId),
+    !templated || authority !== undefined,
     'task-template-approval-authority-required',
   );
   const scopeIds = { target, preparationId, consentId, summaryRevision };
@@ -83,7 +87,6 @@ export function inspectHostPreparation(
   function currentPolicy() {
     const current = scopedTaskPolicy(workspace, target.projectId, target.taskId);
     checkTaskPolicyExtension(policy, current);
-    trustedTaskBackendRegistration(current.policy, workspace, current.scope.binding);
     return current;
   }
   function verify(consent: Consent, prefix: ArtifactRef) {

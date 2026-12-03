@@ -40,9 +40,13 @@ type Receipt = {
   mayHaveSent: boolean;
 };
 type Checked = ReturnType<typeof inspectHostPreparation>;
-type Evidence = Pick<Checked, 'policy'> & {
-  version: 1;
-};
+// Version 1 could forget a policy observed on a repeated operation. The old
+// binding still identifies a revocation, but cannot prove permission to act.
+const evidenceVersion = 2;
+type Evidence = Pick<Checked, 'policy'> & { version: number };
+function evidence(checked: Checked): Evidence {
+  return { version: evidenceVersion, policy: checked.currentPolicy() };
+}
 type State = {
   preparation?: Evidence;
   consent?: ReturnType<Checked['verify']>;
@@ -72,22 +76,25 @@ function history(directory: string) {
   const present = (path: string) => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
   function read() {
     try {
-      const names = readdirSync(directory).sort();
+      const names = readdirSync(directory).sort(
+        (a, b) => Number.parseInt(a, 10) - Number.parseInt(b, 10),
+      );
       requireContract(
         names.length > 0 && names.at(-1) === readPrivateFile(head).toString(),
         unknown,
       );
-      const snapshots = names.map((name, index) => {
+      let latest: unknown;
+      for (const [index, name] of names.entries()) {
         const bytes = readPrivateFile(join(directory, name));
         requireContract(name === index + '-' + digest(bytes), unknown);
         const snapshot = object(JSON.parse(bytes.toString()) as unknown);
         requireContract(snapshot.previous === (names[index - 1] ?? null), unknown);
-        return snapshot.state;
-      });
+        latest = snapshot.state;
+      }
       syncDirectory(dirname(head));
-      // Only the host writes the bounded sequence (prepare, reserve, send, revoke).
+      // A successful observation can advance the policy between start decisions.
       // Each verified name commits to the exact predecessor, including its hash.
-      const state = snapshots.at(-1) as State;
+      const state = latest as State;
       requireContract(!present(next) && (state.receipt !== null || !present(timing)), unknown);
       return { names, state };
     } catch (cause) {
@@ -187,30 +194,41 @@ export function hostStartAdmission(settings: {
     );
     return observed;
   }
+  function supported(state: State) {
+    return preparation === undefined
+      ? state.preparation === undefined
+      : state.preparation?.version === evidenceVersion;
+  }
   function inspect(previous?: Evidence) {
     if (preparation === undefined) return;
     const checked = inspectHostPreparation(source, transcript, binding, preparation.readInput());
     requireContract(same(checked.scope.summary, binding.summary), conflict);
-    const evidence: Evidence = { version: 1, policy: checked.policy };
     if (previous !== undefined) {
-      requireContract(previous.version === 1, conflict);
-      checkTaskPolicyExtension(previous.policy, evidence.policy);
+      checkTaskPolicyExtension(previous.policy, checked.policy);
     }
-    return { evidence, ...checked };
+    return checked;
   }
-  function recheck(state: State) {
-    requireContract((state.preparation === undefined) === (preparation === undefined), conflict);
-    return inspect(state.preparation);
+  // Remember every successfully observed extension, including on idempotent
+  // operations. A later loss cannot be mistaken for the original policy.
+  function refresh() {
+    const { names, state } = load();
+    requireContract(supported(state), conflict);
+    const checked = inspect(state.preparation);
+    if (checked === undefined) return;
+    const next = evidence(checked);
+    if (!same(state.preparation, next)) journal.append(names, { ...state, preparation: next });
+    return checked.preview;
   }
   function check(state: State) {
     requireContract(state.receipt === null, revoked);
+    requireContract(supported(state), conflict);
     requireContract(!state.mayHaveSent, unknown);
     requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');
     const observed = current(state);
     const snapshot = { ...observed.snapshot };
     const admission = controlRef(authorize(structuredClone(binding), observed));
     const consent = preparation?.consent();
-    const checked = recheck(state);
+    const checked = inspect(state.preparation);
     if (checked !== undefined) {
       requireContract(
         consent !== undefined && same(admission, checked.dispatch.input.startAdmission),
@@ -218,7 +236,7 @@ export function hostStartAdmission(settings: {
       );
       const proof = checked.verify(consent, state.prefix);
       requireContract(state.reservation === null || same(proof, state.consent), conflict);
-      state.preparation = { version: 1, policy: checked.currentPolicy() };
+      state.preparation = evidence(checked);
       state.consent = proof;
     }
     requireContract(same(current(state).snapshot, snapshot), unknown);
@@ -237,14 +255,14 @@ export function hostStartAdmission(settings: {
     // All resumed operations, including showing the preview, require the record.
     registerPreparation() {
       return locked(() => {
-        if (journal.exists()) recheck(load().state);
+        if (journal.exists()) refresh();
         else {
           const checked = inspect();
           const observed = source.read(transcript);
           mkdirSync(directory, { mode: 0o700 });
           syncDirectory(root);
           journal.append([], {
-            ...(checked === undefined ? {} : { preparation: checked.evidence }),
+            ...(checked === undefined ? {} : { preparation: evidence(checked) }),
             binding,
             transcript,
             identity: observed.identity,
@@ -259,15 +277,18 @@ export function hostStartAdmission(settings: {
     },
     preview() {
       return locked(() => {
-        const checked = recheck(load().state);
-        return { ...preview, ...checked?.preview };
+        return { ...preview, ...refresh() };
       });
     },
     reserve() {
       return locked(() => {
         const { names, state } = load();
+        const previous = state.preparation;
         const { admission } = check(state);
-        if (state.reservation !== null) return state.reservation.startNonce;
+        if (state.reservation !== null) {
+          if (!same(previous, state.preparation)) journal.append(names, state);
+          return state.reservation.startNonce;
+        }
         const startNonce = randomBytes(32).toString('hex');
         journal.append(names, { ...state, reservation: { startNonce, admission } });
         return startNonce;
@@ -297,7 +318,8 @@ export function hostStartAdmission(settings: {
       return locked(() => {
         const { state } = load();
         requireContract(
-          state.receipt === null &&
+          supported(state) &&
+            state.receipt === null &&
             state.mayHaveSent &&
             state.reservation?.startNonce === startNonce,
           unknown,
@@ -367,14 +389,17 @@ export function hostStartAdmission(settings: {
         return locked(() => {
           const { state } = load();
           const receipt = state.receipt === null ? null : timedReceipt(timing, state.receipt);
+          const unsupported = !supported(state);
           return {
             unknown: false,
             receipt,
-            hold: receipt !== null,
+            hold: receipt !== null || unsupported,
             mayHaveSent: state.mayHaveSent,
             startNonce: state.reservation?.startNonce ?? null,
             message:
-              revocationMessage(receipt, waitedMs) +
+              (unsupported && receipt === null
+                ? 'Доказательство подготовки несовместимо. Новые действия запрещены. Приём отзыва не подтверждён.'
+                : revocationMessage(receipt, waitedMs)) +
               (receipt === null && state.mayHaveSent
                 ? ' Отправка уже допущена. Сверьте исход ' +
                   state.reservation!.startNonce +

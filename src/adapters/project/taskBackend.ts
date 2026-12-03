@@ -431,6 +431,7 @@ function checkAssignmentBinding(
     lstatSync(path).nlink === 1 && current.equals(assignmentBinding(row, target)),
     'backend-assignment-binding-conflict',
   );
+  return current;
 }
 
 function sealTaskBackendBinding(
@@ -947,6 +948,26 @@ export function taskBackendGuard(workspace: string, required = false) {
   };
 }
 
+function projectRecords(directory: string) {
+  safeParent(directory);
+  return existsSync(directory)
+    ? readdirSync(directory).filter((name) => name.endsWith('.json'))
+    : [];
+}
+
+// Older, unbound assignments may predate seals. If a seal survives, verify its
+// canonical assignment reference even when its project policy entry is gone.
+function retainedBinding(home: string, row: AnyTaskBackendAssignment) {
+  const value = object(JSON.parse(readPrivateFile(bindingPath(home, row)).toString()) as unknown);
+  const card = relativePath(value.card);
+  requireContract(basename(card) === row.cardName, 'backend-assignment-binding-conflict');
+  return {
+    workspaceRoot: text(value.workspaceRoot),
+    workspaceId: identifier(value.workspaceId),
+    card,
+  };
+}
+
 // Only the internal host preparation can tolerate additions. Existing SDK and
 // assignment checks still require their original policy in full.
 export function scopedTaskPolicy(workspace: string, projectId: string, taskId: string) {
@@ -956,33 +977,63 @@ export function scopedTaskPolicy(workspace: string, projectId: string, taskId: s
   const { bindings, ...common } = policy;
   const binding = bindings?.find((row) => row.projectId === projectId && row.taskId === taskId);
   requireContract(bindings !== undefined && binding !== undefined, 'backend-registration-binding');
+  const config = object(trustedTaskBackendRegistration(policy, workspace, binding));
+  const registration = object(config.registration);
+  const project = parseProject(registration.project);
+  requireContract(
+    registration.workspaceRoot === workspace &&
+      project.projectId === projectId &&
+      project.workspaceId === binding.workspaceId,
+    'backend-registration-binding',
+  );
   // Match the assignment owner's alias rule even before an assignment exists.
-  const tasks = new Set<string>(),
+  const tasks = new Map<string, BackendBinding>(),
     names = new Map<string, string>(),
     origins = new Map<string, string>();
   for (const row of bindings) {
     if (row.projectId !== projectId) continue;
+    requireContract(
+      row.workspaceRoot === workspace &&
+        row.workspaceId === project.workspaceId &&
+        same(row.registration, binding.registration),
+      'backend-policy-changed',
+    );
+    requireContract(row.card.startsWith(project.cardRoot + '/'), 'card-outside-root');
     const name = basename(row.card);
     const origin = digest(readProjectFile(row.workspaceRoot, row.card));
     requireContract(!names.has(name) && !origins.has(origin), 'backend-task-alias');
-    tasks.add(row.taskId);
+    tasks.set(row.taskId, row);
     names.set(name, row.taskId);
     origins.set(origin, row.taskId);
   }
   const directory = projectDirectory(policy.home, projectId);
-  safeParent(directory);
-  if (existsSync(directory)) {
-    for (const name of readdirSync(directory).filter((name) => name.endsWith('.json'))) {
-      const prior = readProjectAssignment(directory, projectId, name);
-      requireContract(prior.taskId !== taskId, 'backend-assignment-conflict');
-      const expected = tasks.has(prior.taskId) ? prior.taskId : undefined;
-      requireContract(
-        names.get(prior.cardName) === expected && origins.get(prior.origin) === expected,
-        'backend-task-alias',
-      );
-    }
+  const assignments: Record<string, string> = {};
+  const seals = new Set(projectRecords(dirname(bindingPath(policy.home, binding))));
+  for (const name of projectRecords(directory)) {
+    const prior = readProjectAssignment(directory, projectId, name);
+    requireContract(prior.taskId !== taskId, 'backend-assignment-conflict');
+    const target = tasks.get(prior.taskId);
+    requireContract(
+      names.get(prior.cardName) === target?.taskId && origins.get(prior.origin) === target?.taskId,
+      'backend-task-alias',
+    );
+    const sealed = seals.delete(name);
+    // The canonical seal commits to the exact assignment bytes. Keep this
+    // evidence outside the consent digest so a new independent pair can appear.
+    assignments[name] =
+      target !== undefined || sealed
+        ? digest(
+            checkAssignmentBinding(
+              policy.home,
+              prior,
+              target ?? retainedBinding(policy.home, prior),
+            ),
+          )
+        : digest(JSON.stringify(prior));
   }
-  return { policy: { ...common, bindings }, scope: { ...common, binding } };
+  // The seal is published first. Its survival alone cannot establish a free ID.
+  requireContract(seals.size === 0, 'backend-assignment-binding-conflict');
+  return { policy: { ...common, bindings }, scope: { ...common, binding }, assignments };
 }
 
 export function checkTaskPolicyExtension(
@@ -1007,7 +1058,10 @@ export function checkTaskPolicyExtension(
     );
   }
   requireContract(
-    index === previous.policy.bindings.length &&
+    Object.entries(previous.assignments).every(
+      ([name, hash]) => current.assignments[name] === hash,
+    ) &&
+      index === previous.policy.bindings.length &&
       same(previous.scope, current.scope) &&
       same({ ...current.policy, bindings: previous.policy.bindings }, previous.policy),
     'backend-policy-changed',

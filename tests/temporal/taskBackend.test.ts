@@ -740,6 +740,76 @@ describe('host preparation policy', () => {
     set([a]);
     return { f, a, b, set, read };
   }
+
+  it('checks project, copy and card root before reading any added card', () => {
+    const { f, a, b, set, read } = setup();
+    writeFileSync(join(f.root, 'README.md'), 'outside the card root');
+    const spy = vi.spyOn(files, 'readProjectFile');
+    for (const change of [
+      { card: 'README.md' },
+      { workspaceRoot: dirname(f.root) },
+      { workspaceId: 'foreign' },
+    ]) {
+      const row = { ...b, ...change };
+      set([a, row]);
+      spy.mockClear();
+      expect(read).toThrow();
+      expect(spy).not.toHaveBeenCalledWith(row.workspaceRoot, row.card);
+    }
+  });
+  it.each(['task', 'two'] as const)(
+    'rejects a lone real backend binding left by an interrupted assignment for %s',
+    (taskId) => {
+      const { f, a, b, set, read } = setup();
+      const target = taskId === 'task' ? a : b;
+      f.qualify([{ projectId: 'project', taskId, card: target.card }]);
+      const row = {
+        ...f.row,
+        taskId,
+        cardName: target.card.split('/').at(-1)!,
+        origin: files.digest(readFileSync(join(f.root, target.card))),
+      };
+      const publish = files.publishFile;
+      vi.spyOn(files, 'publishFile').mockImplementation((path, bytes, mode) => {
+        if (path.includes('/backend-assignments/')) throw new Error('interrupted assignment');
+        publish(path, bytes, mode);
+      });
+      expect(() => reserveTaskBackend(f.root, row, { card: target.card })).toThrow(
+        'interrupted assignment',
+      );
+      set([a, b]);
+      expect(existsSync(join(f.home, 'backend-bindings/project', taskId + '.json'))).toBe(true);
+      expect(read).toThrow('backend-assignment-binding-conflict');
+    },
+  );
+  it('checks the pinned pair for a bound prior task and preserves unrelated historical reads', () => {
+    const { f, a, b, set, read } = setup();
+    f.qualify([{ projectId: 'project', taskId: b.taskId, card: b.card }]);
+    const row = {
+      ...f.row,
+      taskId: b.taskId,
+      cardName: 'two.md',
+      origin: files.digest('Alternate card'),
+    };
+    reserveTaskBackend(f.root, row, { card: b.card });
+    const path = join(f.home, 'backend-bindings/project/two.json');
+    const bytes = readFileSync(path);
+    set([a, b]);
+    expect(read().scope.binding.taskId).toBe('task');
+    set([a]);
+    expect(read().scope.binding.taskId).toBe('task');
+    set([a, b]);
+    unlinkSync(path);
+    expect(read).toThrow('backend-assignment-binding-required');
+    writeFileSync(path, bytes.toString().replace('tasks/two.md', 'other/two.md'));
+    expect(read).toThrow('backend-assignment-binding-conflict');
+    writeFileSync(path, bytes);
+    writeFileSync(
+      join(dirname(f.path), 'two.json'),
+      JSON.stringify({ ...row, backend: 'temporal' }),
+    );
+    expect(read).toThrow('backend-assignment-binding-conflict');
+  });
   it('permits only independent insertions preserving all prior bindings', () => {
     const { a, b, set, read } = setup();
     const first = read();
@@ -791,6 +861,6 @@ describe('host preparation policy', () => {
         origin: files.digest('Alternate card'),
       }),
     );
-    expect(read().scope.binding.taskId).toBe('task');
+    expect(read).toThrow('backend-assignment-binding-required');
   });
 });
