@@ -948,11 +948,42 @@ export function taskBackendGuard(workspace: string, required = false) {
   };
 }
 
-function projectRecords(directory: string) {
+function inventoryEntries(directory: string) {
   safeParent(directory);
-  return existsSync(directory)
-    ? readdirSync(directory).filter((name) => name.endsWith('.json'))
-    : [];
+  return existsSync(directory) ? readdirSync(directory) : [];
+}
+
+function projectRecords(directory: string) {
+  return inventoryEntries(directory).filter((name) => {
+    if (!name.toLowerCase().endsWith('.json')) return false;
+    requireContract(name.endsWith('.json'), 'backend-task-alias');
+    return true;
+  });
+}
+
+// The host may move between case-sensitive and case-insensitive filesystems.
+// Reserve both future archive names even before either file has been written.
+function checkArchiveNames(
+  home: string,
+  projectId: string,
+  bindings: Iterable<string>,
+  assigned: Set<string>,
+) {
+  const names = new Map<string, { name: string; taskId: string }>();
+  for (const taskId of new Set([...bindings, ...assigned])) {
+    for (const name of [taskId + '.json', taskId + '.run.json']) {
+      const key = name.toLowerCase();
+      requireContract(!names.has(key), 'backend-task-alias');
+      names.set(key, { name, taskId });
+    }
+  }
+  for (const entry of inventoryEntries(join(home, 'backend-starts', projectId))) {
+    const owner = names.get(entry.toLowerCase());
+    requireContract(
+      owner === undefined || (owner.name === entry && assigned.has(owner.taskId)),
+      'backend-task-alias',
+    );
+  }
 }
 
 // Older, unbound assignments may predate seals. If a seal survives, verify its
@@ -997,6 +1028,15 @@ export function inspectTaskBindings(
       project.workspaceId === binding.workspaceId,
     'backend-registration-binding',
   );
+  const compatibleProject = (name: string) =>
+    name === projectId || name.toLowerCase() !== projectId.toLowerCase();
+  requireContract(
+    bindings.every((row) => compatibleProject(row.projectId)) &&
+      ['backend-assignments', 'backend-bindings', 'backend-starts'].every((parent) =>
+        inventoryEntries(join(policy.home, parent)).every(compatibleProject),
+      ),
+    'backend-task-alias',
+  );
   // Match the assignment owner's alias rule even before an assignment exists.
   const tasks = new Map<string, BackendBinding>(),
     names = new Map<string, string>(),
@@ -1010,7 +1050,7 @@ export function inspectTaskBindings(
       'backend-policy-changed',
     );
     requireContract(row.card.startsWith(project.cardRoot + '/'), 'card-outside-root');
-    const name = basename(row.card);
+    const name = basename(row.card).normalize('NFC').toUpperCase();
     const origin = digest(readProjectFile(row.workspaceRoot, row.card));
     requireContract(!names.has(name) && !origins.has(origin), 'backend-task-alias');
     tasks.set(row.taskId, row);
@@ -1019,13 +1059,17 @@ export function inspectTaskBindings(
   }
   const directory = projectDirectory(policy.home, projectId);
   const assignments: Record<string, string> = {};
+  const assigned = new Set<string>();
   const seals = new Set(projectRecords(dirname(bindingPath(policy.home, binding))));
   for (const name of projectRecords(directory)) {
     const prior = readProjectAssignment(directory, projectId, name);
     requireContract(allowAssigned || prior.taskId !== taskId, 'backend-assignment-conflict');
+    assigned.add(prior.taskId);
     const target = tasks.get(prior.taskId);
     requireContract(
-      names.get(prior.cardName) === target?.taskId && origins.get(prior.origin) === target?.taskId,
+      (target === undefined || basename(target.card) === prior.cardName) &&
+        names.get(prior.cardName.normalize('NFC').toUpperCase()) === target?.taskId &&
+        origins.get(prior.origin) === target?.taskId,
       'backend-task-alias',
     );
     const sealed = seals.delete(name);
@@ -1044,6 +1088,7 @@ export function inspectTaskBindings(
   }
   // The seal is published first. Its survival alone cannot establish a free ID.
   requireContract(seals.size === 0, 'backend-assignment-binding-conflict');
+  checkArchiveNames(policy.home, projectId, tasks.keys(), assigned);
   return { policy: { ...common, bindings }, scope: { ...common, binding }, assignments };
 }
 

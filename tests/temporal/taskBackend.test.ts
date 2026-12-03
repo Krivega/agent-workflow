@@ -742,6 +742,87 @@ describe('host preparation policy', () => {
     return { f, a, b, set, read };
   }
 
+  it.each([
+    ['task', 'task.run'],
+    ['task.run', 'task'],
+    ['task', 'TASK'],
+    ['Task.Run', 'TASK'],
+  ])(
+    'rejects future archive aliases %s and %s in both bindings and historical assignments',
+    (left, right) => {
+      const { f, a, b, set } = setup();
+      const current = { ...a, taskId: left };
+      const other = { ...b, taskId: right };
+      const read = () => scopedTaskPolicy(f.root, a.projectId, left);
+      set([current, other]);
+      expect.soft(read).toThrow('backend-task-alias');
+      set([current]);
+      mkdirSync(dirname(f.path), { recursive: true });
+      writeFileSync(
+        join(dirname(f.path), right + '.json'),
+        JSON.stringify({
+          ...f.row,
+          taskId: right,
+          cardName: 'two.md',
+          origin: files.digest('Alternate card'),
+        }),
+      );
+      expect.soft(read).toThrow('backend-task-alias');
+      expect(existsSync(join(f.home, 'backend-starts'))).toBe(false);
+    },
+  );
+
+  it('rejects project aliases in policy and retained inventory, including on case-sensitive hosts', () => {
+    const { f, a, b, set, read } = setup();
+    set([a, { ...b, projectId: 'Project' }]);
+    expect.soft(read).toThrow('backend-task-alias');
+    set([a]);
+    for (const parent of ['backend-assignments', 'backend-bindings', 'backend-starts']) {
+      const directory = join(f.home, parent, 'Project');
+      mkdirSync(directory, { recursive: true });
+      expect.soft(read).toThrow('backend-task-alias');
+      rmSync(directory, { recursive: true });
+    }
+    set([a, { ...b, taskId: 'task.runner' }]);
+    expect(read().scope.binding).toEqual(a);
+  });
+
+  it('checks surviving archive spelling and card aliases without changing old readers', () => {
+    const { f, a, b, set, read } = setup();
+    const directory = join(f.home, 'backend-starts', a.projectId);
+    mkdirSync(directory, { recursive: true });
+    const file = join(directory, 'TASK.RUN.JSON');
+    writeFileSync(file, 'unresolved');
+    expect(read).toThrow('backend-task-alias');
+    unlinkSync(file);
+    mkdirSync(dirname(f.path), { recursive: true });
+    writeFileSync(join(dirname(f.path), '.pending-unpublished'), 'temporary');
+    const mixed = join(dirname(f.path), 'other.JSON');
+    writeFileSync(mixed, 'unresolved');
+    expect(read).toThrow('backend-task-alias');
+    unlinkSync(mixed);
+    const folder = join(f.root, 'tasks', 'other');
+    mkdirSync(folder);
+    writeFileSync(join(folder, 'ONE.md'), 'Different contents');
+    set([a, { ...b, card: 'tasks/other/ONE.md' }]);
+    expect(read).toThrow('backend-task-alias');
+    set([a]);
+    const prior = {
+      ...f.row,
+      taskId: b.taskId,
+      cardName: 'two.md',
+      origin: files.digest('Alternate card'),
+    };
+    writeFileSync(join(dirname(f.path), 'two.json'), JSON.stringify(prior));
+    writeFileSync(join(directory, 'two.run.json'), 'historical');
+    writeFileSync(join(directory, '.origin-unrelated'), 'retained');
+    const orphan = join(directory, 'task.json');
+    writeFileSync(orphan, 'unresolved');
+    expect(read).toThrow('backend-task-alias');
+    unlinkSync(orphan);
+    expect(read().scope.binding).toEqual(a);
+  });
+
   it('retains real assignments and verifies the same registration after a second project', () => {
     const { f, a, b } = setup();
     function seed(projectId: string) {

@@ -3813,6 +3813,24 @@ describe('host preparation', () => {
     return { current, host, request, register };
   }
 
+  it('refuses a future archive collision before publishing and before sending an already reserved task', async () => {
+    const test = await setup(false);
+    const { host, request } = registration(test);
+    const original = readFileSync(test.file);
+    test.open().registerPreparation();
+    await test.approve();
+    const nonce = test.open().reserve();
+    for (const taskId of ['one.run', 'ONE', 'ONE.RUN']) {
+      expect(() => registerHostTask(host, { ...request, taskId })).toThrow('backend-task-alias');
+      expect(readFileSync(test.file)).toEqual(original);
+      expect(existsSync(join(test.f.home, 'backend-registrations'))).toBe(false);
+    }
+    test.write({ ...test.policy, bindings: [test.a, { ...test.b, taskId: 'one.run' }] });
+    const send = vi.fn(() => undefined);
+    expect(() => test.open().send(nonce, send)).toThrow('backend-task-alias');
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it('keeps both v3 assignments readable and returns the original receipt after B is assigned', async () => {
     const test = await setup(false);
     const { f, base, a, b } = test;
