@@ -1086,6 +1086,9 @@ export function createTaskDispatchService(settings: {
   // Local trusted host only. This method is deliberately absent from dispatch()
   // and grants no additional operation to remote peers.
   return Object.assign(server, {
+    preparedRevocation(host: Omit<Parameters<typeof hostStartAdmission>[0], 'directory'>) {
+      return hostStartAdmission({ ...host, directory: root }).receiveRevocation;
+    },
     preparedTrial(
       host: Omit<Parameters<typeof hostStartAdmission>[0], 'directory'>,
       fingerprint: string,

@@ -12,7 +12,9 @@ import {
   WorkflowIdConflictPolicy,
   WorkflowIdReusePolicy,
 } from '@temporalio/common';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { PassThrough, type Readable, type Writable } from 'node:stream';
+import { requestStartRevocation } from '../../src/client/taskStartRevocationDelivery.js';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
@@ -3974,6 +3976,273 @@ describe('host preparation', () => {
     };
   }
 
+  function localChannel() {
+    const input = new PassThrough(),
+      output = new PassThrough();
+    return { host: { input, output }, chat: { input: output, output: input } };
+  }
+
+  it.each([false, true])(
+    'delivers a local withdrawal and checks the exact receipt (template %s)',
+    async (template) => {
+      const { open, f, base, preparation, preview, approve, authorize } = await setup(template);
+      const { revoke, warning } = open().registerPreparation();
+      const service = () =>
+        createTaskDispatchService({
+          tls: {},
+          root: base.directory,
+          projects: [],
+          rights: () => {
+            throw new Error('no start rights');
+          },
+          taskQueue: f.config.taskQueue,
+          client: {
+            connection: { options: { address: f.config.address } },
+            options: { namespace: f.config.namespace },
+          } as unknown as Client,
+        }).preparedRevocation({ ...base, preparation, sourceTimeMs: () => 1000 });
+      const shown: string[] = [];
+      const call = async (request: Parameters<typeof requestStartRevocation>[1]) => {
+        const { host, chat } = localChannel();
+        const [, result] = await Promise.all([
+          service()(host),
+          requestStartRevocation(chat, request, (line) => {
+            shown.push(line);
+            return true;
+          }),
+        ]);
+        return result.state;
+      };
+      expect(await call({ action: 'display' })).toBe('preview');
+      expect(shown).toEqual([warning + '\n' + revoke]);
+      expect(open().preview().publicationText).toEqual(preview.publicationText);
+      let nonce = '';
+      if (template) {
+        await approve();
+        nonce = open().reserve();
+      }
+      authorize.mockClear();
+      const source = f.agree(revoke, 'withdraw');
+      const request = { action: 'deliver' as const, revoke, source };
+      vi.spyOn(Date, 'now').mockReturnValue(1250);
+      expect(await call({ ...request, action: 'inspect' })).toBe('unknown');
+      expect(shown.at(-1)).toContain('На момент сверки отправка не допущена');
+      expect(open().status(null).receipt).toBeNull();
+      expect(await call(request)).toBe('accepted');
+      expect(shown.at(-2)).toMatch(/0 мс.*ещё возможен/);
+      expect(shown.at(-1)).toMatch(/принял отзыв.*250 мс.*запрещён/);
+      expect(await call({ ...request, action: 'inspect' })).toBe('accepted');
+      expect(
+        await call({ ...request, action: 'inspect', source: f.agree(revoke, 'another') }),
+      ).toBe('other');
+      expect(shown.at(-1)).toMatch(/другого сообщения/);
+      expect(shown.join(' ')).not.toContain(f.transcript);
+      const send = vi.fn(() => undefined);
+      expect(() => open().send(nonce, send)).toThrow();
+      expect(send).not.toHaveBeenCalled();
+      expect(authorize).not.toHaveBeenCalled();
+    },
+  );
+
+  it('crosses inherited pipes in a separate client process without a sender path', async () => {
+    const { open, f } = await setup(false);
+    const { revoke } = open().registerPreparation();
+    let source: ReturnType<typeof f.agree> | undefined;
+    for (const action of ['display', 'deliver', 'inspect']) {
+      const child = spawn(
+        process.execPath,
+        [
+          '--permission',
+          '--allow-fs-read=' + fileURLToPath(new URL('../../', import.meta.url)),
+          '--input-type=module',
+          '-e',
+          `
+          import { registerHooks } from 'node:module';
+          // Resolve source imports without a compiler worker or write access.
+          registerHooks({ resolve(id, context, next) {
+            return next(id.endsWith('.js') ? id.slice(0, -3) + '.ts' : id, context);
+          } });
+          await import('./examples/temporal-host/task-revocation.mjs');
+        `,
+        ],
+        {
+          stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe'],
+          timeout: 7000,
+          env: { PATH: process.env.PATH },
+        },
+      );
+      if (action === 'deliver') {
+        source = f.agree(revoke, 'withdraw');
+        child.stdout!.destroy();
+      }
+      child.stdin!.end(
+        JSON.stringify(action === 'display' ? { action } : { action, revoke, source }),
+      );
+      const done = once(child, 'close');
+      const output: Buffer[] = [];
+      child.stdout!.on('data', (chunk: Buffer) => output.push(chunk));
+      child.stderr!.on('data', (chunk: Buffer) => output.push(chunk));
+      const served = open()
+        .receiveRevocation({
+          input: child.stdio[3] as Readable,
+          output: child.stdio[4] as Writable,
+        })
+        .catch((error: unknown) => error);
+      const result = await done;
+      const shown = Buffer.concat(output).toString();
+      expect(result, shown).toEqual([action === 'deliver' ? 2 : 0, null]);
+      if (action === 'deliver') expect(shown).toContain('показ неполон. Итог операции accepted');
+      expect(await served).toBeUndefined();
+      expect(shown).toContain(action === 'display' ? revoke : source!.user.sha256);
+      expect(shown).not.toContain(f.transcript);
+    }
+  }, 20_000);
+
+  it.each([false, true])(
+    'shows delayed delivery, loses the reply and inspects after reopening (template %s)',
+    async (template) => {
+      const { open, approve, f, base } = await setup(template);
+      const { revoke } = open().registerPreparation();
+      await approve();
+      const nonce = open().reserve();
+      const shown: string[] = [];
+      const show = (line: string) => {
+        shown.push(line);
+        return true;
+      };
+      const { chat, host } = localChannel();
+      const dropped = new PassThrough();
+      dropped.resume();
+      const send = vi.fn(() => {
+        const source = f.agree(revoke, 'withdraw');
+        const request = { action: 'deliver' as const, revoke, source };
+        const response = requestStartRevocation(chat, request, show);
+        return { request, response };
+      });
+      vi.useFakeTimers({ toFake: ['performance', 'setInterval', 'clearInterval'] });
+      const { request, response } = open().send(nonce, send);
+      try {
+        vi.advanceTimersByTime(2000);
+        expect(shown.at(-1)).toMatch(/2000 мс.*ещё возможен/);
+        const pending = localChannel();
+        const [, inspected] = await Promise.all([
+          open().receiveRevocation(pending.host),
+          requestStartRevocation(pending.chat, { ...request, action: 'inspect' }, show),
+        ]);
+        expect(inspected.state).toBe('unknown');
+        expect(inspected.message).toContain(nonce);
+        expect(inspected.message).toMatch(/нет местного замера ожидания.*Текущая сверка/);
+        await open().receiveRevocation({ input: host.input, output: dropped });
+        host.output.end();
+        expect((await response).state).toBe('unknown');
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(shown.at(-1)).toContain('без повторной доставки');
+      const before = readdirSync(base.directory, { recursive: true });
+      const next = localChannel();
+      await Promise.all([
+        open().receiveRevocation(next.host),
+        requestStartRevocation(next.chat, { ...request, action: 'inspect' }, show),
+      ]);
+      expect(shown.at(-1)).toContain(nonce);
+      expect(shown.at(-1)).toMatch(/нет сопоставимых.*Остановка не подтверждена/);
+      expect(readdirSync(base.directory, { recursive: true })).toEqual(before);
+      expect(() => open().send(nonce, send)).toThrow();
+      expect(() => open().beginEffect(nonce, send)).toThrow();
+      expect(send).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('rejects crossed bindings, verifies the actual source and preserves disputed prohibitions', async () => {
+    const { open, f, approve } = await setup(false);
+    const { revoke } = open().registerPreparation();
+    await approve();
+    const nonce = open().reserve();
+    const source = f.agree(revoke, 'withdraw');
+    const request = { action: 'deliver' as const, revoke, source };
+    const shown: string[] = [];
+    const call = async (
+      value: typeof request | (Omit<typeof request, 'action'> & { action: 'inspect' }),
+    ) => {
+      const { chat, host } = localChannel();
+      const [, reply] = await Promise.all([
+        open()
+          .receiveRevocation(host)
+          .catch(() => undefined),
+        requestStartRevocation(chat, value, (line) => {
+          shown.push(line);
+          return true;
+        }),
+      ]);
+      return reply.state;
+    };
+    for (const value of [
+      { ...request, revoke: revoke + 'x' },
+      { ...request, source: { ...source, transcript: source.transcript + 'x' } },
+      { ...request, source: { ...source, turnId: 'other' } },
+      { ...request, directory: f.root },
+      { ...request, source: f.agree(revoke + ' ', 'inexact') },
+    ])
+      expect(await call(value)).toBe('unknown');
+    expect(await call({ ...request, action: 'inspect' })).toBe('unknown');
+    expect(open().status(null).receipt).toBeNull();
+    renameSync(join(f.home, 'backend-assignments'), join(f.root, 'missing'));
+    expect(await call({ ...request, action: 'inspect' })).toBe('unknown');
+    expect(shown.at(-1)).toContain('Неизвестно, была ли допущена отправка');
+    expect(await call(request)).toBe('accepted');
+    expect(shown.at(-1)).toMatch(
+      /Неизвестно, была ли допущена отправка.*Остановка не подтверждена/,
+    );
+    expect(shown.at(-1)).toContain(nonce);
+  });
+
+  it('keeps delivery independent of a failed display and reports both outcomes', async () => {
+    const { open, f } = await setup(false);
+    const { revoke } = open().registerPreparation();
+    const source = f.agree(revoke, 'withdraw');
+    for (const action of ['display', 'deliver', 'inspect'] as const) {
+      const { chat, host } = localChannel();
+      const request = action === 'display' ? { action } : { action, revoke, source };
+      const [, result] = await Promise.all([
+        open().receiveRevocation(host),
+        requestStartRevocation(chat, request, () => {
+          if (action === 'deliver') throw new Error('display unavailable');
+          return false;
+        }),
+      ]);
+      expect(result).toMatchObject({
+        state: action === 'display' ? 'preview' : 'accepted',
+        shown: false,
+      });
+    }
+  });
+
+  it('bounds both ends of an idle exchange and rejects oversized and crossed replies', async () => {
+    const { open } = await setup(false);
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+    const { host, chat } = localChannel();
+    const idle = open().receiveRevocation(host);
+    const pending = requestStartRevocation(localChannel().chat, { action: 'display' }, () => true);
+    deadline.abort();
+    await expect(idle).rejects.toThrow();
+    expect(await pending).toMatchObject({ state: 'unknown' });
+    expect(timeout).toHaveBeenCalledWith(30_000);
+    timeout.mockRestore();
+    chat.input.destroy();
+    for (const body of [
+      'x'.repeat(8193),
+      JSON.stringify({ ref: 'another', state: 'accepted', message: 'untrusted' }),
+    ]) {
+      const { chat } = localChannel();
+      chat.input.end(body);
+      const result = await requestStartRevocation(chat, { action: 'display' }, () => true);
+      expect(result.state).toBe('unknown');
+      expect(result.message).not.toContain('untrusted');
+    }
+  });
+
   function registration(test: Awaited<ReturnType<typeof setup>>) {
     const { f, b, base } = test;
     const { owner, hostId, generation } = f.config.registration;
@@ -5725,6 +5994,13 @@ describe('host preparation', () => {
       fail.mockRestore();
       const writes = vi.spyOn(artifactFiles, 'publishFile');
       expect(open().status(null)).toMatchObject({ unknown: true, hold: true, receipt });
+      const { host, chat } = localChannel();
+      const [, checked] = await Promise.all([
+        open().receiveRevocation(host),
+        requestStartRevocation(chat, { action: 'inspect', revoke, source: request }, () => true),
+      ]);
+      expect(checked.state).toBe('accepted');
+      expect(checked.message).toContain('Независимая отметка запрета не подтверждена');
       expect(open().status(null).message).toMatch(/восстановлен/);
       expect(() => open().accept(f.agree(revoke, 'different'))).toThrow();
       expect(writes).not.toHaveBeenCalled();

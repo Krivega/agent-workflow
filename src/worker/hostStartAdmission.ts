@@ -18,7 +18,8 @@ import {
   type StartScope,
 } from '../client/taskStartRevocation.js';
 import type { ArtifactRef } from '../contracts/preparation.js';
-import { identifier, object, requireContract, text } from '../contracts/project.js';
+import { answerRevocation, type RevocationPipes } from '../client/taskStartRevocationDelivery.js';
+import { exactFields, identifier, object, requireContract, text } from '../contracts/project.js';
 import { controlRef } from '../policy/readerControl.js';
 import { parseTaskHumanTarget } from '../policy/taskHuman.js';
 import {
@@ -422,7 +423,7 @@ export function hostStartAdmission(settings: {
     };
   }
 
-  return {
+  const admission = {
     trial,
     // Only the host enrolling a known new preparation may initialize storage.
     // All resumed operations, including showing the preview, require the record.
@@ -660,4 +661,78 @@ export function hostStartAdmission(settings: {
       }
     },
   };
+  function receiveRevocation(pipes: RevocationPipes) {
+    return answerRevocation(pipes, (request) => {
+      if (request.action === 'display') {
+        exactFields(request, ['action']);
+        const { warning, revoke } = admission.preview();
+        return { state: 'preview', message: warning + '\n' + revoke };
+      }
+      exactFields(request, ['action', 'revoke', 'source']);
+      const source = object(request.source);
+      const user = object(source.user);
+      exactFields(source, ['transcript', 'turnId', 'user']);
+      exactFields(user, ['line', 'sha256']);
+      requireContract(
+        (request.action === 'deliver' || request.action === 'inspect') &&
+          request.revoke === preview.revoke &&
+          source.transcript === transcript &&
+          typeof user.line === 'number' &&
+          Number.isSafeInteger(user.line) &&
+          user.line > 0,
+        conflict,
+      );
+      const primary = {
+        transcript,
+        turnId: identifier(source.turnId),
+        user: { line: user.line, sha256: controlRef({ sha256: user.sha256, bytes: 0 }).sha256 },
+      };
+      if (request.action === 'deliver') {
+        try {
+          admission.accept(primary);
+        } catch {
+          // A partial write or another prohibition may already be durable.
+          // Read only. Never repair or replay an uncertain acceptance here.
+        }
+      }
+      const status = admission.status(null);
+      if (status.receipt === null) {
+        const sent =
+          status.mayHaveSent === null
+            ? 'Неизвестно, была ли допущена отправка. '
+            : status.mayHaveSent
+              ? 'Отправка уже допущена. '
+              : 'На момент сверки отправка не допущена. ';
+        const number =
+          status.startNonce === null ? '' : 'Сверьте номер ' + status.startNonce + '. ';
+        return {
+          state: 'unknown',
+          message:
+            sent +
+            number +
+            'Удерживайте действия. Сверьте то же сообщение без повтора. Остановка не подтверждена.',
+        };
+      }
+      if (!same(status.receipt.source, primary))
+        return {
+          state: 'other',
+          message:
+            'Приём этого сообщения не подтверждён. Действует запрет по квитанции другого сообщения. ' +
+            status.message,
+        };
+      return {
+        state: 'accepted',
+        message:
+          'Квитанция сообщения ' +
+          primary.turnId +
+          ', строка ' +
+          primary.user.line +
+          ', SHA-256 ' +
+          primary.user.sha256 +
+          '. ' +
+          status.message,
+      };
+    });
+  }
+  return { ...admission, receiveRevocation };
 }
