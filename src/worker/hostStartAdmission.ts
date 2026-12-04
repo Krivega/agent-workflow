@@ -41,6 +41,7 @@ import {
   submitDispatch,
   trialQueue,
   verifyPreparedRun,
+  withTrialClient,
   type PreparedAssignment,
   type PreparedReservation,
   type TrialSender,
@@ -484,11 +485,16 @@ export function hostStartAdmission(settings: {
       );
       return { assignment, decision, recorded, origin: state.origin, names, state };
     }
-    async function verify(startNonce: string, candidate: string | undefined, record: boolean) {
+    async function verify(
+      open: () => TrialSender['client'],
+      startNonce: string,
+      candidate: string | undefined,
+      record: boolean,
+    ) {
       try {
         const before = read(startNonce);
         const runId = await verifyPreparedRun(
-          sender.client,
+          open(),
           before.assignment,
           candidate ?? before.origin?.runId,
           before.origin !== undefined,
@@ -512,23 +518,30 @@ export function hostStartAdmission(settings: {
       }
     }
     return {
-      async send(startNonce: string) {
-        const { assignment } = decide(startNonce, (reservation, head) =>
-          preparedAssignment(sender, root, binding, reservation, head),
-        );
-        try {
-          const handle = await submitDispatch(
-            sender.client,
-            assignment.workflowType,
-            assignment.options,
-          );
-          return await verify(startNonce, text(handle.firstExecutionRunId), false);
-        } catch (cause) {
-          throw new Error(unknown, { cause });
-        }
-      },
-      inspect: (startNonce: string, candidate?: string) => verify(startNonce, candidate, false),
-      record: (startNonce: string, candidate?: string) => verify(startNonce, candidate, true),
+      send: (startNonce: string) =>
+        withTrialClient(sender, async (open) => {
+          const { assignment } = decide(startNonce, (reservation, head) => {
+            const fixed = preparedAssignment(sender, root, binding, reservation, head);
+            // Validate the dedicated transport before the durable decision.
+            // A losing caller never even allocates a channel.
+            open();
+            return fixed;
+          });
+          try {
+            const handle = await submitDispatch(
+              open(),
+              assignment.workflowType,
+              assignment.options,
+            );
+            return await verify(open, startNonce, text(handle.firstExecutionRunId), false);
+          } catch (cause) {
+            throw new Error(unknown, { cause });
+          }
+        }),
+      inspect: (startNonce: string, candidate?: string) =>
+        withTrialClient(sender, (open) => verify(open, startNonce, candidate, false)),
+      record: (startNonce: string, candidate?: string) =>
+        withTrialClient(sender, (open) => verify(open, startNonce, candidate, true)),
     };
   }
 

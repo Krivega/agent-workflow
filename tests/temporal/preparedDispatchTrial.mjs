@@ -1,7 +1,7 @@
 // Disposable host for taskStartAdmission.test.ts. Run in its own process so
 // neither a thrown SDK error nor an abrupt exit can leave an in-memory grant.
 import { appendFileSync, readFileSync } from 'node:fs';
-import { Client, Connection } from '@temporalio/client';
+import { Client, Connection, WorkflowClient } from '@temporalio/client';
 import { artifactStore } from '../../src/adapters/artifacts/files.ts';
 import { nativeTaskSource } from '../../src/adapters/codex/nativeTaskSource.ts';
 import { createTaskDispatchService } from '../../src/worker/taskDispatch.ts';
@@ -17,10 +17,10 @@ const connection = Connection.lazy(t.connection);
 const client = new Client({ connection, namespace: 'default', identity: t.taskQueue });
 const trace = (event) =>
   appendFileSync(file + '.trace', JSON.stringify(event) + '\n', { mode: 0o600 });
-const start = client.workflow.start.bind(client.workflow);
-client.workflow.start = (type, options) => {
+const start = WorkflowClient.prototype.start;
+WorkflowClient.prototype.start = function (type, options) {
   trace({ type, options });
-  return start(type, options);
+  return start.call(this, type, options);
 };
 const sender = createTaskDispatchService({
   tls: {},
@@ -39,7 +39,7 @@ const sender = createTaskDispatchService({
   },
   t.right.fingerprint,
 );
-if (t.interrupt) connection.withDeadline = () => process.exit(73);
+if (t.interrupt) Connection.prototype.withDeadline = () => process.exit(73);
 try {
   trace({ unexpected: await sender.send(t.nonce) });
 } catch (error) {

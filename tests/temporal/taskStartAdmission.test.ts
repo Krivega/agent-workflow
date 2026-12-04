@@ -131,6 +131,7 @@ vi.mock('@krivega/agent-workflow/local-task', () => import('../../src/client/loc
 
 const transport = vi.hoisted(() => ({
   lazy: vi.fn(),
+  trial: vi.fn(),
   client: vi.fn(),
   start: vi.fn(),
   close: vi.fn(async () => {}),
@@ -163,6 +164,7 @@ vi.mock('@temporalio/client', async (importOriginal) => ({
     constructor(readonly options: { connection: unknown; namespace: string }) {
       this.connection = options.connection;
       transport.client(options);
+      Object.assign(this, transport.trial(options));
     }
     readonly workflow = { start: transport.start, getHandle: transport.handle };
   },
@@ -208,6 +210,7 @@ afterEach(async () => {
       .splice(0)
       .map((server) => new Promise<void>((complete) => server.close(() => complete()))),
   );
+  transport.trial.mockReset();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -3873,6 +3876,8 @@ describe('host preparation', () => {
       );
   }
 
+  const actualSdk = vi.importActual<typeof temporalClient>('@temporalio/client');
+
   function trialQueue() {
     return 'aw-prepared-trial-' + randomBytes(16).toString('hex');
   }
@@ -3892,7 +3897,15 @@ describe('host preparation', () => {
     const rights = vi.fn(() => [
       { fingerprint, projectId: 'neutral', start: true, terminate: false },
     ]);
+    const sdk = await actualSdk;
     function reopen(client: Client, actor = fingerprint) {
+      const real = client instanceof sdk.Client;
+      transport.lazy.mockImplementation((options: temporalClient.ConnectionOptions) =>
+        real ? sdk.Connection.lazy(options) : { options, close: transport.close },
+      );
+      transport.trial.mockImplementation((options: temporalClient.ClientOptions) =>
+        options.identity === undefined ? undefined : real ? new sdk.Client(options) : client,
+      );
       return createTaskDispatchService({
         tls: {},
         client,
@@ -3938,7 +3951,9 @@ describe('host preparation', () => {
     await expect(t.reopen(client).send('wrong')).rejects.toThrow();
     await expect(t.reopen(client).send(t.nonce)).rejects.toThrow(/unknown/);
     expect(t.open().status(null)).toMatchObject({ mayHaveSent: true });
+    transport.lazy.mockClear();
     await expect(t.reopen(client).send(t.nonce)).rejects.toThrow(/unknown/);
+    expect(transport.lazy).not.toHaveBeenCalled();
     await expect(t.reopen(client).inspect(t.nonce)).rejects.toThrow(/unknown/);
     expect(start).not.toHaveBeenCalled();
   });
@@ -4326,6 +4341,56 @@ describe('host preparation', () => {
 
   // Explicit service profile. Ordinary unit runs must never start a server.
   if (process.env.AW_PREPARED_TRIAL_SDK === '1') {
+    it('rejects channel-level handlers before deciding and never uses a disguised service channel', async () => {
+      const sdk = await vi.importActual<typeof temporalClient>('@temporalio/client');
+      const env = await trialServer();
+      let boundary: Awaited<ReturnType<typeof lostReplyBoundary>> | undefined;
+      let connection: temporalClient.Connection | undefined;
+      try {
+        boundary = await lostReplyBoundary(env.address);
+        const t = await trialFixture(false, boundary.address);
+        const injected = vi.fn(() => {
+          throw new Error('unexpected service channel use');
+        });
+        const options = trialOptions(t).connection;
+        const channelArgs = { ...options.channelArgs, interceptors: [injected] };
+        connection = sdk.Connection.lazy({ ...options, channelArgs });
+        const client = new sdk.Client({ connection, identity: t.taskQueue, namespace: 'default' });
+        await expect(t.reopen(client).send(t.nonce)).rejects.toThrow(/trial-required/);
+        expect(t.open().status(null).mayHaveSent).toBe(false);
+        expect(boundary.starts).toHaveLength(0);
+        expect(injected).not.toHaveBeenCalled();
+        // grpc-js already captured the handler. Removing its public description
+        // cannot turn this connection into a trustworthy transport.
+        Reflect.deleteProperty(connection.options.channelArgs, 'interceptors');
+        await expect(t.reopen(client).send(t.nonce)).rejects.toThrow(/unknown/);
+        expect(boundary.starts).toHaveLength(1);
+        expect(boundary.discarded).toEqual(['0']);
+        const receipt = await t.reopen(client).record(t.nonce);
+        expect(receipt.receipt).toBeTruthy();
+        expect(injected).not.toHaveBeenCalled();
+        await env.client.workflow
+          .getHandle(t.base.scope.target.workflowId, receipt.runId)
+          .terminate('isolated test');
+        console.info(
+          JSON.stringify({
+            rejectedCalls: 0,
+            serviceChannelCalls: injected.mock.calls.length,
+            ownedWireCalls: boundary.starts.length,
+          }),
+        );
+      } finally {
+        try {
+          await connection?.close();
+        } finally {
+          try {
+            await boundary?.close();
+          } finally {
+            await env.teardown();
+          }
+        }
+      }
+    }, 60000);
     it('rejects two real roots with identical SDK input, memo and identity before recording either', async () => {
       const sdk = await vi.importActual<typeof temporalClient>('@temporalio/client');
       const env = await trialServer();
@@ -4334,7 +4399,7 @@ describe('host preparation', () => {
         const t = await trialFixture(false, env.address);
         connection = sdk.Connection.lazy(trialOptions(t).connection);
         const client = new sdk.Client({ connection, identity: t.taskQueue, namespace: 'default' });
-        const calls = vi.spyOn(client.workflow, 'start');
+        const calls = vi.spyOn(sdk.WorkflowClient.prototype, 'start');
         const sender = t.reopen(client);
         const original = await sender.send(t.nonce);
         const [type, options] = calls.mock.calls[0]!;
@@ -4393,7 +4458,7 @@ describe('host preparation', () => {
           await runTrialProcess(interrupted, true);
           expect(interrupted.open().status(null)).toMatchObject({ mayHaveSent: true });
           const afterExit = create(interrupted);
-          const noCall = vi.spyOn(afterExit.workflow, 'start');
+          const noCall = vi.spyOn(sdk.WorkflowClient.prototype, 'start');
           await expect(interrupted.reopen(afterExit).send(interrupted.nonce)).rejects.toThrow(
             /unknown/,
           );
@@ -4427,7 +4492,7 @@ describe('host preparation', () => {
           renameSync(archive + '.json', join(t.f.root, 'stale-start.json'));
           renameSync(archive + '.run.json', join(t.f.root, 'stale-run.json'));
           const second = create(t);
-          const retries = vi.spyOn(second.workflow, 'start');
+          const retries = noCall;
           const reopened = t.reopen(second);
           await expect(reopened.send(t.nonce)).rejects.toThrow(/unknown/);
           expect(retries).not.toHaveBeenCalled();
@@ -4438,6 +4503,8 @@ describe('host preparation', () => {
           t.open().accept(t.f.agree(t.revoke, 'withdraw'));
           await env.client.workflow.getHandle(workflowId, original).terminate('isolated test');
           const options = calls[0]!.options!;
+          const retryCount = retries.mock.calls.length;
+          retries.mockRestore();
           const foreign = await env.client.workflow.start(calls[0]!.type!, {
             ...options,
             workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE,
@@ -4451,7 +4518,7 @@ describe('host preparation', () => {
             /unknown/,
           );
           await foreign.terminate('isolated test');
-          expect(retries).not.toHaveBeenCalled();
+          expect(retryCount).toBe(0);
           expect(boundary.starts).toHaveLength(1);
           console.info(
             JSON.stringify({
@@ -4459,10 +4526,10 @@ describe('host preparation', () => {
               original,
               foreign: foreign.firstExecutionRunId,
               receipt,
-              interruptedBeforeSdk: noCall.mock.calls.length,
+              interruptedBeforeSdk: retryCount,
               firstCalls: calls.length,
               errors: trace.filter((row) => row.error !== undefined),
-              retries: retries.mock.calls.length,
+              retries: retryCount,
               wire: boundary.starts,
               discarded: boundary.discarded,
               argumentsHash: digest(JSON.stringify(options.args)),

@@ -1,5 +1,5 @@
 import { isDeepStrictEqual as same } from 'node:util';
-import type { Client } from '@temporalio/client';
+import { Client, Connection } from '@temporalio/client';
 import {
   defaultPayloadConverter,
   WorkflowIdConflictPolicy,
@@ -67,6 +67,42 @@ export function trialQueue(queue: string) {
   return /^aw-prepared-trial-[a-f0-9]{32}$/u.test(queue);
 }
 
+// grpc-js can retain channel handlers even after callers edit the public
+// options. Never send or verify through that channel. Compare the advertised
+// configuration with SDK defaults only to reject unsupported service setups.
+// No credentials, handlers, plugins or mutable options cross into the trial.
+export async function withTrialClient<T>(
+  sender: TrialSender,
+  run: (open: () => Client) => Promise<T>,
+) {
+  const { address, namespace, taskQueue } = sender.route;
+  requireContract(
+    /^127\.0\.0\.1:[0-9]+$/u.test(address) && trialQueue(taskQueue),
+    'task-dispatch-trial-required',
+  );
+  let connection: Connection | undefined;
+  let client: Client | undefined;
+  function open() {
+    if (client !== undefined) return client;
+    connection = Connection.lazy({
+      address,
+      interceptors: [],
+      channelArgs: { 'grpc.enable_retries': 0 },
+    });
+    requireContract(
+      same(object(sender.client.connection).options, connection.options),
+      'task-dispatch-trial-required',
+    );
+    client = new Client({ connection, namespace, identity: taskQueue });
+    return client;
+  }
+  try {
+    return await run(open);
+  } finally {
+    await connection?.close();
+  }
+}
+
 export function preparedAssignment(
   sender: TrialSender,
   directory: string,
@@ -80,17 +116,10 @@ export function preparedAssignment(
     conflict,
   );
   const { registration, ...route } = dispatch.route;
-  const connection = object(object(sender.client.connection).options);
   const workflow = sender.client.workflow.options;
   const { identity, loadedDataConverter } = workflow;
-  // An SDK interceptor can retry an ambiguous Start. grpc-js also supports
-  // transparent retries below that interceptor. Require both to be disabled
-  // on the dedicated sender connection before committing the decision.
   requireContract(
-    connection.address === route.address &&
-      same(connection.interceptors, []) &&
-      object(connection.channelArgs)['grpc.enable_retries'] === 0 &&
-      workflow.namespace === route.namespace &&
+    workflow.namespace === route.namespace &&
       same(workflow.interceptors, []) &&
       loadedDataConverter.payloadConverter === defaultPayloadConverter &&
       same(loadedDataConverter.payloadCodecs, []) &&
@@ -100,9 +129,7 @@ export function preparedAssignment(
   // No handler or public route exists for this version. Only an explicitly
   // isolated local SDK trial may place an execution on its own unused queue.
   requireContract(
-    /^127\.0\.0\.1:[0-9]+$/u.test(route.address) &&
-      trialQueue(route.taskQueue) &&
-      identity === route.taskQueue &&
+    identity === route.taskQueue &&
       same(route, sender.route) &&
       same(sender.authorize(scope.target), registration),
     'task-dispatch-trial-required',
