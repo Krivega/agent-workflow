@@ -1413,6 +1413,9 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
             terminationTask.observeArchive(async () => {});
           }
         });
+        // The termination grant addresses the original Run. Keep this task at
+        // baseline while checking permissions, even if the previous case advanced.
+        passBaseline = false;
         const gateway = dispatchServers.at(-1)!;
         let markIssued!: () => void;
         const issued = new Promise<void>((resolve) => {
@@ -1548,6 +1551,9 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
           ),
         ).toHaveLength(priorStarts + 1);
         const firstRun = dispatched.firstExecutionRunId;
+        expect(
+          await phase(environment.client.workflow.getHandle(dispatched.workflowId), 'baseline'),
+        ).toBe(firstRun);
         const archivePath = join(
           terminated.root,
           'dispatch-journal',
@@ -1732,6 +1738,7 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
           expect(await exact.query('localTaskInput')).toEqual(terminated.input);
           await exact.terminate();
         } finally {
+          passBaseline = true;
           await changed.close();
           await exact.client.connection.close();
           await dispatched.client.connection.close();
