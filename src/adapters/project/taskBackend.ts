@@ -1446,6 +1446,57 @@ export function hostPreparationDirectory(root: string, projectId: string, taskId
   return join(root, 'start-v2-' + digest(JSON.stringify([projectId, taskId])));
 }
 
+// A key can be excluded as unrelated only when every surviving pointer names
+// the same owner. The first snapshot supplies a candidate, never a verdict.
+function inventoryOwner(home: string, projectId: string, path: string): PreparedOwner {
+  protectedDirectory(path);
+  const heads = inventoryEntries(path)
+    .filter((name) => {
+      if (!name.startsWith('withdrawal-')) return true;
+      const hash = name.slice('withdrawal-'.length);
+      requireContract(
+        /^[a-f0-9]{64}$/u.test(hash) && readPrivateFile(join(path, name)).toString() === hash,
+        preparedUnknown,
+      );
+      return false;
+    })
+    .sort((a, b) => Number.parseInt(a, 10) - Number.parseInt(b, 10));
+  requireContract(heads.length > 0, preparedUnknown);
+  const row = object(JSON.parse(readPrivateFile(join(path, heads[0]!)).toString()) as unknown);
+  const value = object(row.owner);
+  const owner = {
+    registrationDirectory: text(value.registrationDirectory),
+    projectId: identifier(value.projectId),
+    taskId: identifier(value.taskId),
+    cardName: text(value.cardName),
+    origin: text(value.origin),
+    directory: text(value.directory),
+  };
+  requireContract(
+    owner.projectId.toLowerCase() === projectId.toLowerCase() &&
+      owner.directory ===
+        hostPreparationDirectory(dirname(owner.directory), owner.projectId, owner.taskId) &&
+      preparedDirectories(
+        [join(home, 'backend-assignments'), external(owner.registrationDirectory)],
+        owner.projectId,
+        owner.taskId,
+        owner,
+      ).includes(path),
+    preparedUnknown,
+  );
+  for (const [index, head] of heads.entries()) {
+    const file = join(path, head);
+    requireContract(
+      head.startsWith(index + '-') &&
+        /^[0-9]+-[a-f0-9]{64}$/u.test(head) &&
+        lstatSync(file).nlink === 1 &&
+        exactSnapshot(file, owner, head),
+      preparedUnknown,
+    );
+  }
+  return owner;
+}
+
 // Resolve only inventory metadata here, never another task's sender journal.
 // Even a remaining card or origin key must prevent fallback after loss of
 // both address keys. A malformed inventory cannot prove absence.
@@ -1459,30 +1510,16 @@ export function preparedTaskDirectory(workspace: string, projectId: string, task
     const project = join(parent, '.prepared-' + identifier(projectId).toLowerCase());
     for (const key of inventoryEntries(project)) {
       const path = join(project, key);
-      protectedDirectory(path);
-      const names = inventoryEntries(path);
-      const name = names.find((value) => /^0-[a-f0-9]{64}$/u.test(value));
-      requireContract(name !== undefined, preparedUnknown);
-      const row = object(JSON.parse(readPrivateFile(join(path, name)).toString()) as unknown);
-      const owner = object(row.owner);
+      const owner = inventoryOwner(home, projectId, path);
       const addressed = preparedDirectories([parent], projectId, taskId).includes(path);
-      if (!addressed && identifier(owner.taskId).toLowerCase() !== taskId.toLowerCase()) continue;
-      const directory = text(owner.directory);
+      if (!addressed && owner.taskId.toLowerCase() !== taskId.toLowerCase()) continue;
       requireContract(
         owner.projectId === projectId &&
           owner.taskId === taskId &&
-          directory === hostPreparationDirectory(dirname(directory), projectId, taskId) &&
           (selected === undefined || same(selected, owner)),
         preparedUnknown,
       );
-      selected = {
-        directory,
-        projectId,
-        taskId,
-        registrationDirectory: text(owner.registrationDirectory),
-        cardName: text(owner.cardName),
-        origin: text(owner.origin),
-      };
+      selected = owner;
       found.push(path);
     }
   }

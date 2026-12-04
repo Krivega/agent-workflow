@@ -4373,19 +4373,66 @@ describe('host preparation', () => {
 
   it('blocks fallback on surviving prepared inventory after losing all task address keys', async () => {
     const t = await trialFixture(false);
+    const sender = t.reopen(trialClient(t).client);
+    await sender.send(t.nonce);
+    await sender.record(t.nonce);
     const route = parsePreparedTaskRegistration(t.f.ordinaryConfig, t.f.workspace);
-    const select = () =>
-      selectPreparedTaskOrigin(t.f.workspace, route, t.base.scope.target.workflowId);
-    for (const parent of [
-      join(t.f.home, 'backend-assignments'),
-      join(dirname(t.a.registration.path), '.agent-workflow-preparations'),
-    ]) {
-      const project = join(parent, '.prepared-' + t.a.projectId);
-      for (const name of readdirSync(project)) {
-        if (!name.startsWith('origin-')) rmSync(join(project, name), { recursive: true });
-      }
-      await expect(select()).rejects.toThrow(/origin-unknown/);
+    const id = t.base.scope.target.workflowId;
+    const select = (workflowId = id) => selectPreparedTaskOrigin(t.f.workspace, route, workflowId);
+    const local = join(t.f.home, 'backend-assignments', '.prepared-' + t.a.projectId);
+    const external = join(
+      dirname(t.a.registration.path),
+      '.agent-workflow-preparations',
+      '.prepared-' + t.a.projectId,
+    );
+    const origin = join(
+      external,
+      readdirSync(external).find((name) => name.startsWith('origin-'))!,
+    );
+    rmSync(local, { recursive: true });
+    for (const name of readdirSync(external)) {
+      const path = join(external, name);
+      if (path !== origin) rmSync(path, { recursive: true });
     }
+    await expect(select()).rejects.toThrow(/origin-unknown/);
+    const first = join(
+      origin,
+      readdirSync(origin).find((name) => name.startsWith('0-'))!,
+    );
+    const original = readFileSync(first);
+    const row = JSON.parse(original.toString()) as {
+      owner: { taskId: string; directory: string };
+      head: string;
+    };
+    row.owner.taskId = 'other';
+    writeFileSync(first, JSON.stringify(row));
+    await expect(select()).rejects.toThrow(/origin-unknown/);
+    // Even a plausible first pointer cannot override the other surviving owners.
+    row.owner.directory = join(
+      dirname(row.owner.directory),
+      'start-v2-' + digest(JSON.stringify([t.a.projectId, 'other'])),
+    );
+    writeFileSync(first, JSON.stringify(row));
+    await expect(select()).rejects.toThrow(/origin-unknown/);
+    writeFileSync(first, original);
+    const duplicate = '0-' + 'f'.repeat(64);
+    writeFileSync(join(origin, duplicate), JSON.stringify({ ...row, head: duplicate }));
+    await expect(select(id + '-unrelated')).rejects.toThrow(/origin-unknown/);
+    writeFileSync(join(origin, duplicate), original.toString().replace(row.head, duplicate));
+    await expect(select(id + '-unrelated')).rejects.toThrow(/origin-unknown/);
+    unlinkSync(join(origin, duplicate));
+    // A coherent unrelated owner is excluded without opening its private journal.
+    const journal = historyDirectory(t.base.directory);
+    renameSync(journal, journal + '.offline');
+    await expect(select(id + '-unrelated')).resolves.toBeNull();
+    const marker = join(origin, 'withdrawal-' + 'b'.repeat(64));
+    writeFileSync(marker, 'b'.repeat(64));
+    await expect(select(id + '-unrelated')).resolves.toBeNull();
+    writeFileSync(marker, 'corrupt');
+    await expect(select(id + '-unrelated')).rejects.toThrow(/origin-unknown/);
+    unlinkSync(marker);
+    renameSync(origin, join(external, 'origin-' + '0'.repeat(64)));
+    await expect(select(id + '-unrelated')).rejects.toThrow(/origin-unknown/);
   });
 
   it('refuses a second indistinguishable root even with an explicit candidate and without relying on the latest Run', async () => {
