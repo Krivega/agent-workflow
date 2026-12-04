@@ -58,10 +58,10 @@ export async function requestStartRevocation(
   const body = JSON.stringify(envelope);
   const display = request.action === 'display';
   const start = performance.now();
-  const waiting = (elapsed = Math.floor(performance.now() - start)) =>
+  const waiting = (elapsed = Math.floor(performance.now() - start), action?: string) =>
     request.action === 'inspect'
-      ? revocationMessage(null, null) + ' Текущая сверка длится ' + elapsed + ' мс.'
-      : revocationMessage(null, elapsed);
+      ? revocationMessage(null, null, action) + ' Текущая сверка длится ' + elapsed + ' мс.'
+      : revocationMessage(null, elapsed, action);
   let shown = true;
   function present(message: string) {
     try {
@@ -92,7 +92,7 @@ export async function requestStartRevocation(
     );
     result = {
       state,
-      message: (state === 'unknown' ? waiting() + ' ' : '') + message,
+      message: state === 'unknown' ? waiting(undefined, message) : message,
     };
   } catch {
     result = {

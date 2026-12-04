@@ -589,7 +589,9 @@ export function hostStartAdmission(settings: {
         return reported(accepted, false).receipt;
       });
     },
-    status(waitedMs: number | null) {
+    // The client measures elapsed time when the reply arrives. Keep one owner
+    // for the host observations and let the reader format only the wait.
+    status(waiting: (action: string) => string) {
       try {
         return locked(() => {
           const entry = load(true);
@@ -611,7 +613,13 @@ export function hostStartAdmission(settings: {
               mayHaveSent: receipt?.mayHaveSent ?? (state.mayHaveSent || null),
               startNonce,
               message:
-                revocationMessage(receipt, waitedMs, pending) +
+                (receipt === null
+                  ? waiting(
+                      (state.mayHaveSent
+                        ? 'Отправка уже допущена. '
+                        : 'Неизвестно, была ли допущена отправка. ') + pending,
+                    )
+                  : revocationMessage(receipt, null)) +
                 (receipt?.independentHold === false
                   ? ' Независимая отметка запрета не подтверждена. При восстановлении отправителя запрет можно потерять. Удерживайте писателей и повторите приём того же отзыва.'
                   : ' Записи назначения расходятся. Сохраните запрет и сверьте первичные сведения.'),
@@ -633,18 +641,25 @@ export function hostStartAdmission(settings: {
             ? 'Отправка уже допущена. Сверьте исход ' +
               state.reservation!.startNonce +
               ' без повтора.'
-            : obsolete
-              ? 'Отправка не допущена.'
-              : unsupported
-                ? 'В совместимом режиме запуск ещё возможен.'
-                : undefined;
+            : 'На момент сверки отправка не допущена.' +
+              (state.reservation === null
+                ? ''
+                : ' Сверьте номер ' + state.reservation.startNonce + '.') +
+              (obsolete
+                ? ''
+                : unsupported
+                  ? ' В совместимом режиме запуск ещё возможен.'
+                  : ' Запуск ещё возможен.');
           return {
             unknown: false,
             receipt,
             hold: receipt !== null || unsupported,
             mayHaveSent: state.mayHaveSent,
             startNonce: state.reservation?.startNonce ?? null,
-            message: revocationMessage(receipt, waitedMs, pendingAction) + origin + restriction,
+            message:
+              (receipt === null ? waiting(pendingAction) : revocationMessage(receipt, null)) +
+              origin +
+              restriction,
           };
         });
       } catch {
@@ -655,7 +670,7 @@ export function hostStartAdmission(settings: {
           mayHaveSent: null,
           startNonce: null,
           message:
-            revocationMessage(null, waitedMs) +
+            waiting('Неизвестно, была ли допущена отправка. Запуск ещё возможен.') +
             ' Состояние хоста неизвестно. Удерживайте новые действия и сверьте запись без повторной отправки.',
         };
       }
@@ -695,24 +710,14 @@ export function hostStartAdmission(settings: {
           // Read only. Never repair or replay an uncertain acceptance here.
         }
       }
-      const status = admission.status(null);
-      if (status.receipt === null) {
-        const sent =
-          status.mayHaveSent === null
-            ? 'Неизвестно, была ли допущена отправка. '
-            : status.mayHaveSent
-              ? 'Отправка уже допущена. '
-              : 'На момент сверки отправка не допущена. ';
-        const number =
-          status.startNonce === null ? '' : 'Сверьте номер ' + status.startNonce + '. ';
+      const status = admission.status((action) => action);
+      if (status.receipt === null)
         return {
           state: 'unknown',
           message:
-            sent +
-            number +
-            'Удерживайте действия. Сверьте то же сообщение без повтора. Остановка не подтверждена.',
+            status.message +
+            ' Удерживайте действия. Сверьте то же сообщение без повтора. Остановка не подтверждена.',
         };
-      }
       if (!same(status.receipt.source, primary))
         return {
           state: 'other',
@@ -734,5 +739,10 @@ export function hostStartAdmission(settings: {
       };
     });
   }
-  return { ...admission, receiveRevocation };
+  return {
+    ...admission,
+    status: (waitedMs: number | null) =>
+      admission.status((action) => revocationMessage(null, waitedMs, action)),
+    receiveRevocation,
+  };
 }

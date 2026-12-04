@@ -4006,6 +4006,24 @@ describe('host preparation', () => {
     return { host: { input, output }, chat: { input: output, output: input } };
   }
 
+  async function inspectWithdrawal(
+    gate: ReturnType<typeof hostStartAdmission>,
+    revoke: string,
+    source: Parameters<typeof gate.accept>[0],
+  ) {
+    const { host, chat } = localChannel();
+    const [, result] = await Promise.all([
+      gate.receiveRevocation(host),
+      requestStartRevocation(chat, { action: 'inspect', revoke, source }, () => true),
+    ]);
+    expect(result.state).toBe('unknown');
+    expect(result.message.match(/Приём отзыва хостом не подтверждён/g)).toHaveLength(1);
+    expect(result.message).toMatch(/нет местного замера ожидания.*Текущая сверка длится \d+ мс/);
+    expect(result.message).toContain('Остановка не подтверждена');
+    expect(gate.status(null).receipt).toBeNull();
+    return result.message;
+  }
+
   it.each([false, true])(
     'delivers a local withdrawal and checks the exact receipt (template %s)',
     async (template) => {
@@ -4209,11 +4227,16 @@ describe('host preparation', () => {
       { ...request, source: f.agree(revoke + ' ', 'inexact') },
     ])
       expect(await call(value)).toBe('unknown');
+    expect(shown.at(-1)).toMatch(/Длительность ожидания \d+ мс/);
+    expect(shown.at(-1)?.match(/Запуск ещё возможен/g)).toHaveLength(1);
     expect(await call({ ...request, action: 'inspect' })).toBe('unknown');
     expect(open().status(null).receipt).toBeNull();
     renameSync(join(f.home, 'backend-assignments'), join(f.root, 'missing'));
     expect(await call({ ...request, action: 'inspect' })).toBe('unknown');
     expect(shown.at(-1)).toContain('Неизвестно, была ли допущена отправка');
+    expect(shown.at(-1)).toContain('Записи назначения расходятся');
+    expect(shown.at(-1)).toContain(nonce);
+    expect(shown.at(-1)).not.toContain('Запуск ещё возможен');
     expect(await call(request)).toBe('accepted');
     expect(shown.at(-1)).toMatch(
       /Неизвестно, была ли допущена отправка.*Остановка не подтверждена/,
@@ -4448,6 +4471,22 @@ describe('host preparation', () => {
     } as unknown as Client;
     return { client, start, getHandle, history, first, runId };
   }
+
+  it('keeps the recorded Run and dispatch warning when inspecting a missing withdrawal', async () => {
+    const t = await trialFixture(false);
+    const { client, start, runId } = trialClient(t);
+    const sender = t.reopen(client);
+    await sender.send(t.nonce);
+    await sender.record(t.nonce);
+    const message = await inspectWithdrawal(t.open(), t.revoke, t.f.agree(t.revoke, 'withdraw'));
+    expect(message).toContain(
+      'Исходный Run ' + runId + ' закреплён. Сверьте квитанцию с историей.',
+    );
+    expect(message).toContain(t.nonce);
+    expect(message).toContain('Отправка уже допущена');
+    expect(message).not.toMatch(/запуск ещё возможен/i);
+    expect(start).toHaveBeenCalledTimes(1);
+  });
 
   it.each([false, true])(
     'verifies one prepared decision and records its original Run separately, template=%s',
@@ -6576,6 +6615,9 @@ describe('host preparation', () => {
       expect(() => open().beginEffect(nonce, effect)).toThrow();
       expect(effect).not.toHaveBeenCalled();
       const request = f.agree(revoke, 'revoke');
+      const inspected = await inspectWithdrawal(open(), revoke, request);
+      expect(inspected).toContain('Доказательство подготовки устарело. Новые действия запрещены.');
+      expect(inspected).not.toMatch(/запуск ещё возможен/i);
       const receipt = open().accept(request);
       expect(open().status(null)).toMatchObject({
         hold: true,
@@ -6607,6 +6649,13 @@ describe('host preparation', () => {
     expect.soft(pending.message).toMatch(/запуск ещё возможен/i);
     expect.soft(pending.message).not.toMatch(/устарело/i);
     expect.soft(wrong.status(null).message).toMatch(/неизвестна.*нет местного замера ожидания/i);
+    const inspected = await inspectWithdrawal(wrong, revoke, {
+      transcript: f.transcript,
+      turnId: 'not-delivered',
+      user: { line: 1, sha256: 'a'.repeat(64) },
+    });
+    expect(inspected).toContain('В совместимом режиме запуск ещё возможен.');
+    expect(inspected).toContain('В этом режиме отправитель не может начать новые действия.');
     const send = vi.fn(() => undefined);
     expect(() => wrong.send(nonce, send)).toThrow();
     expect(open().status(null).hold).toBe(false);
