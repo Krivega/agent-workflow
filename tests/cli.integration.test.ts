@@ -1629,6 +1629,54 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
         });
         const commander = connectTaskDispatch(terminationTask.settings.registration.taskDispatch);
         await expect(commander.reconcile!(origin)).resolves.toEqual(origin);
+        const conflict = join(
+          terminated.home,
+          'backend-assignments',
+          '.prepared-neutral',
+          'archive-terminated',
+        );
+        const restorePreparation = () => mkdirSync(conflict, { recursive: true, mode: 0o700 });
+        const grant = await commander.termination!.issue(origin, digest('null'));
+        // Restore evidence while the sender is checking the old Run. No repair may publish.
+        const localReceipt = join(
+          terminated.home,
+          'backend-starts',
+          'neutral',
+          'terminated.run.json',
+        );
+        renameSync(localReceipt, localReceipt + '.saved');
+        vi.spyOn(writerClient, 'getHandle').mockImplementationOnce((workflowId, runId, options) => {
+          const handle = ordinaryGet(workflowId, runId, options);
+          const history = handle.fetchHistory.bind(handle);
+          handle.fetchHistory = async () => {
+            const result = await history();
+            restorePreparation();
+            return result;
+          };
+          return handle;
+        });
+        try {
+          await expect(commander.reconcile!(origin)).rejects.toThrow(
+            'task-dispatch-origin-conflict',
+          );
+          expect(existsSync(localReceipt)).toBe(false);
+          await expect(commander.reconcile!(origin)).rejects.toThrow(
+            'task-dispatch-origin-conflict',
+          );
+          await expect(
+            commander.command!(origin, firstRun, { operation: 'cancel' }),
+          ).rejects.toThrow();
+          await expect(commander.termination!.issue(origin, digest('null'))).rejects.toThrow();
+          await expect(commander.termination!.execute(grant)).rejects.toThrow();
+          await expect(dispatched.query('localTaskInput')).rejects.toThrow();
+          await expect(dispatched.cancel()).rejects.toThrow();
+          await expect(dispatched.terminate()).rejects.toThrow();
+        } finally {
+          vi.mocked(writerClient.getHandle).mockRestore();
+          rmSync(conflict, { recursive: true, force: true });
+          renameSync(localReceipt + '.saved', localReceipt);
+        }
+        await expect(commander.reconcile!(origin)).resolves.toEqual(origin);
         const closedResponse = { destroyed: true, end: vi.fn() };
         const peer = Object.assign(Object.create(TLSSocket.prototype) as object, {
           authorized: true,

@@ -49,6 +49,7 @@ import {
   taskBackendPolicy,
   privateBackendFileOwner,
   taskDispatchOriginPath,
+  requireLegacyTask,
   requireOrdinaryTaskCard,
   trustedTaskBackendRegistration,
 } from '../adapters/project/taskBackend.js';
@@ -102,6 +103,11 @@ export async function startLocalTask(
     onSubmit === undefined ? undefined : () => onSubmit(workflowId),
   );
   const current = await handle.query<LocalTaskInput>('localTaskInput');
+  if (input.schemaVersion === 12)
+    requireLegacyTask(
+      taskBackendHistoryRegistration(client, input.admission.preparation).workspaceRoot,
+      workflowId,
+    );
   requireContract(
     JSON.stringify(parseLocalTask(current)) === JSON.stringify(input),
     'local-task-start-conflict',
@@ -368,9 +374,11 @@ function readTaskOrigin(
   workflowId: string,
   identity: () => Pick<LocalProjectRegistration, 'project' | 'owner'>,
 ) {
+  requireLegacyTask(workspace, workflowId);
   const path = taskDispatchOriginPath(workspace, workflowId);
   const row = readOriginFile(path + '.json');
   const receipt = readOriginFile(path + '.run.json');
+  requireLegacyTask(workspace, workflowId);
   if (row === undefined) {
     requireContract(receipt === undefined, 'task-start-origin-unknown');
     return;
@@ -413,6 +421,7 @@ async function archivedLocalTaskHandle(
   const preparation = input.admission.preparation;
   const identity = taskBackendHistoryRegistration(current, preparation);
   const workflowId = localTaskKey(input);
+  const check = () => requireLegacyTask(identity.workspaceRoot, workflowId);
   const archive = readTaskOrigin(identity.workspaceRoot, workflowId, () => identity);
   if (archive === undefined) return;
   const { registration, origin, optionsHash } = archive;
@@ -434,7 +443,7 @@ async function archivedLocalTaskHandle(
       'task-start-origin-unknown',
     );
     const endpoint = registration.taskDispatch;
-    return await connection.withDeadline(Date.now() + 5000, async () => {
+    const handle = await connection.withDeadline(Date.now() + 5000, async () => {
       const runId = await taskOriginRunId(client, workflowId, origin.runId);
       await followTaskBackendRuns(
         client,
@@ -459,9 +468,24 @@ async function archivedLocalTaskHandle(
         },
       };
       const sender = connectTaskDispatch(endpoint);
-      if (origin.runId === undefined) await sender.reconcile?.(confirmed).catch(() => {});
-      return protectedTaskHandle<typeof LocalTaskWorkflow>(client, confirmed, sender);
+      check();
+      if (origin.runId === undefined)
+        await sender.reconcile?.(confirmed).catch((error: unknown) => {
+          // A failed repair alone does not invalidate a verified historical Run.
+          if (error instanceof Error && error.message === 'task-dispatch-origin-conflict')
+            throw error;
+        });
+      return protectedTaskHandle<typeof LocalTaskWorkflow>(
+        client,
+        confirmed,
+        sender,
+        runId,
+        undefined,
+        check,
+      );
     });
+    check();
+    return handle;
   } catch (cause) {
     try {
       await connection.close();
@@ -496,7 +520,7 @@ export async function readDispatchedLocalTask(
   const legacy = () => readArchivedLocalTask(workspace, config, workflowId, action, originalInput);
   if (action === 'start') {
     requireContract(receipt === undefined, 'task-dispatch-origin-unknown');
-    return legacy();
+    return replayArchivedTask(workspace, config, workflowId, originalInput);
   }
   return readWithPreparedOrigin(
     workspace,
@@ -506,6 +530,25 @@ export async function readDispatchedLocalTask(
     legacy,
     originalInput !== undefined,
   );
+}
+
+async function replayArchivedTask(
+  workspace: string,
+  config: unknown,
+  workflowId: string,
+  originalInput?: LocalTaskInput,
+) {
+  const result = await readArchivedLocalTask(workspace, config, workflowId, 'start', originalInput);
+  return checkedStartResult(workspace, workflowId, result);
+}
+
+function checkedStartResult<T>(workspace: string, workflowId: string, result: T) {
+  try {
+    requireLegacyTask(workspace, workflowId);
+  } catch {
+    return { status: 'unknown', reason: 'task-dispatch-origin-unknown', workflowId } as const;
+  }
+  return result;
 }
 
 async function readArchivedLocalTask(
@@ -711,13 +754,7 @@ export async function startPreparedLocalTask(
   }
   if (options?.registrationPath !== undefined || templateResult !== undefined) {
     options?.checkFiles?.();
-    const replay = await readArchivedLocalTask(
-      workspace,
-      config,
-      localTaskKey(input),
-      'start',
-      input,
-    );
+    const replay = await replayArchivedTask(workspace, config, localTaskKey(input), input);
     if (replay !== undefined) return replay;
   }
   const prepared = preparedTaskStart(workspace, value, config, options?.registrationPath);
@@ -763,6 +800,8 @@ export async function startPreparedLocalTask(
       registration,
       authority,
     );
+    const key = localTaskKey(input);
+    requireLegacyTask(workspace, key);
     await reserveNewTaskBackend(client, preparation, input.startAdmission, {
       taskQueue,
       checkInputs,
@@ -779,5 +818,9 @@ export async function startPreparedLocalTask(
     throw error;
   }
   await connection.close();
-  return { status: 'accepted', backend: 'temporal', workflowId };
+  return checkedStartResult(workspace, workflowId, {
+    status: 'accepted',
+    backend: 'temporal',
+    workflowId,
+  });
 }

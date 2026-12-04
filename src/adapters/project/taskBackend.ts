@@ -160,13 +160,18 @@ export function taskBackendPolicy(workspace: string) {
   return readBackendPolicy(workspaceRequired, backendLocation(workspace));
 }
 
-export function taskDispatchOriginPath(workspace: string, workflowId: string) {
+export function taskWorkflowTarget(workflowId: string) {
   const match =
     /^aw\/task\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$/u.exec(
       workflowId,
     );
   requireContract(match !== null, 'task-chat-temporal-workflow-id');
-  return join(taskBackendHome(workspace), 'backend-starts', match[1]!, match[2]!);
+  return { projectId: match[1]!, taskId: match[2]! };
+}
+
+export function taskDispatchOriginPath(workspace: string, workflowId: string) {
+  const { projectId, taskId } = taskWorkflowTarget(workflowId);
+  return join(taskBackendHome(workspace), 'backend-starts', projectId, taskId);
 }
 
 export function taskDispatchControlPath(workspace: string, projectId: string, workflowId: string) {
@@ -1532,4 +1537,29 @@ export function preparedTaskDirectory(workspace: string, projectId: string, task
   protectedDirectory(dirname(selected.directory));
   protectedDirectory(selected.directory);
   return selected.directory;
+}
+
+// Legacy archives are never proof of absence. Include orphaned preparation
+// keys, even when the two task-addressed pointers have both been lost.
+export function requireLegacyTask(
+  workspace: string,
+  workflowId: string,
+  target: { projectId: string; taskId: string } = taskWorkflowTarget(workflowId),
+) {
+  try {
+    requireContract(
+      !workflowId.startsWith('aw/task/') ||
+        workflowId === 'aw/task/' + target.projectId + '/' + target.taskId,
+      preparedConflict,
+    );
+    requireContract(
+      preparedTaskDirectory(workspace, target.projectId, target.taskId) === null,
+      preparedConflict,
+    );
+  } catch (cause) {
+    throw Object.assign(new Error('task-dispatch-origin-unknown', { cause }), {
+      status: 'unknown' as const,
+      workflowId,
+    });
+  }
 }

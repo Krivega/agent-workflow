@@ -107,6 +107,7 @@ import {
   prepareTemplatedLocalTask,
   approveTemplatedLocalTask,
   readDispatchedLocalTask,
+  readTaskDispatchOrigin,
 } from '../../src/client/localTask.js';
 import { readPreparedHistory } from '../../src/client/preparedTaskJournal.js';
 import { selectPreparedTaskOrigin } from '../../src/client/preparedTaskOrigin.js';
@@ -1063,6 +1064,18 @@ async function preparedReadFixture() {
 
 async function dispatchedReadFixture() {
   const f = await preparedReadFixture();
+  return installArchive(f);
+}
+
+function installArchive<
+  T extends {
+    workspace: string;
+    workflowId: string;
+    runId: string;
+    input: unknown;
+    config: { taskQueue: string };
+  },
+>(f: T) {
   const input = parseLocalTask(f.input);
   const path = taskDispatchOriginPath(f.workspace, f.workflowId);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -4465,6 +4478,103 @@ describe('host preparation', () => {
       for (const read of readers) await expect(read('status', receipt)).resolves.toEqual(unknown);
     },
   );
+
+  it('refuses all old start replays and repairs when the prepared journal coexists', async () => {
+    const t = await trialFixture(false);
+    const sender = t.reopen(trialClient(t).client);
+    await sender.send(t.nonce);
+    await sender.record(t.nonce);
+    const { workspace, home, input } = t.f;
+    const workflowId = t.base.scope.target.workflowId;
+    const config = {
+      ...t.f.ordinaryConfig,
+      registration: {
+        ...t.f.ordinaryConfig.registration,
+        taskDispatch: {
+          url: 'https://127.0.0.1:1/',
+          ca: '/unused',
+          cert: '/unused',
+          key: '/unused',
+          serverFingerprint: 'a'.repeat(64),
+        },
+      },
+    };
+    const runId = 'earlier';
+    const archive = installArchive({ workspace, workflowId, runId, input, config });
+    writeFileSync(
+      archive.path + '.json',
+      JSON.stringify({ ...archive.origin, optionsHash: 'a'.repeat(64) }),
+    );
+    transport.trial.mockReset();
+    transport.describe.mockResolvedValue({
+      workflowId,
+      runId,
+      type: 'LocalTaskWorkflow',
+      taskQueue: config.taskQueue,
+      status: { name: 'RUNNING' },
+    });
+    const client = {
+      workflow: { start: transport.start },
+      connection: { options: { address: config.address } },
+      options: { namespace: config.namespace },
+    } as unknown as Client;
+    bindTaskBackendClient(client, config.registration, { verify: t.f.verify });
+    const reconcile = vi.fn();
+    const dispatch = vi
+      .spyOn(dispatchClient, 'connectTaskDispatch')
+      .mockReturnValue({ issue: vi.fn(), send: vi.fn(), reconcile });
+    const replay = () =>
+      startPreparedLocalTask(workspace, input, config, { registrationPath: t.f.registrationPath });
+    const direct = () => startLocalTask(client, input, config.taskQueue);
+    const pins = [
+      join(dirname(home), 'agent-workflow-preparations'),
+      join(home, 'backend-assignments', '.prepared-neutral'),
+      join(home, 'backend-preparations', '.prepared-neutral'),
+      join(t.f.root, '.agent-workflow-preparations', '.prepared-neutral'),
+    ].filter((path) => existsSync(path));
+    const hide = () => pins.forEach((path) => renameSync(path, path + '.saved'));
+    const restore = () => pins.forEach((path) => renameSync(path + '.saved', path));
+    try {
+      hide();
+      await expect(replay()).resolves.toMatchObject({ status: 'accepted' });
+      const handle = await direct();
+      expect(handle.firstExecutionRunId).toBe(runId);
+      transport.query.mockImplementationOnce(async () => {
+        restore();
+        return { private: 'stale' };
+      });
+      await expect(handle.query('localTaskInput')).rejects.toThrow('task-dispatch-origin-unknown');
+      expect(readTaskDispatchOrigin(workspace, config, 'aw/task/neutral/two')).toBeUndefined();
+
+      transport.handle.mockClear();
+      expect(() => readTaskDispatchOrigin(workspace, config, workflowId)).toThrow();
+      await expect(archive.read('start')).resolves.toMatchObject({ status: 'unknown' });
+      await expect(replay()).resolves.toMatchObject({ status: 'unknown' });
+      await expect(direct()).rejects.toMatchObject({ status: 'unknown', workflowId });
+      expect(transport.handle).not.toHaveBeenCalled();
+      hide();
+      transport.close.mockImplementationOnce(async () => restore());
+      await expect(replay()).resolves.toMatchObject({ status: 'unknown' });
+      hide();
+      unlinkSync(archive.path + '.run.json');
+      const fetch = archive.fetchHistory.getMockImplementation()!;
+      archive.fetchHistory.mockImplementationOnce(async () => {
+        restore();
+        return fetch();
+      });
+      await expect(direct()).rejects.toThrow();
+      expect(reconcile).not.toHaveBeenCalled();
+      hide();
+      reconcile.mockRejectedValueOnce(new Error('task-dispatch-origin-conflict'));
+      await expect(direct()).rejects.toMatchObject({ status: 'unknown', workflowId });
+      reconcile.mockClear();
+      reconcile.mockImplementationOnce(async () => restore());
+      await expect(direct()).rejects.toThrow();
+      expect(reconcile).toHaveBeenCalledOnce();
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
 
   it('checks the full chain and refuses even a linked V1 successor with identical arguments', async () => {
     const t = await trialFixture(false);

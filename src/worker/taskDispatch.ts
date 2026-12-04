@@ -65,6 +65,7 @@ import {
   parseTaskBackendPolicy,
   prepareBackendInventory,
   requireUnpreparedTask,
+  requireLegacyTask,
   taskBackendHome,
   reserveTaskBackendOnHost,
   taskBackendPolicy,
@@ -496,7 +497,7 @@ export function createTaskDispatchService(settings: {
   });
   const secret = randomBytes(32);
   const outstanding = new Map<string, number>();
-  function authorize(
+  function authorizedProject(
     fingerprint: string,
     start: Pick<Start, 'target' | 'route' | 'workflowType'>,
     operation: 'start' | 'terminate' | TaskDispatchCommand,
@@ -559,6 +560,19 @@ export function createTaskDispatchService(settings: {
       'backend-prepared-conflict',
     );
     requireUnpreparedTask(taskBackendHome(registration.workspaceRoot), projectId, taskId);
+  }
+  function compatibleOrigin(registration: LocalProjectRegistration, start: Start) {
+    compatibleStart(registration, start.target.projectId, start.target.taskId);
+    requireLegacyTask(registration.workspaceRoot, start.workflowId, start.target);
+  }
+  function authorize(
+    fingerprint: string,
+    start: Start,
+    operation: 'start' | 'terminate' | TaskDispatchCommand,
+  ) {
+    const entry = authorizedProject(fingerprint, start, operation);
+    compatibleOrigin(entry.registration, start);
+    return entry;
   }
   function requireAdmission(requested: Start) {
     requireContract(
@@ -666,7 +680,18 @@ export function createTaskDispatchService(settings: {
     publishExact(path, Buffer.from(JSON.stringify(value)), mode);
   }
 
+  // A caller may tolerate an unavailable receipt store. A conflicting
+  // preparation must survive transport as an explicit refusal instead.
+  function checkRepair(origin: Origin) {
+    try {
+      compatibleOrigin(policy.get(origin.request.target.projectId)!.registration, origin.request);
+    } catch (cause) {
+      throw new Error('task-dispatch-origin-conflict', { cause });
+    }
+  }
   function establishOrigin(path: string, origin: Origin, startNonce: string) {
+    // confirm() awaited primary history. Recheck before repairing either archive.
+    checkRepair(origin);
     publishExact(path + '.run.json', Buffer.from(JSON.stringify({ origin, startNonce })));
     const archive = archivePath(origin.request);
     if (archive !== undefined) writeArchive(archive + '.run.json', { runId: origin.runId });
@@ -814,7 +839,6 @@ export function createTaskDispatchService(settings: {
       exactFields(data, ['request', 'input']);
       const requested = data.request as Start;
       const { registration } = authorize(fingerprint, requested, 'start');
-      compatibleStart(registration, requested.target.projectId, requested.target.taskId);
       requireAdmission(requested);
       const { preparation, input } = checkedStart(requested, registration, data.input);
       const local =
@@ -834,7 +858,6 @@ export function createTaskDispatchService(settings: {
     if (action === '/start') {
       const requested = data.request as Start;
       const { registration, archiveAuthority } = authorize(fingerprint, requested, 'start');
-      compatibleStart(registration, requested.target.projectId, requested.target.taskId);
       const grant = object(data.grant);
       requireContract(same(grant.request, requested), 'task-dispatch-grant-invalid');
       consume(fingerprint, 'start', requested, text(grant.token));
@@ -882,7 +905,7 @@ export function createTaskDispatchService(settings: {
         templateInput,
       );
       const submission = withAdmissionLock(root, () => {
-        compatibleStart(registration, requested.target.projectId, requested.target.taskId);
+        compatibleOrigin(registration, requested);
         const existing = readIntent(path, requested);
         if (existing?.mayHaveSent) return existing;
         requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');
@@ -940,7 +963,8 @@ export function createTaskDispatchService(settings: {
     }
     if (action === '/reconcile') {
       const origin = value as Origin;
-      authorize(fingerprint, origin.request, 'start');
+      authorizedProject(fingerprint, origin.request, 'start');
+      checkRepair(origin);
       const path = file(origin.request);
       const intent = readIntent(path, origin.request);
       requireContract(intent?.mayHaveSent, 'task-dispatch-origin-unknown');
@@ -962,10 +986,10 @@ export function createTaskDispatchService(settings: {
       const handle = client.workflow.getHandle(origin.request.workflowId, runId, {
         followRuns: false,
       });
-      authorize(fingerprint, origin.request, command);
       return client.connection.withDeadline(
         Date.now() + 4000,
         async (): Promise<TaskDispatchCommandResult> => {
+          authorize(fingerprint, origin.request, command);
           try {
             if (command.operation === 'signal') await handle.signal(command.name, ...args);
             else if (command.operation === 'cancel') await handle.cancel();
@@ -1017,12 +1041,13 @@ export function createTaskDispatchService(settings: {
     );
     consume(fingerprint, 'terminate', bound, text(requested.token));
     await confirm(origin, recorded.startNonce);
-    authorize(fingerprint, origin.request, 'terminate');
-    return client.connection.withDeadline(Date.now() + 4500, () =>
-      client.workflow
-        .getHandle(origin.request.workflowId, origin.runId, { followRuns: false })
-        .terminate(reason),
-    );
+    return client.connection.withDeadline(Date.now() + 4500, () => {
+      const handle = client.workflow.getHandle(origin.request.workflowId, origin.runId, {
+        followRuns: false,
+      });
+      authorize(fingerprint, origin.request, 'terminate');
+      return handle.terminate(reason);
+    });
   }
   const server = createServer(
     { ...settings.tls, requestCert: true, rejectUnauthorized: true },
@@ -1070,8 +1095,11 @@ export function createTaskDispatchService(settings: {
         route,
         fingerprint: dispatchFingerprint(fingerprint),
         authorize: (target) =>
-          authorize(fingerprint, { target, route, workflowType: 'LocalTaskWorkflow' }, 'start')
-            .registration,
+          authorizedProject(
+            fingerprint,
+            { target, route, workflowType: 'LocalTaskWorkflow' },
+            'start',
+          ).registration,
       });
     },
   });

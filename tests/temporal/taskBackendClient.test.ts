@@ -241,6 +241,16 @@ describe('SDK and Worker task backend gates', () => {
     });
     await expect(replay()).rejects.toThrow('retained route temporarily unavailable');
     expect(closes[1]).not.toHaveBeenCalled();
+    const conflict = join(
+      f.home,
+      'backend-assignments',
+      '.prepared-' + project.projectId.toLowerCase(),
+      'archive-' + taskId.toLowerCase(),
+    );
+    mkdirSync(conflict, { recursive: true });
+    await expect(second?.result()).rejects.toThrow('task-dispatch-origin-unknown');
+    await expect(replay()).rejects.toThrow('task-dispatch-origin-unknown');
+    rmSync(conflict, { recursive: true });
     await expect(second?.result()).resolves.toBe('observed');
     await first?.client.connection.close();
     await closeTaskBackendReadContext(current);

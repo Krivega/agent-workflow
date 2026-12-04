@@ -52,6 +52,7 @@ import {
 import { deferredTaskDispatchHandle } from './taskDispatchHandle.js';
 import {
   historicalTaskBackendV1,
+  requireLegacyTask,
   parseTaskBackendRoute,
   privateBackendFileOwner,
   requireOrdinaryTaskCard,
@@ -290,7 +291,14 @@ type ProtectedStart = {
 };
 export type OriginRun = { request: ProtectedStart; runId: string };
 
-function readControlArchive(path: string) {
+function readControlArchive(
+  workspace: string,
+  projectId: string,
+  taskId: string,
+  workflowId: string,
+) {
+  requireLegacyTask(workspace, workflowId, { projectId, taskId });
+  const path = taskDispatchControlPath(workspace, projectId, workflowId);
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (stat === undefined) return;
   requireContract(
@@ -328,8 +336,7 @@ function bindDispatchHandles(client: Client, scopes: Map<string, BoundRegistrati
       const active = guard.assert();
       if (active === null) continue;
       configured = true;
-      const path = taskDispatchControlPath(registration.workspaceRoot, projectId, workflowId);
-      const archive = readControlArchive(path);
+      const archive = readControlArchive(registration.workspaceRoot, projectId, taskId, workflowId);
       const project = parseProject(registration.project);
       const target =
         archive === undefined
@@ -378,7 +385,10 @@ export async function withTaskBackendHandle<Ret>(
     policy === null
       ? undefined
       : readControlArchive(
-          taskDispatchControlPath(registration.workspaceRoot, target.projectId, target.workflowId),
+          registration.workspaceRoot,
+          target.projectId,
+          target.taskId,
+          target.workflowId,
         );
   if (archive === undefined) {
     requireClientTaskBackend(current, target);
@@ -388,12 +398,20 @@ export async function withTaskBackendHandle<Ret>(
       runId === undefined ? get(target.workflowId) : get(target.workflowId, identifier(runId)),
     );
   }
-  const { handle, connection } = await openTaskDispatchHandle(registration, target, archive, runId);
+  const { handle, connection, check } = await openTaskDispatchHandle(
+    registration,
+    target,
+    archive,
+    runId,
+  );
+  let result: Ret;
   try {
-    return await operation(handle);
+    result = await operation(handle);
   } finally {
     await closeDispatchReadConnection(connection);
   }
+  check();
+  return result;
 }
 
 export async function replayTaskBackendStart<T extends Workflow>(
@@ -412,9 +430,7 @@ export async function replayTaskBackendStart<T extends Workflow>(
     owner,
     generation,
   } = preparation;
-  const archive = readControlArchive(
-    taskDispatchControlPath(registration.workspaceRoot, projectId, workflowId),
-  );
+  const archive = readControlArchive(registration.workspaceRoot, projectId, taskId, workflowId);
   if (archive === undefined) return;
   const request = archive.request as ProtectedStart;
   requireContract(
@@ -474,6 +490,10 @@ async function openTaskDispatchHandle<T extends Workflow>(
   runId?: string,
   owner?: Client,
 ) {
+  const { projectId, taskId, workflowId } = target;
+  const check = () =>
+    requireLegacyTask(registration.workspaceRoot, workflowId, { projectId, taskId });
+  check();
   const request = archive.request as ProtectedStart;
   const config = object(archive.config);
   const pinned = object(config.registration);
@@ -559,9 +579,10 @@ async function openTaskDispatchHandle<T extends Workflow>(
       connectTaskDispatch(endpoint),
       origin.selected,
       owner === undefined ? undefined : () => closeTaskBackendReadContext(owner),
+      check,
     );
     route.retained = true;
-    return { handle, connection };
+    return { handle, connection, check };
   } catch (error) {
     if (
       context === undefined ||
@@ -765,9 +786,23 @@ export function protectedTaskHandle<T extends Workflow>(
   sender: TaskBackendSender,
   runId = origin.runId,
   closeReadContext?: () => Promise<void>,
+  check: () => void = () => {},
 ): WorkflowHandleWithStartDetails<T> {
+  check();
   const handle = rawWorkflowHandle<T>(client, origin.request.workflowId, runId);
+  async function observed<R>(read: () => Promise<R>) {
+    check();
+    try {
+      return await read();
+    } finally {
+      check();
+    }
+  }
+  function checkedUpdate<R>(update: WorkflowUpdateHandle<R>) {
+    return { ...update, result: () => observed(() => update.result()) };
+  }
   async function send(command: TaskDispatchCommand) {
+    check();
     requireContract(sender.command !== undefined, 'task-dispatch-not-authorized');
     const receipt = await sender.command(origin, runId, command);
     checkDispatchCommandResult(receipt, runId);
@@ -798,7 +833,8 @@ export function protectedTaskHandle<T extends Workflow>(
       args: dispatchArguments(options?.args ?? []),
       updateId,
     });
-    return handle.getUpdateHandle<Ret>(updateId, { workflowRunId: runId });
+    check();
+    return checkedUpdate(handle.getUpdateHandle<Ret>(updateId, { workflowRunId: runId }));
   }
   const protectedHandle: WorkflowHandleWithStartDetails<T> = {
     ...handle,
@@ -811,6 +847,7 @@ export function protectedTaskHandle<T extends Workflow>(
                 (requestedRun === undefined || requestedRun === runId),
               'task-dispatch-origin-conflict',
             );
+            check();
             return protectedHandle;
           };
         }
@@ -821,7 +858,7 @@ export function protectedTaskHandle<T extends Workflow>(
                 (requestedRun === undefined || requestedRun === runId),
               'task-dispatch-origin-conflict',
             );
-            return handle.result();
+            return protectedHandle.result();
           };
         }
         if (property === 'connection')
@@ -830,17 +867,18 @@ export function protectedTaskHandle<T extends Workflow>(
         return Reflect.get(target, property, receiver) as unknown;
       },
     }),
-    result: () => handle.result(),
-    describe: () => handle.describe(),
-    fetchHistory: () => handle.fetchHistory(),
-    query: (definition, ...args) => handle.query(definition, ...args),
-    queryWithOptions: (name, options) => handle.queryWithOptions(name, options),
+    result: () => observed(() => handle.result()),
+    describe: () => observed(() => handle.describe()),
+    fetchHistory: () => observed(() => handle.fetchHistory()),
+    query: (definition, ...args) => observed(() => handle.query(definition, ...args)),
+    queryWithOptions: (name, options) => observed(() => handle.queryWithOptions(name, options)),
     getUpdateHandle<Ret>(id: string, options?: Parameters<WorkflowHandle['getUpdateHandle']>[1]) {
       requireContract(
         options?.workflowRunId === undefined || options.workflowRunId === runId,
         'task-dispatch-origin-conflict',
       );
-      return handle.getUpdateHandle<Ret>(id, options);
+      check();
+      return checkedUpdate(handle.getUpdateHandle<Ret>(id, options));
     },
     firstExecutionRunId: origin.runId,
     eagerlyStarted: false,
@@ -863,6 +901,7 @@ export function protectedTaskHandle<T extends Workflow>(
       const termination = sender.termination;
       requireContract(termination !== undefined, 'task-terminate-not-authorized');
       const reasonHash = digest(JSON.stringify(reason ?? null));
+      check();
       const grant = await termination.issue(structuredClone(origin), reasonHash);
       requireContract(
         grant.operation === 'TerminateWorkflowExecution' &&
@@ -872,6 +911,7 @@ export function protectedTaskHandle<T extends Workflow>(
           grant.token.length > 0,
         'task-terminate-not-authorized',
       );
+      check();
       return termination.execute(grant, reason);
     },
   };
@@ -1035,7 +1075,13 @@ export async function startOnTaskBackend<T extends Workflow>(
       confirmed !== undefined && started.firstExecutionRunId === confirmed.runId,
       'task-start-origin-unknown',
     );
-    return protectedTaskHandle<T>(client, confirmed, sender);
+    return protectedTaskHandle<T>(client, confirmed, sender, confirmed.runId, undefined, () =>
+      requireLegacyTask(
+        registration.workspaceRoot,
+        confirmed.request.workflowId,
+        confirmed.request.target,
+      ),
+    );
   } catch (error) {
     if (!transferred) throw error;
     const failure = new Error(

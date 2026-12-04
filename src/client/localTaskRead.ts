@@ -10,7 +10,7 @@ import { defaultPayloadConverter } from '@temporalio/common';
 import { isDeepStrictEqual as same } from 'node:util';
 import { basename } from 'node:path';
 import { artifactStore } from '../adapters/artifacts/files.js';
-import { taskBackendGuard } from '../adapters/project/taskBackend.js';
+import { taskBackendGuard, taskWorkflowTarget } from '../adapters/project/taskBackend.js';
 import { object, parseProject, requireContract } from '../contracts/project.js';
 import { localTaskKey, parseLocalTask } from '../policy/localTask.js';
 import { checkRegistration } from '../policy/preparation.js';
@@ -39,13 +39,9 @@ export async function readPreparedLocalTask(
   action: 'status' | 'result',
   receipt?: string,
 ) {
-  const match =
-    /^aw\/task\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$/u.exec(
-      workflowId,
-    );
-  requireContract(match !== null, 'task-chat-temporal-workflow-id');
+  const target = taskWorkflowTarget(workflowId);
   return readWithPreparedOrigin(workspace, config, workflowId, receipt, () =>
-    readLatestLocalTask(workspace, config, workflowId, action, match),
+    readLatestLocalTask(workspace, config, workflowId, action, target),
   );
 }
 
@@ -54,15 +50,13 @@ async function readLatestLocalTask(
   config: unknown,
   workflowId: string,
   action: 'status' | 'result',
-  match: RegExpExecArray,
+  { projectId, taskId }: ReturnType<typeof taskWorkflowTarget>,
 ) {
   const { address, namespace, taskQueue, registration } = parsePreparedTaskRegistration(
     config,
     workspace,
   );
   const project = parseProject(registration.project);
-  const projectId = match[1]!,
-    taskId = match[2]!;
   requireContract(projectId === project.projectId, 'task-chat-temporal-read-registration');
   const guard = taskBackendGuard(workspace, true);
   const assignment = localAssignment(guard, projectId, taskId);
