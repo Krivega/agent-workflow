@@ -39,7 +39,7 @@ function fixture(t) {
   };
 }
 
-test('the consumer wrapper checks a Temporal start without loading Legacy storage', async (t) => {
+test('the consumer wrapper checks Temporal commands without loading Legacy storage', async (t) => {
   const { root } = fixture(t);
   const entry = join(root, 'consumerRelease.mjs');
   copyFileSync(join(installed, 'cli/consumerRelease.mjs'), entry);
@@ -56,6 +56,21 @@ test('the consumer wrapper checks a Temporal start without loading Legacy storag
     ],
     { root, version },
   );
+  for (const action of ['status', 'result']) {
+    await guard.checkConsumerRelease(
+      [
+        'task-chat',
+        action,
+        '--start-receipt',
+        'receipt',
+        '--workflow-id',
+        'aw/task/project/task',
+        '--temporal-registration',
+        'host.json',
+      ],
+      { root, version },
+    );
+  }
   await assert.rejects(
     guard.checkConsumerRelease(['task-chat', 'start', '--state', 'old']),
     /backend-consumer-not-qualified/,

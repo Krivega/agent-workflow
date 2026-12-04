@@ -383,6 +383,101 @@ describe('task-chat Temporal start', () => {
     },
   );
 
+  it.each(['status', 'result'] as const)('pins the verified receipt for %s', async (action) => {
+    const workflowId = 'aw/task/project/task';
+    const receipt = 'confirmed';
+    const observation = {
+      status: 'incomplete',
+      reason: 'task-prepared-state-incomplete',
+      workflowId,
+      receipt,
+      runId: 'original',
+      executionStatus: 'RUNNING',
+      revoked: false,
+      revocation: null,
+    } as const;
+    const args = [action, '--workflow-id', workflowId, '--temporal-registration', settingsPath()];
+    for (const ref of [undefined, receipt]) {
+      temporalRead.mockResolvedValueOnce(observation);
+      const result = await invokeTaskChat(ref ? [...args, '--start-receipt', ref] : args);
+      expect(result.code).toBe(1);
+      expect(temporalRead).toHaveBeenLastCalledWith(f.root, registration, workflowId, action, ref);
+      expect(JSON.parse(result.output[0]!)).toEqual({
+        ...observation,
+        next_action: `agent-workflow task-chat status --workflow-id ${workflowId} --temporal-registration '${settingsPath()}' --start-receipt ${receipt}`,
+      });
+    }
+    temporalRead.mockResolvedValueOnce(observation);
+    const mismatch = await invokeTaskChat([...args, '--start-receipt', 'other']);
+    expect(JSON.parse(mismatch.output[0]!)).toEqual({
+      status: 'unknown',
+      reason: 'task-dispatch-origin-unknown',
+      workflowId,
+      next_action: null,
+    });
+    for (const suffix of [
+      ['--start-receipt'],
+      ['--start-receipt', receipt, '--start-receipt', receipt],
+    ]) {
+      expect(await invokeTaskChat([...args, ...suffix])).toMatchObject({
+        code: 1,
+        errors: ['task-chat-temporal-read-input-required'],
+      });
+    }
+  });
+
+  it('blocks further commands on disputed dispatch, including start errors', async () => {
+    const workflowId = 'aw/task/project/task';
+    const reason = 'task-dispatch-origin-unknown';
+    const unknown = { status: 'unknown', reason, workflowId } as const;
+    temporalStart.mockResolvedValueOnce(unknown);
+    const replay = await invokeTaskChat(['start', ...flags()]);
+    expect(JSON.parse(replay.output[0]!)).toEqual({ ...unknown, next_action: null });
+    temporalStart.mockRejectedValueOnce(Error(reason));
+    const failed = await invokeTaskChat(['start', ...flags()]);
+    expect(JSON.parse(failed.output[0]!)).toMatchObject({
+      status: 'unknown',
+      reason,
+      next_action: null,
+    });
+    temporalRead.mockResolvedValueOnce(unknown);
+    const implicit = await invokeTaskChat([
+      'status',
+      '--workflow-id',
+      workflowId,
+      '--temporal-registration',
+      settingsPath(),
+    ]);
+    expect(JSON.parse(implicit.output[0]!)).toEqual({ ...unknown, next_action: null });
+    for (const response of [
+      unknown,
+      {
+        status: 'failed',
+        reason: 'private',
+        workflowId,
+        runId: 'other',
+        executionStatus: 'FAILED',
+      } as const,
+    ]) {
+      temporalRead.mockResolvedValueOnce(response);
+      const result = await invokeTaskChat([
+        'result',
+        '--start-receipt',
+        'foreign',
+        '--workflow-id',
+        workflowId,
+        '--temporal-registration',
+        settingsPath(),
+      ]);
+      expect(result.code).toBe(1);
+      expect(JSON.parse(result.output[0]!)).toEqual({ ...unknown, next_action: null });
+    }
+  });
+
+  it('rejects receipt selection on start', async () => {
+    await refuse([...flags(), '--start-receipt', 'foreign'], 'task-chat-temporal-input-required');
+  });
+
   it.each([
     'waiting-human-gates',
     'waiting-human',

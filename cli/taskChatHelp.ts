@@ -6,7 +6,7 @@ export const temporalStartSyntax =
   'task-chat start --temporal-input <input12.json> --temporal-registration <registration.json> [--preview-digest <sha256>] [--template-approval <approval-ref.json>]';
 const registrationFlag = '--temporal-registration <registration.json>';
 export const temporalReadSyntax = (action: 'status' | 'result') =>
-  `task-chat ${action} --workflow-id <workflowId> ${registrationFlag}`;
+  `task-chat ${action} --workflow-id <workflowId> ${registrationFlag} [--start-receipt <receipt>]`;
 
 export const temporalTaskChatHelp = `Задача Temporal (из корня зарегистрированной рабочей копии)
   ${temporalStartSyntax}
@@ -15,6 +15,8 @@ export const temporalTaskChatHelp = `Задача Temporal (из корня за
   ${temporalReadSyntax('status')}
   ${temporalReadSyntax('result')}
 
+Для локальной подготовки передайте сохранённое имя квитанции receipt. Без него выбор должен быть однозначным.
+incomplete подтверждает состояние запуска без полного отчёта. При спорной привязке не повторяйте старт.
 Подготовка Input12 и регистрации описана в CURRENT-CHAT.md.
 prepare-template сохраняет закреплённый итог шаблона. preview показывает его и текст согласия.
 start принимает подтверждение шаблона отдельной ссылкой. Temporal исполняет закреплённый маршрут.

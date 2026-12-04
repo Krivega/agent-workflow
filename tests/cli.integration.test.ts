@@ -178,8 +178,10 @@ it('discovers task chat through both entry points without a project registration
       'task-chat start --temporal-input <input12.json> --temporal-registration <registration.json>',
     );
     expect(help).toContain('task-chat preview');
-    expect(help).toContain('task-chat status');
-    expect(help).toContain('task-chat result');
+    for (const action of ['status', 'result'])
+      expect(help).toContain(
+        `task-chat ${action} --workflow-id <workflowId> --temporal-registration <registration.json> [--start-receipt <receipt>]`,
+      );
     expect(help).toContain('с --state');
   }
 });
@@ -973,11 +975,13 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
               );
               expect(JSON.parse(written.pop()!) as unknown).toMatchObject({
                 status: 'unknown',
+                next_action: null,
                 workflowId,
               });
               expect(await runTemporalTaskChat(start, f.workspace, output, unexpected)).toBe(1);
               expect(JSON.parse(written.pop()!) as unknown).toMatchObject({
                 status: 'unknown',
+                next_action: null,
                 workflowId,
               });
             } finally {

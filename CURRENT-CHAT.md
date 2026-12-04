@@ -45,8 +45,9 @@ agent-workflow task-chat start --temporal-input input12.json --temporal-registra
 При успешном ответе команда выводит `status: "accepted"`, `backend: "temporal"`,
 `workflowId` и готовую команду состояния в `next_action`. Назначение закрепляет адрес
 Temporal, namespace и очередь. `refused` указывает на условие, которое остановило
-отправку. При `unknown` сохраните исходный вход и ID из `details.workflowId` и
-сверьте этот запуск командой из `next_action`.
+отправку. При `unknown` сохраните исходный вход и доступный ID из `workflowId` или
+`details.workflowId`. Сверьте этот запуск командой из `next_action`, если она есть. При спорной привязке
+действуйте по инструкции ниже.
 
 ### Состояние и результат задачи
 
@@ -57,7 +58,7 @@ agent-workflow task-chat status --workflow-id "$WORKFLOW_ID" --temporal-registra
 agent-workflow task-chat result --workflow-id "$WORKFLOW_ID" --temporal-registration "$AW_REGISTRATION"
 ```
 
-Статус показывает актуальный запуск, фазу и причину ожидания или остановки.
+Для обычной задачи Input12 статус показывает актуальный запуск, фазу и причину ожидания или остановки.
 Результат возвращает `pending` во время работы, затем итог и доступные ссылки
 на материалы. Каждая ссылка содержит `sha256` (имя файла в `artifactRoot`) и `bytes`.
 `not-found` означает, что сервер ответил об отсутствии задачи в указанном namespace.
@@ -74,6 +75,28 @@ agent-workflow task-chat result --workflow-id "$WORKFLOW_ID" --temporal-registra
 Повторы уже входят в итог. При `complete: false` сумма частичная, причины перечислены
 в `gaps`. Значение `null` означает отсутствие подтверждённой суммы.
 [Правила подсчёта](docs/temporal-sdk.md#расход-токенов).
+
+### Чтение по квитанции локальной подготовки
+
+На изолированном стенде сохраните в исходном чате `workflowId`, имя подтверждённой
+квитанции `receipt` и `next_action`. Передайте имя в `START_RECEIPT`. Для обеих команд
+используйте ту же регистрацию и сборку CLI с поддержкой `--start-receipt` в справке.
+Ссылка сама по себе не даёт прав на запуск или управление.
+
+```sh
+agent-workflow task-chat status --workflow-id "$WORKFLOW_ID" --temporal-registration "$AW_REGISTRATION" --start-receipt "$START_RECEIPT"
+agent-workflow task-chat result --workflow-id "$WORKFLOW_ID" --temporal-registration "$AW_REGISTRATION" --start-receipt "$START_RECEIPT"
+```
+
+Без ссылки возможен только однозначный выбор. При `incomplete` обе команды завершаются
+с кодом 1. Покажите владельцу исходный `runId`, состояние сервера `executionStatus`
+и отсутствие полного отчёта. Отдельно сообщите `revoked` и при наличии
+`revocation.message`. Приём отзыва не доказывает остановку. Команда в `next_action`
+повторяет сверку по подтверждённой ссылке даже после неявного выбора.
+
+При `task-dispatch-origin-unknown` или `task-start-origin-unknown` нет команды продолжения.
+Сохраните исходные сведения, сверьте регистрацию, журнал отправителя и историю сервера.
+Не переходите к последнему Run, не убирайте ссылку ради результата и не повторяйте старт.
 
 <a id="штатный-вход-без-json"></a>
 

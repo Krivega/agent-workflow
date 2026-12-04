@@ -4469,6 +4469,28 @@ describe('host preparation', () => {
       for (const path of [archive, join(t.base.directory, digest(id) + '.run.json')]) {
         writeFileSync(path, '{}');
         for (const read of readers) await expect(read('result', receipt)).resolves.toEqual(unknown);
+        for (const action of ['status', 'result']) {
+          const output: string[] = [];
+          expect(
+            await runTemporalTaskChat(
+              [
+                action,
+                '--start-receipt',
+                receipt,
+                '--workflow-id',
+                id,
+                '--temporal-registration',
+                t.a.registration.path,
+              ],
+              workspace,
+              (line) => output.push(line),
+              (line) => {
+                throw new Error(line);
+              },
+            ),
+          ).toBe(1);
+          expect(JSON.parse(output[0]!)).toEqual({ ...unknown, next_action: null });
+        }
         unlinkSync(path);
       }
       history.mockImplementationOnce(async () => {
@@ -4944,6 +4966,56 @@ describe('host preparation', () => {
       );
   }
 
+  async function checkReceiptCli(
+    t: Awaited<ReturnType<typeof trialFixture>>,
+    receipt: string,
+    expected: Awaited<ReturnType<typeof readPreparedLocalTask>>,
+  ) {
+    const workflowId = t.base.scope.target.workflowId;
+    const registration = t.a.registration.path;
+    symlinkSync(
+      fileURLToPath(new URL('../../cli/entry.mjs', import.meta.url)),
+      join(t.f.root, 'agent-workflow'),
+    );
+    const run = async (file: string, args: string[]) => {
+      const result = await promisify(execFile)(file, args, {
+        cwd: t.f.workspace,
+        timeout: 10000,
+        env: {
+          ...process.env,
+          PATH: t.f.root + ':' + process.env.PATH,
+          CODEX_HOME: t.f.root,
+          CODEX_THREAD_ID: t.f.threadId,
+        },
+      }).then(
+        ({ stdout }) => ({ stdout, code: 0 }),
+        ({ stdout, code }: { stdout: string; code: unknown }) => ({ stdout, code }),
+      );
+      expect(result.code, result.stdout).toBe(1);
+      return JSON.parse(result.stdout) as Record<string, unknown>;
+    };
+    const flags = ['--workflow-id', workflowId, '--temporal-registration', registration];
+    const command = `agent-workflow task-chat status --workflow-id ${workflowId} --temporal-registration '${registration}' --start-receipt ${receipt}`;
+    const home = join(t.f.home, 'backend-starts');
+    for (const archived of [true, false]) {
+      if (!archived) renameSync(home, home + '.saved');
+      for (const action of ['status', 'result']) {
+        const read = (...extra: string[]) =>
+          run('agent-workflow', ['task-chat', action, ...extra, ...flags]);
+        const implicit = await read();
+        expect(implicit).toEqual({ ...expected, next_action: command });
+        expect(await read('--start-receipt', receipt)).toEqual(implicit);
+        expect(await read('--start-receipt', 'foreign')).toEqual({
+          status: 'unknown',
+          reason: 'task-dispatch-origin-unknown',
+          workflowId,
+          next_action: null,
+        });
+        expect(await run('/bin/sh', ['-c', implicit.next_action as string])).toEqual(implicit);
+      }
+    }
+  }
+
   async function trialServer() {
     const { TestWorkflowEnvironment } = await import('@temporalio/testing');
     const executable = fileURLToPath(
@@ -5168,6 +5240,17 @@ describe('host preparation', () => {
               executionStatus: 'TERMINATED',
               revoked: true,
             });
+          await checkReceiptCli(
+            t,
+            receipt.receipt!,
+            await readPreparedLocalTask(
+              t.f.workspace,
+              config,
+              workflowId,
+              'status',
+              receipt.receipt!,
+            ),
+          );
           await expect(reopened.inspect(t.nonce)).resolves.toEqual(receipt);
           await expect(reopened.record(t.nonce, foreign.firstExecutionRunId)).rejects.toThrow(
             /unknown/,
