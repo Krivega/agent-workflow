@@ -1,0 +1,253 @@
+import { lstatSync, readdirSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { isDeepStrictEqual as same } from 'node:util';
+import { WorkflowIdConflictPolicy, WorkflowIdReusePolicy } from '@temporalio/common';
+import type {
+  nativeTaskSource,
+  NativeTaskPrimarySource,
+} from '../adapters/codex/nativeTaskSource.js';
+import type { verifyTemplatePublication } from '../adapters/project/taskTemplates.js';
+import { digest, readPrivateFile, syncDirectory } from '../adapters/artifacts/files.js';
+import {
+  taskDispatchControlPath,
+  taskDispatchOriginPath,
+  type scopedTaskPolicy,
+} from '../adapters/project/taskBackend.js';
+import type { ArtifactRef } from '../contracts/preparation.js';
+import { object, requireContract, text } from '../contracts/project.js';
+import type { StartScope } from './taskStartRevocation.js';
+import type { preparedTaskInput } from './taskStartPreview.js';
+import type { parsePreparedTaskRegistration } from './preparedTaskRegistration.js';
+
+type Source = ReturnType<typeof nativeTaskSource>;
+type Journal = ReturnType<Source['read']>;
+export type PreparedReservation = {
+  startNonce: string;
+  admission: ArtifactRef;
+  dispatch?:
+    | (ReturnType<typeof preparedTaskInput> & {
+        route: ReturnType<typeof parsePreparedTaskRegistration>;
+        consent: Pick<ReturnType<typeof verifyTemplatePublication>, 'publication' | 'prefix'> & {
+          source: NativeTaskPrimarySource;
+          signature?: ArtifactRef;
+        };
+      })
+    | undefined;
+};
+export type Binding = StartScope & { threadId: string; workspace: string };
+export type Receipt = {
+  binding: Binding;
+  source: NativeTaskPrimarySource;
+  prefix: ArtifactRef;
+  verifiedHistory: ArtifactRef;
+  identity: Journal['identity'];
+  admission: ArtifactRef | null;
+  startNonce: string | null;
+  mayHaveSent: boolean | null;
+};
+// Previous snapshots lacked the assignment owner's durable exclusion. They
+// still identify a prohibition, but cannot be promoted to a send permission.
+export const evidenceVersion = 3;
+export type Evidence = {
+  policy: ReturnType<typeof scopedTaskPolicy>;
+  origin: string;
+  version: number;
+};
+export type State = {
+  preparation?: Evidence;
+  binding: Binding;
+  transcript: string;
+  identity: Journal['identity'];
+  prefix: ArtifactRef;
+  reservation: PreparedReservation | null;
+  assignment?: PreparedAssignment;
+  origin?: { decision: string; runId: string };
+  mayHaveSent: boolean;
+  receipt: Receipt | null;
+};
+const unknown = 'task-dispatch-origin-unknown';
+const conflict = 'task-dispatch-origin-conflict';
+export function dispatchOptions(
+  workflowId: string,
+  taskQueue: string,
+  input: unknown,
+  nonce: string,
+  workflowIdConflictPolicy: WorkflowIdConflictPolicy = WorkflowIdConflictPolicy.USE_EXISTING,
+) {
+  return {
+    args: [input],
+    workflowId,
+    taskQueue,
+    workflowIdConflictPolicy,
+    workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
+    memo: { agentWorkflowDispatch: nonce },
+  };
+}
+
+const workflowType = 'PreparedLocalTaskWorkflowV1';
+export function trialQueue(queue: string) {
+  return /^aw-prepared-trial-[a-f0-9]{32}$/u.test(queue);
+}
+
+export function reservedDispatch(reservation: PreparedReservation) {
+  const { dispatch, admission } = reservation;
+  requireContract(
+    dispatch !== undefined && same(dispatch.input.startAdmission, admission),
+    conflict,
+  );
+  return dispatch;
+}
+
+export function fixedAssignment(
+  sender: { identity: string; fingerprint: string; directory: string },
+  scope: StartScope,
+  reservation: PreparedReservation,
+  reserved: string,
+) {
+  const { admission, startNonce } = reservation;
+  const dispatch = reservedDispatch(reservation);
+  const { registration: _, ...route } = dispatch.route;
+  const input = {
+    schemaVersion: 1,
+    input: dispatch.input,
+    summary: scope.summary,
+    reservation: reserved,
+    ...(dispatch.templateResult === undefined
+      ? {}
+      : { template: { prepared: dispatch.templateResult, approval: dispatch.consent.signature } }),
+  };
+  const options = dispatchOptions(
+    scope.target.workflowId,
+    route.taskQueue,
+    input,
+    startNonce,
+    WorkflowIdConflictPolicy.FAIL,
+  );
+  return {
+    kind: 'prepared-task-assignment/1',
+    backend: 'temporal',
+    sender,
+    target: scope.target,
+    route,
+    workflowType,
+    options,
+    startNonce,
+    admission,
+    argumentsHash: digest(JSON.stringify(options.args)),
+  };
+}
+
+export type PreparedAssignment = ReturnType<typeof fixedAssignment>;
+
+export function preparedOwner(directory: string, evidence: Evidence) {
+  const { binding: task } = evidence.policy.scope;
+  return {
+    registrationDirectory: dirname(task.registration.path),
+    projectId: task.projectId,
+    taskId: task.taskId,
+    cardName: basename(task.card),
+    origin: evidence.origin,
+    directory,
+  };
+}
+
+export function excludeLegacy(home: string, root: string, binding: Binding) {
+  const { target, workspace } = binding;
+  const { projectId, workflowId } = target;
+  const archive = taskDispatchOriginPath(workspace, workflowId);
+  const prior = join(root, digest(workflowId));
+  requireContract(
+    ![
+      join(home, 'backend-assignments', projectId, 'assignment-lock'),
+      taskDispatchControlPath(workspace, projectId, workflowId),
+      archive + '.json',
+      archive + '.run.json',
+      prior + '.intent.json',
+      prior + '.run.json',
+      prior + '.sending',
+    ].some((path) => lstatSync(path, { throwIfNoEntry: false }) !== undefined),
+    conflict,
+  );
+}
+
+// Immutable snapshots and one mandatory head. A torn advance, extra snapshot or
+// missing evidence must never fall back to an earlier permission to send.
+export function readPreparedHistory(directory: string) {
+  const head = directory + '.head';
+  const next = head + '.next';
+  const timing = directory + '.time';
+  const stop = directory + '.stop';
+  const withdrawal = directory + '.withdrawal';
+  // A surviving side file is evidence even if it is unreadable or a broken link.
+  const present = (path: string) => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+
+  try {
+    const names = readdirSync(directory).sort(
+      (a, b) => Number.parseInt(a, 10) - Number.parseInt(b, 10),
+    );
+    requireContract(names.length > 0 && names.at(-1) === readPrivateFile(head).toString(), unknown);
+    let latest: State | undefined;
+    let decision: string | undefined;
+    let recorded: string | undefined;
+    let stopped: string | undefined;
+    let assigned: State | undefined;
+    let pinned: State | undefined;
+    let consistent = true;
+    for (const [index, name] of names.entries()) {
+      const bytes = readPrivateFile(join(directory, name));
+      requireContract(name === index + '-' + digest(bytes), unknown);
+      const snapshot = object(JSON.parse(bytes.toString()) as unknown);
+      requireContract(snapshot.previous === (names[index - 1] ?? null), unknown);
+      const current = snapshot.state as State;
+      if (current.assignment !== undefined) {
+        if (!assigned && !same(latest?.reservation, current.reservation)) consistent = false;
+        decision ??= name;
+        assigned ??= current;
+      }
+      if (current.origin !== undefined) pinned ??= current;
+      // Keep prohibitions readable even when a later snapshot contradicts the
+      // first assignment or origin. Such a chain can never select a Run.
+      if (
+        assigned &&
+        !same(
+          [current.assignment, current.reservation, current.binding, current.mayHaveSent],
+          [assigned.assignment, assigned.reservation, assigned.binding, true],
+        )
+      )
+        consistent = false;
+      if (pinned && !same(current.origin, pinned.origin)) consistent = false;
+      if (current.origin !== undefined) recorded ??= name;
+      if (stopped && !same(latest!.receipt, current.receipt)) consistent = false;
+      if (current.receipt !== null) stopped ??= name;
+      latest = current;
+    }
+    syncDirectory(dirname(head));
+    // A successful observation can advance the policy between start decisions.
+    // Each verified name commits to the exact predecessor, including its hash.
+    const state = latest!;
+    requireContract(!present(next), unknown);
+    if (state.preparation?.version === evidenceVersion)
+      requireContract(
+        state.receipt === null ? !present(stop) : readPrivateFile(stop).toString() === stopped,
+        unknown,
+      );
+    let detached: string | null = null;
+    if (present(withdrawal)) {
+      const row = object(JSON.parse(readPrivateFile(withdrawal).toString()) as unknown);
+      const receipt = row.receipt as Receipt;
+      requireContract(
+        state.receipt === null &&
+          names.includes(text(row.head)) &&
+          same(receipt.binding, state.binding) &&
+          row.hash === digest(JSON.stringify({ head: row.head, receipt })),
+        unknown,
+      );
+      detached = row.hash;
+      state.receipt = receipt;
+    }
+    requireContract(state.receipt !== null || !present(timing), unknown);
+    return { names, state, detached, decision, recorded, consistent };
+  } catch (cause) {
+    throw new Error(unknown, { cause });
+  }
+}

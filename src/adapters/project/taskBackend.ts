@@ -1441,3 +1441,58 @@ export function checkTaskPolicyExtension(
     'backend-policy-changed',
   );
 }
+
+export function hostPreparationDirectory(root: string, projectId: string, taskId: string) {
+  return join(root, 'start-v2-' + digest(JSON.stringify([projectId, taskId])));
+}
+
+// Resolve only inventory metadata here, never another task's sender journal.
+// Even a remaining card or origin key must prevent fallback after loss of
+// both address keys. A malformed inventory cannot prove absence.
+export function preparedTaskDirectory(workspace: string, projectId: string, taskId: string) {
+  const home = backendLocation(workspace);
+  if (home === null) return null;
+  const roots = exclusionRoots(home, projectId);
+  const found: string[] = [];
+  let selected: PreparedOwner | undefined;
+  for (const parent of roots) {
+    const project = join(parent, '.prepared-' + identifier(projectId).toLowerCase());
+    for (const key of inventoryEntries(project)) {
+      const path = join(project, key);
+      protectedDirectory(path);
+      const names = inventoryEntries(path);
+      const name = names.find((value) => /^0-[a-f0-9]{64}$/u.test(value));
+      requireContract(name !== undefined, preparedUnknown);
+      const row = object(JSON.parse(readPrivateFile(join(path, name)).toString()) as unknown);
+      const owner = object(row.owner);
+      const addressed = preparedDirectories([parent], projectId, taskId).includes(path);
+      if (!addressed && identifier(owner.taskId).toLowerCase() !== taskId.toLowerCase()) continue;
+      const directory = text(owner.directory);
+      requireContract(
+        owner.projectId === projectId &&
+          owner.taskId === taskId &&
+          directory === hostPreparationDirectory(dirname(directory), projectId, taskId) &&
+          (selected === undefined || same(selected, owner)),
+        preparedUnknown,
+      );
+      selected = {
+        directory,
+        projectId,
+        taskId,
+        registrationDirectory: text(owner.registrationDirectory),
+        cardName: text(owner.cardName),
+        origin: text(owner.origin),
+      };
+      found.push(path);
+    }
+  }
+  if (selected === undefined) return null;
+  requireContract(
+    readLocator(locator(home, projectId)) === selected.registrationDirectory &&
+      same(found.sort(), ownerDirectories(home, selected).sort()),
+    preparedUnknown,
+  );
+  protectedDirectory(dirname(selected.directory));
+  protectedDirectory(selected.directory);
+  return selected.directory;
+}

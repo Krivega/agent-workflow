@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import type {
@@ -30,20 +30,28 @@ import {
   pinPreparedTask,
   requireUnpreparedTask,
   taskBackendHome,
-  taskDispatchControlPath,
-  taskDispatchOriginPath,
   trustedTaskBackendRegistration,
   withTaskAssignmentLock,
 } from '../adapters/project/taskBackend.js';
+import {
+  evidenceVersion,
+  preparedOwner,
+  excludeLegacy,
+  readPreparedHistory,
+  trialQueue,
+  type Binding,
+  type Receipt,
+  type Evidence,
+  type State,
+  type PreparedAssignment,
+  type PreparedReservation,
+} from '../client/preparedTaskJournal.js';
 import { inspectHostPreparation, type HostPreparation } from './hostStartPreparation.js';
 import {
   preparedAssignment,
   submitDispatch,
-  trialQueue,
   verifyPreparedRun,
   withTrialClient,
-  type PreparedAssignment,
-  type PreparedReservation,
   type TrialSender,
 } from './taskDispatchStart.js';
 import { checkRegisteredTasks } from './hostTaskRegistration.js';
@@ -55,34 +63,7 @@ import {
 
 type Source = ReturnType<typeof nativeTaskSource>;
 type Journal = ReturnType<Source['read']>;
-type Binding = StartScope & { threadId: string; workspace: string };
-type Receipt = {
-  binding: Binding;
-  source: NativeTaskPrimarySource;
-  prefix: ArtifactRef;
-  verifiedHistory: ArtifactRef;
-  identity: Journal['identity'];
-  admission: ArtifactRef | null;
-  startNonce: string | null;
-  mayHaveSent: boolean | null;
-};
 type Checked = ReturnType<typeof inspectHostPreparation>;
-// Previous snapshots lacked the assignment owner's durable exclusion. They
-// still identify a prohibition, but cannot be promoted to a send permission.
-const evidenceVersion = 3;
-type Evidence = Pick<Checked, 'policy' | 'origin'> & { version: number };
-type State = {
-  preparation?: Evidence;
-  binding: Binding;
-  transcript: string;
-  identity: Journal['identity'];
-  prefix: ArtifactRef;
-  reservation: PreparedReservation | null;
-  assignment?: PreparedAssignment;
-  origin?: { decision: string; runId: string };
-  mayHaveSent: boolean;
-  receipt: Receipt | null;
-};
 const unknown = 'task-dispatch-origin-unknown';
 const conflict = 'task-dispatch-origin-conflict';
 const revoked = 'task-dispatch-start-revoked';
@@ -91,70 +72,13 @@ function stamp(bytes: Buffer) {
   return { bytes: bytes.length, sha256: digest(bytes) };
 }
 
-// Immutable snapshots and one mandatory head. A torn advance, extra snapshot or
-// missing evidence must never fall back to an earlier permission to send.
 function history(directory: string) {
-  const head = directory + '.head';
-  const next = head + '.next';
-  const timing = directory + '.time';
-  const stop = directory + '.stop';
-  const withdrawal = directory + '.withdrawal';
-  // A surviving side file is evidence even if it is unreadable or a broken link.
-  const present = (path: string) => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
-  function read() {
-    try {
-      const names = readdirSync(directory).sort(
-        (a, b) => Number.parseInt(a, 10) - Number.parseInt(b, 10),
-      );
-      requireContract(
-        names.length > 0 && names.at(-1) === readPrivateFile(head).toString(),
-        unknown,
-      );
-      let latest: unknown;
-      let decision: string | undefined;
-      let recorded: string | undefined;
-      let stopped: string | undefined;
-      for (const [index, name] of names.entries()) {
-        const bytes = readPrivateFile(join(directory, name));
-        requireContract(name === index + '-' + digest(bytes), unknown);
-        const snapshot = object(JSON.parse(bytes.toString()) as unknown);
-        requireContract(snapshot.previous === (names[index - 1] ?? null), unknown);
-        latest = snapshot.state;
-        const current = latest as State;
-        if (current.assignment !== undefined) decision ??= name;
-        if (current.origin !== undefined) recorded ??= name;
-        if (current.receipt !== null) stopped ??= name;
-      }
-      syncDirectory(dirname(head));
-      // A successful observation can advance the policy between start decisions.
-      // Each verified name commits to the exact predecessor, including its hash.
-      const state = latest as State;
-      requireContract(!present(next), unknown);
-      if (state.preparation?.version === evidenceVersion)
-        requireContract(
-          state.receipt === null ? !present(stop) : readPrivateFile(stop).toString() === stopped,
-          unknown,
-        );
-      let detached: string | null = null;
-      if (present(withdrawal)) {
-        const row = object(JSON.parse(readPrivateFile(withdrawal).toString()) as unknown);
-        const receipt = row.receipt as Receipt;
-        requireContract(
-          state.receipt === null &&
-            names.includes(text(row.head)) &&
-            same(receipt.binding, state.binding) &&
-            row.hash === digest(JSON.stringify({ head: row.head, receipt })),
-          unknown,
-        );
-        detached = row.hash;
-        state.receipt = receipt;
-      }
-      requireContract(state.receipt !== null || !present(timing), unknown);
-      return { names, state, detached, decision, recorded };
-    } catch (cause) {
-      throw new Error(unknown, { cause });
-    }
-  }
+  const head = directory + '.head',
+    next = head + '.next',
+    timing = directory + '.time',
+    stop = directory + '.stop',
+    withdrawal = directory + '.withdrawal';
+  const read = () => readPreparedHistory(directory);
   function append(
     names: string[],
     state: State,
@@ -252,17 +176,7 @@ export function hostStartAdmission(settings: {
   function deciding<T>(run: () => T) {
     return preparation === undefined ? locked(run) : assigning(run);
   }
-  function ownerOf(evidence: Evidence) {
-    const { binding: task } = evidence.policy.scope;
-    return {
-      registrationDirectory: dirname(task.registration.path),
-      projectId: task.projectId,
-      taskId: task.taskId,
-      cardName: basename(task.card),
-      origin: evidence.origin,
-      directory,
-    };
-  }
+  const ownerOf = (evidence: Evidence) => preparedOwner(directory, evidence);
   function checkOwner(names: string[], state: State) {
     const evidence = state.preparation;
     if (evidence?.version === evidenceVersion) {
@@ -365,28 +279,10 @@ export function hostStartAdmission(settings: {
       ? state.preparation === undefined
       : state.preparation?.version === evidenceVersion;
   }
-  function excludeLegacy(home: string) {
-    const { workspace } = binding;
-    const { projectId, workflowId } = target;
-    const archive = taskDispatchOriginPath(workspace, workflowId);
-    const prior = join(root, digest(workflowId));
-    requireContract(
-      ![
-        join(home, 'backend-assignments', projectId, 'assignment-lock'),
-        taskDispatchControlPath(workspace, projectId, workflowId),
-        archive + '.json',
-        archive + '.run.json',
-        prior + '.intent.json',
-        prior + '.run.json',
-        prior + '.sending',
-      ].some((path) => lstatSync(path, { throwIfNoEntry: false }) !== undefined),
-      conflict,
-    );
-  }
   function evidence(checked: Checked): Evidence {
     const policy = checked.currentPolicy();
     checkRegisteredTasks(root, policy);
-    excludeLegacy(policy.policy.home);
+    excludeLegacy(policy.policy.home, root, binding);
     return { version: evidenceVersion, policy, origin: checked.origin };
   }
   function inspect(previous?: Evidence) {
@@ -466,7 +362,8 @@ export function hostStartAdmission(settings: {
       const entry = load();
       const { state, decision, names, recorded } = entry;
       requireContract(
-        !uncertain(entry) &&
+        entry.consistent &&
+          !uncertain(entry) &&
           state.mayHaveSent &&
           decision !== undefined &&
           state.reservation?.startNonce === startNonce &&
@@ -474,7 +371,7 @@ export function hostStartAdmission(settings: {
         unknown,
       );
       const { policy, scope } = state.preparation.policy;
-      excludeLegacy(policy.home);
+      excludeLegacy(policy.home, root, binding);
       trustedTaskBackendRegistration(policy, binding.workspace, scope.binding);
       const reserved = names[names.indexOf(decision) - 1]!;
       const assignment = preparedAssignment(sender, root, binding, state.reservation, reserved);

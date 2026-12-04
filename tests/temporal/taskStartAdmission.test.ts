@@ -100,6 +100,7 @@ import {
 import type { TaskBackendRegistration } from '../../src/client/taskBackend.js';
 import type * as taskBackendClient from '../../src/client/taskBackend.js';
 import {
+  parsePreparedTaskRegistration,
   startLocalTask,
   startPreparedLocalTask,
   previewPreparedLocalTask,
@@ -107,6 +108,8 @@ import {
   approveTemplatedLocalTask,
   readDispatchedLocalTask,
 } from '../../src/client/localTask.js';
+import { readPreparedHistory } from '../../src/client/preparedTaskJournal.js';
+import { selectPreparedTaskOrigin } from '../../src/client/preparedTaskOrigin.js';
 import { readPreparedLocalTask } from '../../src/client/localTaskRead.js';
 import * as dispatchClient from '../../src/client/taskDispatch.js';
 import { registerHostTask } from '../../src/worker/hostTaskRegistration.js';
@@ -1100,6 +1103,21 @@ async function dispatchedReadFixture() {
     readDispatchedLocalTask(f.workspace, f.config, f.workflowId, action);
   return { ...f, path, read, origin, fetchHistory };
 }
+
+it('preserves legacy archive selection without live policy or registration files', async () => {
+  const f = await dispatchedReadFixture();
+  unlinkSync(join(f.home, 'backend-policy.json'));
+  unlinkSync(f.registrationPath);
+  const load = vi.fn(() => {
+    throw new Error('registration unavailable');
+  });
+  await expect(selectPreparedTaskOrigin(f.workspace, load, f.workflowId)).resolves.toBeNull();
+  await expect(
+    selectPreparedTaskOrigin(f.workspace, load, f.workflowId, 'foreign'),
+  ).rejects.toThrow(/origin-unknown/);
+  expect(load).not.toHaveBeenCalled();
+  await expect(f.read()).resolves.toMatchObject({ status: 'running', runId: f.runId });
+});
 
 it('loads the pinned TLS identity for ordinary and archived status reads', async () => {
   const f = await dispatchedReadFixture();
@@ -3986,7 +4004,13 @@ describe('host preparation', () => {
     function reopen(client: Client, actor = fingerprint) {
       const real = client instanceof sdk.Client;
       transport.lazy.mockImplementation((options: temporalClient.ConnectionOptions) =>
-        real ? sdk.Connection.lazy(options) : { options, close: transport.close },
+        real
+          ? sdk.Connection.lazy(options)
+          : {
+              options,
+              close: transport.close,
+              withDeadline: async (_time: number, run: () => Promise<unknown>) => run(),
+            },
       );
       transport.trial.mockImplementation((options: temporalClient.ClientOptions) =>
         options.identity === undefined ? undefined : real ? new sdk.Client(options) : client,
@@ -4068,7 +4092,7 @@ describe('host preparation', () => {
       ],
     }));
     const getHandle = vi.fn(() => ({
-      describe: () => ({ workflowId, runId, type, taskQueue }),
+      describe: () => ({ workflowId, runId, type, taskQueue, status: { name: 'RUNNING' } }),
       fetchHistory: history,
     }));
     const start = vi.fn(async (_type: string, options: { args: unknown[] }) => {
@@ -4213,6 +4237,156 @@ describe('host preparation', () => {
       expect(start).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each([false, true])(
+    'selects only a recorded prepared origin, template=%s',
+    async (template) => {
+      const t = await trialFixture(template);
+      const { client, start, history, getHandle, runId } = trialClient(t);
+      const sender = t.reopen(client);
+      const workspace = t.f.workspace;
+      const route = parsePreparedTaskRegistration(
+        template ? t.f.config : t.f.ordinaryConfig,
+        workspace,
+      );
+      const id = t.base.scope.target.workflowId;
+      const select = (receipt?: string) => selectPreparedTaskOrigin(workspace, route, id, receipt);
+      const other = id + '-other';
+      await expect(selectPreparedTaskOrigin(workspace, route, other)).resolves.toBeNull();
+      await expect(selectPreparedTaskOrigin(workspace, route, other, 'foreign')).rejects.toThrow(
+        /origin-unknown/,
+      );
+      await expect(select()).rejects.toThrow(/origin-unknown/);
+      const inspected = await sender.send(t.nonce);
+      const dir = historyDirectory(t.base.directory);
+      const before = readdirSync(dir);
+      await expect(select()).rejects.toThrow(/origin-unknown/);
+      await expect(select(inspected.decision)).rejects.toThrow(/origin-unknown/);
+      expect(readdirSync(dir)).toEqual(before);
+      const recorded = await sender.record(t.nonce);
+      const receipt = recorded.receipt!;
+      getHandle.mockClear();
+      await expect(
+        selectPreparedTaskOrigin(workspace, () => route, id, receipt),
+      ).resolves.toMatchObject(recorded);
+      await expect(select()).resolves.toMatchObject({
+        ...recorded,
+        originalStatus: 'RUNNING',
+        assignment: { startNonce: t.nonce },
+      });
+      expect(getHandle).toHaveBeenCalledWith(id, runId, { followRuns: false });
+      await expect(select(inspected.decision)).rejects.toThrow(/origin-unknown/);
+      await expect(
+        selectPreparedTaskOrigin(workspace, { ...route, namespace: 'foreign' }, id, receipt),
+      ).rejects.toThrow(/origin-unknown/);
+      history.mockRejectedValueOnce(new Error('lost'));
+      await expect(select(receipt)).rejects.toThrow(/origin-unknown/);
+      const fetch = history.getMockImplementation()!;
+      history.mockImplementationOnce(async () => {
+        t.open().accept(t.f.agree(t.revoke, 'withdraw'));
+        return fetch();
+      });
+      await expect(select(receipt)).resolves.toMatchObject({ ...recorded, revoked: true });
+      const files = readdirSync(dir);
+      const head = readFileSync(dir + '.head');
+      await expect(select(head.toString())).rejects.toThrow(/origin-unknown/);
+      const archive = join(t.f.home, 'backend-starts', t.a.projectId, t.a.taskId + '.json');
+      mkdirSync(dirname(archive), { recursive: true });
+      writeFileSync(archive, '{}');
+      await expect(select()).rejects.toThrow(/origin-unknown/);
+      const policy = join(t.f.home, 'backend-policy.json');
+      renameSync(policy, policy + '.saved');
+      await expect(select()).rejects.toThrow(/origin-unknown/);
+      await expect(
+        selectPreparedTaskOrigin(
+          workspace,
+          () => {
+            throw new Error('unused');
+          },
+          other,
+        ),
+      ).resolves.toBeNull();
+      renameSync(policy + '.saved', policy);
+      unlinkSync(archive);
+      await expect(select()).resolves.toMatchObject({ ...recorded, revoked: true });
+      await expect(selectPreparedTaskOrigin(t.f.root, route, id)).resolves.toBeNull();
+      renameSync(t.a.registration.path, t.a.registration.path + '.saved');
+      await expect(select(receipt)).rejects.toThrow(/origin-unknown/);
+      renameSync(t.a.registration.path + '.saved', t.a.registration.path);
+      const pin = join(
+        t.f.home,
+        'backend-assignments',
+        '.prepared-' + t.a.projectId,
+        'archive-' + t.a.taskId,
+        receipt,
+      );
+      const bytes = readFileSync(pin);
+      history.mockImplementationOnce(async () => {
+        unlinkSync(pin);
+        return fetch();
+      });
+      await expect(select(receipt)).rejects.toThrow(/origin-unknown/);
+      expect(existsSync(pin)).toBe(false);
+      writeFileSync(pin, bytes);
+      expect(readdirSync(dir)).toEqual(files);
+      expect(readFileSync(dir + '.head')).toEqual(head);
+      unlinkSync(join(dir, receipt));
+      await expect(select()).rejects.toThrow(/origin-unknown/);
+      expect(existsSync(join(dir, receipt))).toBe(false);
+      expect(start).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('detects contradictions with the recorded snapshot even in a rehashed chain', async () => {
+    const t = await trialFixture(false);
+    const sender = t.reopen(trialClient(t).client);
+    await sender.send(t.nonce);
+    await sender.record(t.nonce);
+    t.open().accept(t.f.agree(t.revoke, 'withdraw'));
+    const dir = historyDirectory(t.base.directory);
+    const { state, names } = readPreparedHistory(dir);
+    const previous = names.at(-1)!;
+    for (const change of [
+      { origin: { ...state.origin, runId: 'foreign' } },
+      { assignment: null },
+      { receipt: { ...state.receipt, startNonce: 'foreign' } },
+    ]) {
+      const bytes = Buffer.from(JSON.stringify({ previous, state: { ...state, ...change } }));
+      const name = names.length + '-' + digest(bytes);
+      writeFileSync(join(dir, name), bytes);
+      writeFileSync(dir + '.head', name);
+      expect(readPreparedHistory(dir).consistent).toBe(false);
+      unlinkSync(join(dir, name));
+    }
+    writeFileSync(dir + '.head', previous);
+    expect(readPreparedHistory(dir).consistent).toBe(true);
+    const orphan = join(t.f.root, 'without-reservation');
+    mkdirSync(orphan);
+    const bytes = Buffer.from(
+      JSON.stringify({ previous: null, state: { ...state, receipt: null } }),
+    );
+    const name = '0-' + digest(bytes);
+    writeFileSync(join(orphan, name), bytes);
+    writeFileSync(orphan + '.head', name);
+    expect(readPreparedHistory(orphan).consistent).toBe(false);
+  });
+
+  it('blocks fallback on surviving prepared inventory after losing all task address keys', async () => {
+    const t = await trialFixture(false);
+    const route = parsePreparedTaskRegistration(t.f.ordinaryConfig, t.f.workspace);
+    const select = () =>
+      selectPreparedTaskOrigin(t.f.workspace, route, t.base.scope.target.workflowId);
+    for (const parent of [
+      join(t.f.home, 'backend-assignments'),
+      join(dirname(t.a.registration.path), '.agent-workflow-preparations'),
+    ]) {
+      const project = join(parent, '.prepared-' + t.a.projectId);
+      for (const name of readdirSync(project)) {
+        if (!name.startsWith('origin-')) rmSync(join(project, name), { recursive: true });
+      }
+      await expect(select()).rejects.toThrow(/origin-unknown/);
+    }
+  });
 
   it('refuses a second indistinguishable root even with an explicit candidate and without relying on the latest Run', async () => {
     const t = await trialFixture(false);
@@ -4616,6 +4790,15 @@ describe('host preparation', () => {
           const receipt = await reopened.record(t.nonce, original);
           expect(receipt).toMatchObject({ runId: original, revoked: true });
           expect(receipt.receipt).toBeTruthy();
+          const route = parsePreparedTaskRegistration(
+            template ? t.f.config : t.f.ordinaryConfig,
+            t.f.workspace,
+          );
+          for (const ref of [undefined, receipt.receipt!]) {
+            await expect(
+              selectPreparedTaskOrigin(t.f.workspace, route, workflowId, ref),
+            ).resolves.toMatchObject(receipt);
+          }
           await expect(reopened.inspect(t.nonce)).resolves.toEqual(receipt);
           await expect(reopened.record(t.nonce, foreign.firstExecutionRunId)).rejects.toThrow(
             /unknown/,

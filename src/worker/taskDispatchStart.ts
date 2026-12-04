@@ -1,34 +1,21 @@
 import { isDeepStrictEqual as same } from 'node:util';
 import { Client, Connection } from '@temporalio/client';
+import { defaultPayloadConverter } from '@temporalio/common';
 import {
-  defaultPayloadConverter,
-  WorkflowIdConflictPolicy,
-  WorkflowIdReusePolicy,
-} from '@temporalio/common';
-import { digest } from '../adapters/artifacts/files.js';
+  dispatchOptions,
+  trialQueue,
+  fixedAssignment,
+  reservedDispatch,
+  type PreparedAssignment,
+  type PreparedReservation,
+} from '../client/preparedTaskJournal.js';
 import type { TaskBackendRoute } from '../adapters/project/taskBackend.js';
-import { followTaskBackendRuns } from '../client/taskBackend.js';
+import { verifyPreparedRoot } from '../client/preparedTaskOrigin.js';
 import type { StartScope } from '../client/taskStartRevocation.js';
-import type { ArtifactRef, LocalProjectRegistration } from '../contracts/preparation.js';
+import type { LocalProjectRegistration } from '../contracts/preparation.js';
 import { object, requireContract, text } from '../contracts/project.js';
-import type { inspectHostPreparation } from './hostStartPreparation.js';
 
-export function dispatchOptions(
-  workflowId: string,
-  taskQueue: string,
-  input: unknown,
-  nonce: string,
-  workflowIdConflictPolicy: WorkflowIdConflictPolicy = WorkflowIdConflictPolicy.USE_EXISTING,
-) {
-  return {
-    args: [input],
-    workflowId,
-    taskQueue,
-    workflowIdConflictPolicy,
-    workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
-    memo: { agentWorkflowDispatch: nonce },
-  };
-}
+export { dispatchOptions };
 
 export function submitDispatch(
   client: Client,
@@ -47,13 +34,6 @@ export async function locateOriginal(client: Client, workflowId: string) {
   return text(events?.[0]?.workflowExecutionStartedEventAttributes?.firstExecutionRunId);
 }
 
-type Checked = ReturnType<typeof inspectHostPreparation>;
-export type PreparedReservation = {
-  startNonce: string;
-  admission: ArtifactRef;
-  dispatch?: (Checked['dispatch'] & { consent: ReturnType<Checked['verify']> }) | undefined;
-};
-
 export type TrialSender = {
   client: Client;
   fingerprint: string;
@@ -62,11 +42,6 @@ export type TrialSender = {
 };
 
 const conflict = 'task-dispatch-origin-conflict';
-const workflowType = 'PreparedLocalTaskWorkflowV1';
-export function trialQueue(queue: string) {
-  return /^aw-prepared-trial-[a-f0-9]{32}$/u.test(queue);
-}
-
 // grpc-js can retain channel handlers even after callers edit the public
 // options. Never send or verify through that channel. Compare the advertised
 // configuration with SDK defaults only to reject unsupported service setups.
@@ -110,11 +85,7 @@ export function preparedAssignment(
   reservation: PreparedReservation,
   reserved: string,
 ) {
-  const { dispatch, admission, startNonce } = reservation;
-  requireContract(
-    dispatch !== undefined && same(dispatch.input.startAdmission, admission),
-    conflict,
-  );
+  const dispatch = reservedDispatch(reservation);
   const { registration, ...route } = dispatch.route;
   const workflow = sender.client.workflow.options;
   const { identity, loadedDataConverter } = workflow;
@@ -134,37 +105,13 @@ export function preparedAssignment(
       same(sender.authorize(scope.target), registration),
     'task-dispatch-trial-required',
   );
-  const input = {
-    schemaVersion: 1,
-    input: dispatch.input,
-    summary: scope.summary,
-    reservation: reserved,
-    ...(dispatch.templateResult === undefined
-      ? {}
-      : { template: { prepared: dispatch.templateResult, approval: dispatch.consent.signature } }),
-  };
-  const options = dispatchOptions(
-    scope.target.workflowId,
-    route.taskQueue,
-    input,
-    startNonce,
-    WorkflowIdConflictPolicy.FAIL,
+  return fixedAssignment(
+    { directory, identity, fingerprint: sender.fingerprint },
+    scope,
+    reservation,
+    reserved,
   );
-  return {
-    kind: 'prepared-task-assignment/1',
-    backend: 'temporal',
-    sender: { directory, identity, fingerprint: sender.fingerprint },
-    target: scope.target,
-    route,
-    workflowType,
-    options,
-    startNonce,
-    admission,
-    argumentsHash: digest(JSON.stringify(options.args)),
-  };
 }
-
-export type PreparedAssignment = ReturnType<typeof preparedAssignment>;
 
 export async function verifyPreparedRun(
   client: Client,
@@ -175,19 +122,7 @@ export async function verifyPreparedRun(
   const { workflowId } = assignment.options;
   return client.connection.withDeadline(Date.now() + 5000, async () => {
     const runId = candidate ?? (await locateOriginal(client, workflowId));
-    await followTaskBackendRuns(
-      client,
-      workflowId,
-      {
-        ...assignment,
-        runId,
-        originalSender: assignment.sender.identity,
-      },
-      async (args) => {
-        requireContract(same(args, assignment.options.args), conflict);
-      },
-      true,
-    );
+    await verifyPreparedRoot(client, assignment, runId);
     if (!pinned) await excludeOtherRoots(client, assignment, runId);
     return runId;
   });
