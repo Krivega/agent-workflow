@@ -3,6 +3,7 @@ import { defaultPayloadConverter } from '@temporalio/common';
 import { historyFromJSON } from '@temporalio/common/proto-utils';
 import proto from '@temporalio/proto';
 import { execFileSync } from 'node:child_process';
+import { inspect } from 'node:util';
 import {
   chmodSync,
   mkdirSync,
@@ -255,21 +256,61 @@ describe('SDK and Worker task backend gates', () => {
     const failure = new Error('private earlier result', { cause: new Error('private details') });
     result.mockRejectedValueOnce(failure);
     await expect(deferred.result()).rejects.toBe(failure);
-    open.mockImplementationOnce((options) => {
-      const connection = make(options);
-      const close = connection.close.bind(connection);
-      vi.spyOn(connection, 'close').mockImplementation(async () => {
-        await close();
-        mkdirSync(conflict, { recursive: true });
+    const conflictOnClose = () =>
+      open.mockImplementationOnce((options) => {
+        const connection = make(options);
+        const close = connection.close.bind(connection);
+        vi.spyOn(connection, 'close').mockImplementation(async () => {
+          await close();
+          mkdirSync(conflict, { recursive: true });
+        });
+        return connection;
       });
-      return connection;
-    });
+    async function expectUnavailable(operation: Promise<unknown>) {
+      await expect(operation).rejects.toMatchObject({
+        message: 'task-dispatch-origin-unknown',
+        status: 'unknown',
+        workflowId,
+      });
+      const error = await operation.catch((cause: unknown) => cause);
+      expect(inspect(error, { depth: null })).not.toMatch(
+        /private earlier result|private details/u,
+      );
+    }
+    const failHistory = () =>
+      getHandle.mockReturnValueOnce({
+        fetchHistory: async () => {
+          throw failure;
+        },
+      } as never);
+    failHistory();
+    await expect(deferred.result()).rejects.toBe(failure);
+    failHistory();
+    conflictOnClose();
+    await expectUnavailable(deferred.result());
+    rmSync(conflict, { recursive: true });
+    const fresh = { ...f.client, workflow: { getHandle: native } } as unknown as Client;
+    bindTaskBackendClient(fresh, f.registration);
+    const freshReplay = () =>
+      replayTaskBackendStart(fresh, f.input, workflowId, workflowType, [f.input]);
+    failHistory();
+    await expect(freshReplay()).rejects.toBe(failure);
+    failHistory();
+    conflictOnClose();
+    await expectUnavailable(freshReplay());
+    rmSync(conflict, { recursive: true });
+    // The shared route stays open when a later history read fails.
+    getHandle.mockReturnValueOnce({
+      fetchHistory: async () => {
+        mkdirSync(conflict, { recursive: true });
+        throw failure;
+      },
+    } as never);
+    await expectUnavailable(replay());
+    rmSync(conflict, { recursive: true });
+    conflictOnClose();
     result.mockRejectedValueOnce(failure);
-    await expect(deferred.result()).rejects.toMatchObject({
-      message: 'task-dispatch-origin-unknown',
-      status: 'unknown',
-      workflowId,
-    });
+    await expectUnavailable(deferred.result());
     rmSync(conflict, { recursive: true });
     await expect(second?.result()).resolves.toBe('observed');
     await first?.client.connection.close();

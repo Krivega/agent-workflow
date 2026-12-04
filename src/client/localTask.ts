@@ -492,6 +492,7 @@ async function archivedLocalTaskHandle(
     } catch {
       // Preserve the uncertain historical outcome.
     }
+    check();
     throw Object.assign(new Error('task-start-origin-unknown', { cause }), {
       status: 'unknown' as const,
       workflowId,
@@ -787,6 +788,7 @@ export async function startPreparedLocalTask(
     options?.registrationPath === undefined || registration.taskDispatch !== undefined,
     'task-dispatch-not-configured',
   );
+  const key = localTaskKey(input);
   const connection = Connection.lazy({
     address,
     ...(registration.temporalReadTls === undefined
@@ -800,7 +802,6 @@ export async function startPreparedLocalTask(
       registration,
       authority,
     );
-    const key = localTaskKey(input);
     requireLegacyTask(workspace, key);
     await reserveNewTaskBackend(client, preparation, input.startAdmission, {
       taskQueue,
@@ -815,6 +816,7 @@ export async function startPreparedLocalTask(
     } catch {
       // Preserve the original refusal or uncertain start outcome.
     }
+    requireLegacyTask(workspace, key);
     throw error;
   }
   await connection.close();

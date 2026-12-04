@@ -15,7 +15,7 @@ import {
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { PassThrough, type Readable, type Writable } from 'node:stream';
 import { requestStartRevocation } from '../../src/client/taskStartRevocationDelivery.js';
-import { promisify } from 'node:util';
+import { inspect as inspectError, promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import type { Server } from 'node:net';
@@ -949,6 +949,30 @@ it('starts a prepared task through the SDK under one immutable assignment and Wo
   );
   expect(query.mock.calls).toEqual([['localTaskInput'], ['localTaskInput']]);
   expect(transport.close).toHaveBeenCalledTimes(2);
+});
+
+it('rechecks rejected prepared starts after closing the outer SDK connection', async () => {
+  const f = await preparedStartFixture();
+  const workflowId = 'aw/task/neutral/one';
+  const failure = new Error('private earlier failure');
+  transport.start.mockResolvedValue({
+    workflowId,
+    query: async () => {
+      throw failure;
+    },
+  });
+  const start = () => startPreparedLocalTask(f.workspace, f.input, f.config);
+  await expect(start()).rejects.toBe(failure);
+  transport.close.mockImplementationOnce(async () => {
+    mkdirSync(join(f.home, 'backend-assignments', '.prepared-neutral', 'archive-one'), {
+      recursive: true,
+    });
+  });
+  await expect(start()).rejects.toMatchObject({
+    message: 'task-dispatch-origin-unknown',
+    status: 'unknown',
+    workflowId,
+  });
 });
 
 it('binds the start to the checked preview and leaves changed input unassigned', async () => {
@@ -4846,6 +4870,25 @@ describe('host preparation', () => {
       hide();
       transport.close.mockImplementationOnce(async () => restore());
       await expect(replay()).resolves.toMatchObject({ status: 'unknown' });
+      hide();
+      const failure = new Error('private history', { cause: new Error('private details') });
+      archive.fetchHistory.mockRejectedValueOnce(failure);
+      const preserved = await direct().catch((error: unknown) => error);
+      expect(preserved).toMatchObject({ message: 'task-start-origin-unknown' });
+      expect((preserved as Error).cause).toBe(failure);
+      archive.fetchHistory.mockRejectedValueOnce(failure);
+      transport.close.mockImplementationOnce(async () => {
+        restore();
+        throw new Error('cleanup failed');
+      });
+      const disputed = direct();
+      await expect(disputed).rejects.toMatchObject({
+        message: 'task-dispatch-origin-unknown',
+        status: 'unknown',
+        workflowId,
+      });
+      const error = await disputed.catch((cause: unknown) => cause);
+      expect(inspectError(error, { depth: null })).not.toMatch(/private history|private details/u);
       hide();
       unlinkSync(archive.path + '.run.json');
       const fetch = archive.fetchHistory.getMockImplementation()!;

@@ -590,6 +590,7 @@ async function openTaskDispatchHandle<T extends Workflow>(
       context?.routes.delete(routeKey);
       await closeDispatchReadConnection(connection);
     }
+    check();
     throw error;
   } finally {
     route.pending--;
