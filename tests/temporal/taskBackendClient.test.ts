@@ -881,20 +881,22 @@ describe('Continue-As-New evidence from the retained SDK histories', () => {
       defaultPayloadConverter.fromPayload(payload),
     );
     const origin = { runId, route, workflowType, argumentsHash: digest(JSON.stringify(args)) };
-    const description = (name: string, id = runId) => ({
+    const description = (name: string, id = runId, firstRunId = runId) => ({
       workflowId,
       runId: id,
       type: workflowType,
       taskQueue: route.taskQueue,
       status: { name },
+      raw: { workflowExecutionInfo: { firstRunId } },
     });
     const describeFirst = vi.fn(async () => description('CONTINUED_AS_NEW'));
+    const describeNext = vi.fn(async () => description('COMPLETED', nextId));
     const getHandle = vi.fn((_id: string, run: string) => {
       if (run === runId)
         return { describe: describeFirst, fetchHistory: async () => ({ events: first }) };
       expect(run).toBe(nextId);
       return {
-        describe: async () => description('COMPLETED', nextId),
+        describe: describeNext,
         fetchHistory: async () => ({ events: second }),
       };
     });
@@ -916,6 +918,7 @@ describe('Continue-As-New evidence from the retained SDK histories', () => {
       nextId,
       description,
       describeFirst,
+      describeNext,
       getHandle,
       check,
       follow,
@@ -929,6 +932,37 @@ describe('Continue-As-New evidence from the retained SDK histories', () => {
       f.close.input!.payloads!.map((payload) => defaultPayloadConverter.fromPayload(payload)),
       f.runId,
     );
+  });
+
+  it('rejects a conflicting described root even when checking only the origin', async () => {
+    const f = pair();
+    f.describeFirst.mockResolvedValue(f.description('CONTINUED_AS_NEW', f.runId, 'other'));
+    await expect(f.follow(true)).rejects.toThrow('task-start-origin-unknown');
+    expect(f.check).not.toHaveBeenCalled();
+  });
+
+  it('checks the described root of the selected successor even at the end of a prefix', async () => {
+    const f = pair();
+    f.describeNext.mockResolvedValue(f.description('COMPLETED', f.nextId, f.nextId));
+    await expect(f.follow(false, f.nextId)).rejects.toThrow('task-start-origin-unknown');
+    expect(f.check).toHaveBeenCalledOnce();
+  });
+
+  it('checks the described root again when confirming a concurrent transition', async () => {
+    const f = pair();
+    f.describeFirst
+      .mockResolvedValueOnce(f.description('RUNNING'))
+      .mockResolvedValueOnce(f.description('CONTINUED_AS_NEW', f.runId, 'other'));
+    await expect(f.follow()).rejects.toThrow('task-start-origin-unknown');
+    expect(f.getHandle).toHaveBeenCalledOnce();
+  });
+
+  it('still checks the primary history when the described root is empty', async () => {
+    const f = pair();
+    f.describeNext.mockResolvedValue(f.description('COMPLETED', f.nextId, ''));
+    expect((await f.follow()).description.runId).toBe(f.nextId);
+    f.next.firstExecutionRunId = 'other';
+    await expect(f.follow()).rejects.toThrow('task-start-origin-unknown');
   });
 
   const conflicts: Record<string, (f: ReturnType<typeof pair>) => void> = {

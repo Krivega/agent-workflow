@@ -628,9 +628,11 @@ export async function followTaskBackendRuns(
     const handle = rawWorkflowHandle(client, workflowId, runId);
     async function describe() {
       const description = await handle.describe();
+      const firstRunId = description.raw?.workflowExecutionInfo?.firstRunId;
       requireContract(
         description.workflowId === workflowId &&
           description.runId === runId &&
+          (firstRunId == null || firstRunId === '' || firstRunId === origin.runId) &&
           description.type === origin.workflowType &&
           description.taskQueue === origin.route.taskQueue,
         unknownRun,
