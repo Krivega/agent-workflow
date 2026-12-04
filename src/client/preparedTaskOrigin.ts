@@ -19,23 +19,32 @@ import {
   preparedOwner,
   readPreparedHistory,
   trialQueue,
+  timedReceipt,
   type PreparedAssignment,
 } from './preparedTaskJournal.js';
+import { revocationMessage } from './taskStartRevocation.js';
 import { followTaskBackendRuns } from './taskBackend.js';
 
 const unknown = 'task-dispatch-origin-unknown';
 type Registration = ReturnType<typeof parsePreparedTaskRegistration>;
 type Route = Registration | (() => Registration);
 
-export function verifyPreparedRoot(client: Client, assignment: PreparedAssignment, runId: string) {
+export function verifyPreparedRoot(
+  client: Client,
+  assignment: PreparedAssignment,
+  runId: string,
+  originOnly = true,
+) {
   return followTaskBackendRuns(
     client,
     assignment.options.workflowId,
     { ...assignment, runId, originalSender: assignment.sender.identity },
-    async (args) => {
+    async (args, previous) => {
+      // V1 has no successor input or checkpoint contract.
+      requireContract(previous === undefined, unknown);
       requireContract(same(args, assignment.options.args), 'task-dispatch-origin-conflict');
     },
-    true,
+    originOnly,
   );
 }
 
@@ -123,17 +132,58 @@ function recordedOrigin(
     same(assignment, fixedAssignment(sender, binding, reservation, reserved)),
     unknown,
   );
+  const withdrawal = state.receipt;
+  requireContract(
+    withdrawal === null ||
+      (same(withdrawal.binding, binding) &&
+        withdrawal.startNonce === reservation.startNonce &&
+        withdrawal.mayHaveSent === true),
+    unknown,
+  );
   return {
-    decision,
-    receipt: recorded,
-    runId: text(origin.runId),
-    assignment,
-    revoked: state.receipt !== null,
+    directory,
+    withdrawal,
+    origin: { decision, receipt: recorded, runId: text(origin.runId), assignment },
   };
 }
 
-// This observation covers the original Run only, even after Continue-As-New.
-// A future full reader must verify successors before publishing their state.
+async function observe(
+  workspace: string,
+  route: Route,
+  workflowId: string,
+  receipt: string | undefined,
+  originOnly: boolean,
+) {
+  const before = recordedOrigin(workspace, route, workflowId, receipt);
+  if (before === null) return null;
+  const { assignment, runId } = before.origin;
+  const { address, namespace, taskQueue } = assignment.route;
+  const connection = Connection.lazy({
+    address,
+    interceptors: [],
+    channelArgs: { 'grpc.enable_retries': 0 },
+  });
+  let originalStatus;
+  try {
+    const client = new Client({ connection, namespace, identity: taskQueue });
+    const { description } = await connection.withDeadline(Date.now() + 5000, () =>
+      verifyPreparedRoot(client, assignment, runId, originOnly),
+    );
+    originalStatus = description.status.name;
+  } finally {
+    await connection.close();
+  }
+  const current = recordedOrigin(workspace, route, workflowId, before.origin.receipt);
+  requireContract(
+    current !== null &&
+      same(before.origin, current.origin) &&
+      (before.withdrawal === null || same(before.withdrawal, current.withdrawal)),
+    unknown,
+  );
+  return { ...current, originalStatus };
+}
+
+// Internal proof of the original Run only, even after Continue-As-New.
 export async function selectPreparedTaskOrigin(
   workspace: string,
   route: Route,
@@ -141,31 +191,66 @@ export async function selectPreparedTaskOrigin(
   receipt?: string,
 ) {
   try {
-    const before = recordedOrigin(workspace, route, workflowId, receipt);
-    if (before === null) return null;
-    const { address, namespace, taskQueue } = before.assignment.route;
-    const connection = Connection.lazy({
-      address,
-      interceptors: [],
-      channelArgs: { 'grpc.enable_retries': 0 },
-    });
-    try {
-      const client = new Client({ connection, namespace, identity: taskQueue });
-      const { description } = await connection.withDeadline(Date.now() + 5000, () =>
-        verifyPreparedRoot(client, before.assignment, before.runId),
-      );
-      const current = recordedOrigin(workspace, route, workflowId, before.receipt);
-      requireContract(
-        current !== null &&
-          same({ ...before, revoked: current.revoked }, current) &&
-          (!before.revoked || current.revoked),
-        unknown,
-      );
-      return { ...current, originalStatus: description.status.name };
-    } finally {
-      await connection.close();
-    }
+    const selected = await observe(workspace, route, workflowId, receipt, true);
+    return selected === null
+      ? null
+      : {
+          ...selected.origin,
+          revoked: selected.withdrawal !== null,
+          originalStatus: selected.originalStatus,
+        };
   } catch (cause) {
     throw new Error(unknown, { cause });
   }
+}
+
+export async function readWithPreparedOrigin<T>(
+  workspace: string,
+  config: unknown,
+  workflowId: string,
+  receipt: string | undefined,
+  legacy: () => Promise<T>,
+  requiresLegacyInput = false,
+) {
+  const unavailable = { status: 'unknown', reason: unknown, workflowId } as const;
+  const route = () => parsePreparedTaskRegistration(config, workspace);
+  try {
+    const selected = await observe(workspace, route, workflowId, receipt, false);
+    if (selected !== null) {
+      if (requiresLegacyInput) return unavailable;
+      const { origin, withdrawal, directory, originalStatus } = selected;
+      const timed = withdrawal === null ? null : timedReceipt(directory + '.time', withdrawal);
+      return {
+        status: 'incomplete',
+        reason: 'task-prepared-state-incomplete',
+        workflowId,
+        receipt: origin.receipt,
+        runId: origin.runId,
+        executionStatus: originalStatus,
+        revoked: timed !== null,
+        revocation:
+          timed === null
+            ? null
+            : {
+                acceptedAtMs: timed.acceptedAtMs,
+                delayMs: timed.delayMs,
+                message: revocationMessage(timed, null),
+              },
+      } as const;
+    }
+  } catch {
+    return unavailable;
+  }
+  const outcome = await legacy().then(
+    (value) => ({ value }),
+    (error: unknown) => ({ error }),
+  );
+  // A preparation can appear while the legacy SDK reads a query or result.
+  try {
+    requireContract(recordedOrigin(workspace, route, workflowId, receipt) === null, unknown);
+  } catch {
+    return unavailable;
+  }
+  if ('error' in outcome) throw outcome.error;
+  return outcome.value;
 }

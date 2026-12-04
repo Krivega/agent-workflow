@@ -10,7 +10,6 @@ import {
   digest,
   privateDirectory,
   publishFile,
-  readPrivateFile,
   syncDirectory,
 } from '../adapters/artifacts/files.js';
 import {
@@ -38,6 +37,7 @@ import {
   preparedOwner,
   excludeLegacy,
   readPreparedHistory,
+  timedReceipt,
   trialQueue,
   type Binding,
   type Receipt,
@@ -104,26 +104,6 @@ function history(directory: string) {
     return hash;
   }
   return { read, append, prohibit, timing, exists: () => hasHostPreparation(directory) };
-}
-
-// The prohibition must survive an interrupted time measurement. Sample the
-// clock only after the receipt is durable. Missing timing never implies zero.
-function timedReceipt(path: string, receipt: Receipt) {
-  try {
-    const row = object(JSON.parse(readPrivateFile(path).toString()) as unknown);
-    const { acceptedAtMs, delayMs } = row;
-    requireContract(
-      typeof acceptedAtMs === 'number' &&
-        Number.isSafeInteger(acceptedAtMs) &&
-        (delayMs === null ||
-          (typeof delayMs === 'number' && Number.isSafeInteger(delayMs) && delayMs >= 0)) &&
-        row.hash === digest(JSON.stringify({ receipt, acceptedAtMs, delayMs })),
-      unknown,
-    );
-    return { ...receipt, acceptedAtMs, delayMs };
-  } catch {
-    return { ...receipt, acceptedAtMs: null, delayMs: null };
-  }
 }
 
 /**

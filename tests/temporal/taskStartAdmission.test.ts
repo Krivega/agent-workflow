@@ -1104,6 +1104,34 @@ async function dispatchedReadFixture() {
   return { ...f, path, read, origin, fetchHistory };
 }
 
+it.each(['prepared', 'dispatched'])(
+  'withholds a legacy %s observation when preparation appears before close',
+  async (reader) => {
+    const f = await dispatchedReadFixture();
+    const unknown = {
+      status: 'unknown',
+      reason: 'task-dispatch-origin-unknown',
+      workflowId: f.workflowId,
+    };
+    await expect(
+      readPreparedLocalTask(f.workspace, f.config, f.workflowId, 'result', 'foreign'),
+    ).resolves.toEqual(unknown);
+    await expect(
+      readDispatchedLocalTask(f.workspace, f.config, f.workflowId, 'result', undefined, 'foreign'),
+    ).resolves.toEqual(unknown);
+    await expect(
+      readDispatchedLocalTask(f.workspace, f.config, f.workflowId, 'start', undefined, 'foreign'),
+    ).rejects.toThrow(/origin-unknown/);
+    transport.close.mockImplementationOnce(async () => {
+      mkdirSync(join(f.home, 'backend-assignments', '.prepared-neutral', 'archive-one'), {
+        recursive: true,
+      });
+    });
+    const read = reader === 'prepared' ? readPreparedLocalTask : readDispatchedLocalTask;
+    await expect(read(f.workspace, f.config, f.workflowId, 'result')).resolves.toEqual(unknown);
+  },
+);
+
 it('preserves legacy archive selection without live policy or registration files', async () => {
   const f = await dispatchedReadFixture();
   unlinkSync(join(f.home, 'backend-policy.json'));
@@ -4294,6 +4322,7 @@ describe('host preparation', () => {
       mkdirSync(dirname(archive), { recursive: true });
       writeFileSync(archive, '{}');
       await expect(select()).rejects.toThrow(/origin-unknown/);
+
       const policy = join(t.f.home, 'backend-policy.json');
       renameSync(policy, policy + '.saved');
       await expect(select()).rejects.toThrow(/origin-unknown/);
@@ -4336,6 +4365,162 @@ describe('host preparation', () => {
       expect(start).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each([false, true])(
+    'reads only verified prepared state through both SDK paths, template=%s',
+    async (template) => {
+      const t = await trialFixture(template);
+      const { client, history, runId } = trialClient(t);
+      const sender = t.reopen(client);
+      const workspace = t.f.workspace;
+      const id = t.base.scope.target.workflowId;
+      const config = template ? t.f.config : t.f.ordinaryConfig;
+      const readers = [
+        (action: 'status' | 'result', ref?: string) =>
+          readPreparedLocalTask(workspace, config, id, action, ref),
+        (action: 'status' | 'result', ref?: string) =>
+          readDispatchedLocalTask(workspace, config, id, action, undefined, ref),
+      ];
+      const unknown = { status: 'unknown', reason: 'task-dispatch-origin-unknown', workflowId: id };
+      for (const read of readers) await expect(read('result')).resolves.toEqual(unknown);
+      const inspected = await sender.send(t.nonce);
+      const receipt = (await sender.record(t.nonce)).receipt!;
+      const incomplete = {
+        status: 'incomplete',
+        reason: 'task-prepared-state-incomplete',
+        workflowId: id,
+        receipt,
+        runId,
+        executionStatus: 'RUNNING',
+        revoked: false,
+        revocation: null,
+      };
+      for (const read of readers) {
+        await expect(read('status')).resolves.toEqual(incomplete);
+        await expect(read('result', receipt)).resolves.toEqual(incomplete);
+        await expect(read('result', inspected.decision)).resolves.toEqual(unknown);
+        history.mockRejectedValueOnce(Error('private'));
+        await expect(read('status', receipt)).resolves.toEqual(unknown);
+      }
+      await expect(
+        readDispatchedLocalTask(
+          workspace,
+          config,
+          id,
+          'result',
+          parseLocalTask(t.f.input),
+          receipt,
+        ),
+      ).resolves.toEqual(unknown);
+
+      const fetch = history.getMockImplementation()!;
+      history.mockImplementationOnce(async () => {
+        hostStartAdmission({
+          ...t.base,
+          preparation: t.preparation,
+          sourceTimeMs: () => 1000,
+        }).accept(t.f.agree(t.revoke, 'withdraw'));
+        return fetch();
+      });
+      const dir = historyDirectory(t.base.directory);
+      for (const read of readers) {
+        const observation = await read('status', receipt);
+        const { acceptedAtMs } = JSON.parse(readFileSync(dir + '.time', 'utf8')) as {
+          acceptedAtMs: number;
+        };
+        expect(observation).toMatchObject({
+          ...incomplete,
+          revoked: true,
+          revocation: { acceptedAtMs, delayMs: acceptedAtMs - 1000 },
+        });
+        expect(observation).toHaveProperty(
+          'revocation.message',
+          expect.stringContaining('Остановка не подтверждена'),
+        );
+      }
+      renameSync(dir + '.time', dir + '.time.saved');
+      for (const read of readers) {
+        const observation = await read('result');
+        expect(observation).toMatchObject({
+          revoked: true,
+          revocation: { acceptedAtMs: null, delayMs: null },
+        });
+        expect(observation).toHaveProperty(
+          'revocation.message',
+          expect.stringContaining('нет подтверждённого замера'),
+        );
+      }
+      renameSync(dir + '.time.saved', dir + '.time');
+      const archive = join(t.f.home, 'backend-starts', t.a.projectId, t.a.taskId + '.json');
+      mkdirSync(dirname(archive), { recursive: true });
+      for (const path of [archive, join(t.base.directory, digest(id) + '.run.json')]) {
+        writeFileSync(path, '{}');
+        for (const read of readers) await expect(read('result', receipt)).resolves.toEqual(unknown);
+        unlinkSync(path);
+      }
+      history.mockImplementationOnce(async () => {
+        unlinkSync(join(dir, receipt));
+        return fetch();
+      });
+      for (const read of readers) await expect(read('status', receipt)).resolves.toEqual(unknown);
+    },
+  );
+
+  it('checks the full chain and refuses even a linked V1 successor with identical arguments', async () => {
+    const t = await trialFixture(false);
+    const { client, first, history, runId } = trialClient(t);
+    const sender = t.reopen(client);
+    await sender.send(t.nonce);
+    const { receipt } = await sender.record(t.nonce);
+    const workflowId = first.workflowId;
+    const events = (await history()).events;
+    const successor = 'next';
+    const { EventType, ContinueAsNewInitiator } = proto.temporal.api.enums.v1;
+    const initiator = ContinueAsNewInitiator.CONTINUE_AS_NEW_INITIATOR_WORKFLOW;
+    const next = {
+      ...first,
+      originalExecutionRunId: successor,
+      continuedExecutionRunId: runId,
+      initiator,
+    };
+    const getHandle = vi.fn((_id: string, run: string) => ({
+      describe: async () => ({
+        workflowId,
+        runId: run,
+        type: first.workflowType.name,
+        taskQueue: t.taskQueue,
+        status: { name: run === runId ? 'CONTINUED_AS_NEW' : 'RUNNING' },
+      }),
+      fetchHistory: async () => ({
+        events:
+          run === runId
+            ? [
+                ...events,
+                {
+                  eventId: 2,
+                  eventType: EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW,
+                  workflowExecutionContinuedAsNewEventAttributes: {
+                    ...first,
+                    newExecutionRunId: successor,
+                    initiator,
+                  },
+                },
+              ]
+            : [{ ...events[0], workflowExecutionStartedEventAttributes: next }],
+      }),
+    }));
+    transport.trial.mockReturnValue({ ...client, workflow: { ...client.workflow, getHandle } });
+    for (const read of [readPreparedLocalTask, readDispatchedLocalTask]) {
+      getHandle.mockClear();
+      await expect(read(t.f.workspace, t.f.ordinaryConfig, workflowId, 'result')).resolves.toEqual({
+        status: 'unknown',
+        reason: 'task-dispatch-origin-unknown',
+        workflowId,
+      });
+      expect(getHandle.mock.calls.map(([, run]) => run)).toEqual([runId, successor]);
+    }
+    expect(receipt).toBeTruthy();
+  });
 
   it('detects contradictions with the recorded snapshot even in a rehashed chain', async () => {
     const t = await trialFixture(false);
@@ -4747,6 +4932,15 @@ describe('host preparation', () => {
         );
         for (const run of [undefined, original.runId, duplicate.firstExecutionRunId])
           await expect(sender.record(t.nonce, run)).rejects.toThrow(/unknown/);
+        for (const read of [readPreparedLocalTask, readDispatchedLocalTask]) {
+          await expect(
+            read(t.f.workspace, t.f.ordinaryConfig, options.workflowId, 'status'),
+          ).resolves.toEqual({
+            status: 'unknown',
+            reason: 'task-dispatch-origin-unknown',
+            workflowId: options.workflowId,
+          });
+        }
         expect(readdirSync(dir)).toEqual(before);
         await duplicate.terminate('isolated test');
         console.info(
@@ -4846,6 +5040,24 @@ describe('host preparation', () => {
               selectPreparedTaskOrigin(t.f.workspace, route, workflowId, ref),
             ).resolves.toMatchObject(receipt);
           }
+          const config = template ? t.f.config : t.f.ordinaryConfig;
+          for (const observation of [
+            await readPreparedLocalTask(
+              t.f.workspace,
+              config,
+              workflowId,
+              'status',
+              receipt.receipt!,
+            ),
+            await readDispatchedLocalTask(t.f.workspace, config, workflowId, 'result'),
+          ])
+            expect(observation).toMatchObject({
+              status: 'incomplete',
+              receipt: receipt.receipt,
+              runId: original,
+              executionStatus: 'TERMINATED',
+              revoked: true,
+            });
           await expect(reopened.inspect(t.nonce)).resolves.toEqual(receipt);
           await expect(reopened.record(t.nonce, foreign.firstExecutionRunId)).rejects.toThrow(
             /unknown/,

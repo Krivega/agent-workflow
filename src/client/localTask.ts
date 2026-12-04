@@ -1,3 +1,4 @@
+import { readWithPreparedOrigin } from './preparedTaskOrigin.js';
 import { parsePreparedTaskRegistration } from './preparedTaskRegistration.js';
 import {
   bindTaskBackendClient,
@@ -490,6 +491,29 @@ export async function readDispatchedLocalTask(
   workflowId: string,
   action: 'status' | 'result' | 'start',
   originalInput?: LocalTaskInput,
+  receipt?: string,
+) {
+  const legacy = () => readArchivedLocalTask(workspace, config, workflowId, action, originalInput);
+  if (action === 'start') {
+    requireContract(receipt === undefined, 'task-dispatch-origin-unknown');
+    return legacy();
+  }
+  return readWithPreparedOrigin(
+    workspace,
+    config,
+    workflowId,
+    receipt,
+    legacy,
+    originalInput !== undefined,
+  );
+}
+
+async function readArchivedLocalTask(
+  workspace: string,
+  config: unknown,
+  workflowId: string,
+  action: 'status' | 'result' | 'start',
+  originalInput?: LocalTaskInput,
 ) {
   const unknown = { status: 'unknown', reason: 'task-start-origin-unknown', workflowId } as const;
   let archive: ReturnType<typeof readTaskDispatchOrigin>;
@@ -687,7 +711,7 @@ export async function startPreparedLocalTask(
   }
   if (options?.registrationPath !== undefined || templateResult !== undefined) {
     options?.checkFiles?.();
-    const replay = await readDispatchedLocalTask(
+    const replay = await readArchivedLocalTask(
       workspace,
       config,
       localTaskKey(input),

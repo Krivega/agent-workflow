@@ -251,3 +251,23 @@ export function readPreparedHistory(directory: string) {
     throw new Error(unknown, { cause });
   }
 }
+
+// The prohibition must survive an interrupted time measurement. Sample the
+// clock only after the receipt is durable. Missing timing never implies zero.
+export function timedReceipt(path: string, receipt: Receipt) {
+  try {
+    const row = object(JSON.parse(readPrivateFile(path).toString()) as unknown);
+    const { acceptedAtMs, delayMs } = row;
+    requireContract(
+      typeof acceptedAtMs === 'number' &&
+        Number.isSafeInteger(acceptedAtMs) &&
+        (delayMs === null ||
+          (typeof delayMs === 'number' && Number.isSafeInteger(delayMs) && delayMs >= 0)) &&
+        row.hash === digest(JSON.stringify({ receipt, acceptedAtMs, delayMs })),
+      unknown,
+    );
+    return { ...receipt, acceptedAtMs, delayMs };
+  } catch {
+    return { ...receipt, acceptedAtMs: null, delayMs: null };
+  }
+}

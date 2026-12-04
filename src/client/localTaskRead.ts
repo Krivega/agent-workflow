@@ -1,3 +1,4 @@
+import { readWithPreparedOrigin } from './preparedTaskOrigin.js';
 import {
   Client,
   Connection,
@@ -31,23 +32,35 @@ function localAssignment(
   }
 }
 
-/** Read the latest execution in the registered task's Workflow ID chain. */
 export async function readPreparedLocalTask(
   workspace: string,
   config: unknown,
   workflowId: string,
   action: 'status' | 'result',
+  receipt?: string,
+) {
+  const match =
+    /^aw\/task\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$/u.exec(
+      workflowId,
+    );
+  requireContract(match !== null, 'task-chat-temporal-workflow-id');
+  return readWithPreparedOrigin(workspace, config, workflowId, receipt, () =>
+    readLatestLocalTask(workspace, config, workflowId, action, match),
+  );
+}
+
+async function readLatestLocalTask(
+  workspace: string,
+  config: unknown,
+  workflowId: string,
+  action: 'status' | 'result',
+  match: RegExpExecArray,
 ) {
   const { address, namespace, taskQueue, registration } = parsePreparedTaskRegistration(
     config,
     workspace,
   );
   const project = parseProject(registration.project);
-  const match =
-    /^aw\/task\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$/u.exec(
-      workflowId,
-    );
-  requireContract(match !== null, 'task-chat-temporal-workflow-id');
   const projectId = match[1]!,
     taskId = match[2]!;
   requireContract(projectId === project.projectId, 'task-chat-temporal-read-registration');
