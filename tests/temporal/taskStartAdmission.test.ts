@@ -4,6 +4,7 @@ import {
   WorkflowNotFoundError,
   type Client,
 } from '@temporalio/client';
+import proto from '@temporalio/proto';
 import type * as temporalClient from '@temporalio/client';
 import {
   defaultPayloadConverter,
@@ -1074,7 +1075,10 @@ async function dispatchedReadFixture() {
   const fetchHistory = vi.fn(async () => ({
     events: [
       {
+        eventId: 1,
+        eventType: proto.temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
         workflowExecutionStartedEventAttributes: {
+          originalExecutionRunId: f.runId,
           firstExecutionRunId: f.runId,
           workflowType: { name: 'LocalTaskWorkflow' },
           taskQueue: { name: f.config.taskQueue },
@@ -1215,6 +1219,83 @@ it('retains the archived route, distinguishes completed results, and returns UNK
   expect(await f.read()).toMatchObject({ status: 'unknown', workflowId: f.workflowId });
   writeFileSync(f.path + '.json', '{', { mode: 0o600 });
   expect(await f.read()).toMatchObject({ status: 'unknown', workflowId: f.workflowId });
+});
+
+it('withholds archived status and result on either a broken transfer or a foreign checkpoint producer', async () => {
+  const f = await dispatchedReadFixture();
+  const first = (await f.fetchHistory()).events[0]!;
+  const nextId = 'continued-run';
+  const { EventType, ContinueAsNewInitiator } = proto.temporal.api.enums.v1;
+  function input(producerRun: string) {
+    const checkpoint = f.save({
+      schemaVersion: 2,
+      producer: { workflowId: f.workflowId, runId: producerRun },
+      initial: f.input,
+      input: f.input,
+    });
+    return {
+      payloads: [f.input, checkpoint].map((value) => defaultPayloadConverter.toPayload(value)),
+    };
+  }
+  const local = input(f.runId),
+    foreign = input('foreign');
+  const close = {
+    workflowType: first.workflowExecutionStartedEventAttributes.workflowType,
+    taskQueue: first.workflowExecutionStartedEventAttributes.taskQueue,
+    newExecutionRunId: nextId,
+    input: local,
+  };
+  const next = {
+    ...first.workflowExecutionStartedEventAttributes,
+    originalExecutionRunId: nextId,
+    continuedExecutionRunId: f.runId,
+    initiator: ContinueAsNewInitiator.CONTINUE_AS_NEW_INITIATOR_WORKFLOW,
+    input: local,
+  };
+  transport.handle.mockImplementation((_id: string, run: string) =>
+    run === f.runId
+      ? {
+          describe: async () => f.description('CONTINUED_AS_NEW'),
+          fetchHistory: async () => ({
+            events: [
+              first,
+              {
+                eventId: 2,
+                eventType: EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW,
+                workflowExecutionContinuedAsNewEventAttributes: close,
+              },
+            ],
+          }),
+        }
+      : {
+          describe: async () => ({ ...f.description('RUNNING'), runId: nextId }),
+          fetchHistory: async () => ({
+            events: [{ ...first, workflowExecutionStartedEventAttributes: next }],
+          }),
+          query: transport.query,
+          result: transport.result,
+        },
+  );
+  transport.query.mockResolvedValue({ phase: 'waiting-human', runId: nextId, held: f.proof });
+  expect(await f.read('result')).toMatchObject({
+    status: 'pending',
+    runId: nextId,
+    evidence: { held: f.proof },
+  });
+  transport.query.mockClear();
+  close.input = foreign;
+  for (const received of [local, foreign]) {
+    next.input = received;
+    for (const action of ['status', 'result'] as const) {
+      expect(await f.read(action)).toEqual({
+        status: 'unknown',
+        reason: 'task-start-origin-unknown',
+        workflowId: f.workflowId,
+      });
+    }
+  }
+  expect(transport.query).not.toHaveBeenCalled();
+  expect(transport.result).not.toHaveBeenCalled();
 });
 
 it('observes an archived task through a bounded retry when the Run continues during a query', async () => {
@@ -2374,7 +2455,11 @@ it('checks the signed template at the host before reservation and again before t
         fetchHistory: async () => ({
           events: [
             {
+              eventId: 1,
+              eventType:
+                proto.temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
               workflowExecutionStartedEventAttributes: {
+                originalExecutionRunId: runId,
                 firstExecutionRunId: runId,
                 workflowType: { name: workflowType },
                 taskQueue: { name: taskQueue },
@@ -3974,7 +4059,13 @@ describe('host preparation', () => {
       memo: { fields: { agentWorkflowDispatch: defaultPayloadConverter.toPayload(t.nonce) } },
     };
     const history = vi.fn(async () => ({
-      events: [{ eventId: 1, workflowExecutionStartedEventAttributes: first }],
+      events: [
+        {
+          eventId: 1,
+          eventType: proto.temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+          workflowExecutionStartedEventAttributes: first,
+        },
+      ],
     }));
     const getHandle = vi.fn(() => ({
       describe: () => ({ workflowId, runId, type, taskQueue }),
@@ -4075,7 +4166,12 @@ describe('host preparation', () => {
       ]) {
         history.mockResolvedValueOnce({
           events: [
-            { eventId: 1, workflowExecutionStartedEventAttributes: { ...original, ...change } },
+            {
+              eventId: 1,
+              eventType:
+                proto.temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+              workflowExecutionStartedEventAttributes: { ...original, ...change },
+            },
           ],
         });
         await expect(sender.record(t.nonce, runId)).rejects.toThrow(/unknown/);
@@ -4137,7 +4233,14 @@ describe('host preparation', () => {
           run === other
             ? {
                 fetchHistory: async () => ({
-                  events: [{ eventId: 1, workflowExecutionStartedEventAttributes: duplicate }],
+                  events: [
+                    {
+                      eventId: 1,
+                      eventType:
+                        proto.temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+                      workflowExecutionStartedEventAttributes: duplicate,
+                    },
+                  ],
                 }),
               }
             : current(id, run),

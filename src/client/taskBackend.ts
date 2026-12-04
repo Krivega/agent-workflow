@@ -15,6 +15,8 @@ import {
   type Workflow,
   type WorkflowResultType,
 } from '@temporalio/common';
+import { payloadToJSON, type History } from '@temporalio/common/proto-utils';
+import proto from '@temporalio/proto';
 import type { WorkflowClientInterceptor, WorkflowStartInput } from '@temporalio/client';
 import { lstatSync, realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -573,6 +575,31 @@ async function openTaskDispatchHandle<T extends Workflow>(
     route.pending--;
   }
 }
+
+const { EventType, ContinueAsNewInitiator } = proto.temporal.api.enums.v1;
+const unknownRun = 'task-start-origin-unknown';
+
+function taskContinuation(events: NonNullable<History['events']>) {
+  const index = events.findIndex(
+    (event) =>
+      event.eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW ||
+      event.workflowExecutionContinuedAsNewEventAttributes != null,
+  );
+  if (index < 0) return;
+  const close = events[index]!;
+  const next = close.workflowExecutionContinuedAsNewEventAttributes;
+  requireContract(
+    index === events.length - 1 &&
+      String(close.eventId) === String(events.length) &&
+      close.eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW &&
+      next != null &&
+      (!next.initiator ||
+        next.initiator === ContinueAsNewInitiator.CONTINUE_AS_NEW_INITIATOR_WORKFLOW),
+    unknownRun,
+  );
+  return next;
+}
+
 export async function followTaskBackendRuns(
   client: Client,
   workflowId: string,
@@ -594,68 +621,96 @@ export async function followTaskBackendRuns(
   );
   const visited = new Set<string>();
   let runId = origin.runId;
-  let previous: string | undefined;
+  let incoming: { previous: string; input: ReturnType<typeof payloadToJSON>[] } | undefined;
   for (;;) {
-    requireContract(runId.length > 0 && !visited.has(runId), 'task-start-origin-unknown');
+    requireContract(runId.length > 0 && !visited.has(runId), unknownRun);
     visited.add(runId);
     const handle = rawWorkflowHandle(client, workflowId, runId);
-    const description = await handle.describe();
+    async function describe() {
+      const description = await handle.describe();
+      requireContract(
+        description.workflowId === workflowId &&
+          description.runId === runId &&
+          description.type === origin.workflowType &&
+          description.taskQueue === origin.route.taskQueue,
+        unknownRun,
+      );
+      return description;
+    }
+    let description = await describe();
     const { events } = await handle.fetchHistory();
-    const start = events?.[0]?.workflowExecutionStartedEventAttributes;
+    const first = events?.[0];
+    const start = first?.workflowExecutionStartedEventAttributes;
+    const previous = incoming?.previous;
     requireContract(
-      description.workflowId === workflowId &&
-        description.runId === runId &&
-        description.type === origin.workflowType &&
-        description.taskQueue === origin.route.taskQueue &&
+      events != null &&
+        first?.eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED &&
+        String(first.eventId) === '1' &&
         start?.workflowType?.name === origin.workflowType &&
         start.taskQueue?.name === origin.route.taskQueue &&
+        // Temporal added workflowId to the start event in 1.21.
+        (!start.workflowId || start.workflowId === workflowId) &&
+        start.originalExecutionRunId === runId &&
         start.firstExecutionRunId === origin.runId &&
         (start.continuedExecutionRunId || undefined) === previous,
-      'task-start-origin-unknown',
+      unknownRun,
     );
-    const args = (start.input?.payloads ?? []).map((payload) =>
-      defaultPayloadConverter.fromPayload(payload),
-    );
-    if (previous === undefined) {
+    const payloads = start.input?.payloads ?? [];
+    if (incoming !== undefined) {
       requireContract(
-        digest(JSON.stringify(args)) === origin.argumentsHash,
-        'task-start-origin-unknown',
+        start.initiator === ContinueAsNewInitiator.CONTINUE_AS_NEW_INITIATOR_WORKFLOW &&
+          same(incoming.input, payloads.map(payloadToJSON)),
+        unknownRun,
       );
+    }
+    const args = payloads.map((payload) => defaultPayloadConverter.fromPayload(payload));
+    if (previous === undefined) {
+      requireContract(digest(JSON.stringify(args)) === origin.argumentsHash, unknownRun);
       if (origin.originalSender !== undefined) {
-        const payload = start.input?.payloads?.[0];
+        const payload = payloads[0];
         requireContract(
-          String(events?.[0]?.eventId) === '1' &&
-            start.workflowId === workflowId &&
-            start.originalExecutionRunId === runId &&
+          start.workflowId === workflowId &&
             start.identity === origin.originalSender &&
             start.parentWorkflowExecution == null &&
             payload?.data != null &&
             Buffer.from(payload.data).equals(Buffer.from(JSON.stringify(args[0]))),
-          'task-start-origin-unknown',
+          unknownRun,
         );
       }
       if (origin.startNonce !== undefined) {
         const nonce = start.memo?.fields?.agentWorkflowDispatch;
         requireContract(
           nonce !== undefined && defaultPayloadConverter.fromPayload(nonce) === origin.startNonce,
-          'task-start-origin-unknown',
+          unknownRun,
         );
       }
     }
     await checkArgs(args, previous);
-    if (originOnly || runId === stopRunId) return { handle, description };
-    const successor = events?.at(-1)?.workflowExecutionContinuedAsNewEventAttributes;
-    if (successor === null || successor === undefined) {
-      requireContract(description.status.name !== 'CONTINUED_AS_NEW', 'task-start-origin-unknown');
+    // A pinned prefix proves the incoming edge only. A missing target cannot
+    // silently select the last available Run.
+    const selected = originOnly || runId === stopRunId;
+    const successor = selected ? undefined : taskContinuation(events);
+    if (successor === undefined) {
+      requireContract(selected || description.status.name !== 'CONTINUED_AS_NEW', unknownRun);
+      requireContract(
+        stopRunId === undefined || runId === stopRunId,
+        'task-dispatch-origin-conflict',
+      );
       return { handle, description };
     }
+    // The Run can close between describe and fetchHistory. Confirm the same exact Run once.
+    if (description.status.name === 'RUNNING' || description.status.name === 'PAUSED')
+      description = await describe();
     requireContract(
-      typeof successor.newExecutionRunId === 'string' &&
+      description.status.name === 'CONTINUED_AS_NEW' &&
+        typeof successor.newExecutionRunId === 'string' &&
         successor.workflowType?.name === origin.workflowType &&
         successor.taskQueue?.name === origin.route.taskQueue,
-      'task-start-origin-unknown',
+      unknownRun,
     );
-    previous = runId;
+    // Preserve order, bytes and metadata before decoding. No input and zero payloads
+    // both mean no arguments in the SDK.
+    incoming = { previous: runId, input: (successor.input?.payloads ?? []).map(payloadToJSON) };
     runId = successor.newExecutionRunId;
   }
 }
