@@ -404,14 +404,13 @@ export async function withTaskBackendHandle<Ret>(
     archive,
     runId,
   );
-  let result: Ret;
   try {
-    result = await operation(handle);
+    return await operation(handle);
   } finally {
     await closeDispatchReadConnection(connection);
+    // A rejection can carry the previous Run's private result too.
+    check();
   }
-  check();
-  return result;
 }
 
 export async function replayTaskBackendStart<T extends Workflow>(

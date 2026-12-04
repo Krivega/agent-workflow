@@ -251,6 +251,26 @@ describe('SDK and Worker task backend gates', () => {
     await expect(second?.result()).rejects.toThrow('task-dispatch-origin-unknown');
     await expect(replay()).rejects.toThrow('task-dispatch-origin-unknown');
     rmSync(conflict, { recursive: true });
+    const deferred = current.workflow.getHandle(workflowId, runId);
+    const failure = new Error('private earlier result', { cause: new Error('private details') });
+    result.mockRejectedValueOnce(failure);
+    await expect(deferred.result()).rejects.toBe(failure);
+    open.mockImplementationOnce((options) => {
+      const connection = make(options);
+      const close = connection.close.bind(connection);
+      vi.spyOn(connection, 'close').mockImplementation(async () => {
+        await close();
+        mkdirSync(conflict, { recursive: true });
+      });
+      return connection;
+    });
+    result.mockRejectedValueOnce(failure);
+    await expect(deferred.result()).rejects.toMatchObject({
+      message: 'task-dispatch-origin-unknown',
+      status: 'unknown',
+      workflowId,
+    });
+    rmSync(conflict, { recursive: true });
     await expect(second?.result()).resolves.toBe('observed');
     await first?.client.connection.close();
     await closeTaskBackendReadContext(current);
