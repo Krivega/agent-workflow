@@ -14,11 +14,12 @@ import {
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { generateKeyPairSync } from 'node:crypto';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import type { Server } from 'node:net';
 import { EventEmitter, once } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import * as https from 'node:https';
+import * as http2 from 'node:http2';
 import { TLSSocket } from 'node:tls';
 import {
   appendFileSync,
@@ -109,7 +110,12 @@ import { readPreparedLocalTask } from '../../src/client/localTaskRead.js';
 import * as dispatchClient from '../../src/client/taskDispatch.js';
 import { registerHostTask } from '../../src/worker/hostTaskRegistration.js';
 import { inspectHostPreparation } from '../../src/worker/hostStartPreparation.js';
-import { createTaskDispatchService, hostStartAdmission } from '../../src/worker/taskDispatch.js';
+import {
+  createTaskDispatchService,
+  hostStartAdmission,
+  quiesceTaskDispatch,
+  reopenTaskDispatch,
+} from '../../src/worker/taskDispatch.js';
 import { parseTaskTemplateCatalog } from '../../src/policy/taskTemplates.js';
 import { declareBackendFixture, pinBackendFixture } from '../backendPolicyFixture.js';
 import { preparedTaskCliFixture } from './preparedTaskCliFixture.js';
@@ -3727,10 +3733,31 @@ describe('host revocation', () => {
 });
 
 describe('host preparation', () => {
-  async function setup(template: boolean, extraCards = 0) {
+  async function setup(
+    template: boolean,
+    extraCards = 0,
+    trial?: { address: string; namespace: string; taskQueue: string },
+  ) {
     const f = await templatedStartFixture(template, true, false, { offline: true });
     const adapter = await import('../../src/adapters/project/taskTemplates.js');
     vi.spyOn(adapter, 'templateStartPrincipalAuthority').mockReturnValue({ verify: f.verify });
+    if (trial !== undefined) {
+      Object.assign(f.ordinaryConfig, trial);
+      Object.assign(f.config, trial);
+      if (template) {
+        const file = join(f.home, 'backend-policy.json');
+        const policy = JSON.parse(readFileSync(file, 'utf8')) as {
+          bindings: { registration: ArtifactRef }[];
+        };
+        const bytes = Buffer.from(JSON.stringify(f.config));
+        writeFileSync(f.registrationPath, bytes);
+        Object.assign(policy.bindings[0]!.registration, {
+          sha256: digest(bytes),
+          bytes: bytes.length,
+        });
+        writeFileSync(file, JSON.stringify(policy));
+      }
+    }
     if (!template) f.pin();
     const value = template
       ? await prepareTemplatedLocalTask(f.workspace, f.input, f.config)
@@ -3786,6 +3813,7 @@ describe('host preparation', () => {
       value,
       base,
       inspect,
+      preparation: { readInput: () => value, consent: () => consent },
       preview,
       open,
       approve,
@@ -3843,6 +3871,617 @@ describe('host preparation', () => {
         },
         { registration, authority: base.source, preparation: f.input.admission.preparation },
       );
+  }
+
+  function trialQueue() {
+    return 'aw-prepared-trial-' + randomBytes(16).toString('hex');
+  }
+
+  async function trialFixture(
+    template: boolean,
+    address = '127.0.0.1:7233',
+    taskQueue = trialQueue(),
+  ) {
+    const test = await setup(template, 0, { address, namespace: 'default', taskQueue });
+    const { open, approve, base, preparation, f } = test;
+    const { revoke } = open().registerPreparation();
+    await approve();
+    const nonce = open().reserve();
+    const fingerprint = 'a'.repeat(64);
+    const registration = template ? f.config.registration : f.ordinaryConfig.registration;
+    const rights = vi.fn(() => [
+      { fingerprint, projectId: 'neutral', start: true, terminate: false },
+    ]);
+    function reopen(client: Client, actor = fingerprint) {
+      return createTaskDispatchService({
+        tls: {},
+        client,
+        taskQueue,
+        root: base.directory,
+        projects: [{ registration, authority: base.source }],
+        rights,
+      }).preparedTrial({ ...base, preparation }, actor);
+    }
+    return { ...test, taskQueue, revoke, nonce, reopen, rights };
+  }
+
+  function trialOptions(t: Awaited<ReturnType<typeof trialFixture>>) {
+    return {
+      connection: {
+        address: t.f.config.address,
+        interceptors: [],
+        channelArgs: { 'grpc.enable_retries': 0 },
+      },
+      workflow: {
+        identity: t.taskQueue,
+        namespace: 'default',
+        interceptors: [],
+        loadedDataConverter: { payloadConverter: defaultPayloadConverter, payloadCodecs: [] },
+      },
+    };
+  }
+
+  it('pins the prepared assignment before transport and never retries an interrupted call', async () => {
+    const t = await trialFixture(false);
+    const start = vi.fn(() => undefined);
+    const client = {
+      options: { namespace: 'default', identity: t.taskQueue },
+      connection: {
+        options: trialOptions(t).connection,
+        withDeadline: () => {
+          throw new Error('interrupted before SDK');
+        },
+      },
+      workflow: { options: trialOptions(t).workflow, start },
+    } as unknown as Client;
+    expect(() => t.open().send(t.nonce, start)).toThrow(/trial-required/);
+    await expect(t.reopen(client).send('wrong')).rejects.toThrow();
+    await expect(t.reopen(client).send(t.nonce)).rejects.toThrow(/unknown/);
+    expect(t.open().status(null)).toMatchObject({ mayHaveSent: true });
+    await expect(t.reopen(client).send(t.nonce)).rejects.toThrow(/unknown/);
+    await expect(t.reopen(client).inspect(t.nonce)).rejects.toThrow(/unknown/);
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  function trialClient(t: Awaited<ReturnType<typeof trialFixture>>) {
+    const workflowId = t.base.scope.target.workflowId;
+    const runId = 'original';
+    const type = 'PreparedLocalTaskWorkflowV1';
+    const taskQueue = t.taskQueue;
+    const first = {
+      workflowId,
+      firstExecutionRunId: runId,
+      originalExecutionRunId: runId,
+      identity: taskQueue,
+      workflowType: { name: type },
+      taskQueue: { name: taskQueue },
+      input: { payloads: [] as ReturnType<typeof defaultPayloadConverter.toPayload>[] },
+      memo: { fields: { agentWorkflowDispatch: defaultPayloadConverter.toPayload(t.nonce) } },
+    };
+    const history = vi.fn(async () => ({
+      events: [{ eventId: 1, workflowExecutionStartedEventAttributes: first }],
+    }));
+    const getHandle = vi.fn(() => ({
+      describe: () => ({ workflowId, runId, type, taskQueue }),
+      fetchHistory: history,
+    }));
+    const start = vi.fn(async (_type: string, options: { args: unknown[] }) => {
+      first.input.payloads = options.args.map((value) => defaultPayloadConverter.toPayload(value));
+      return { firstExecutionRunId: runId };
+    });
+    const client = {
+      options: { namespace: 'default', identity: taskQueue },
+      connection: {
+        options: trialOptions(t).connection,
+        withDeadline: async (_time: number, fn: () => Promise<unknown>) => fn(),
+      },
+      workflow: {
+        options: trialOptions(t).workflow,
+        start,
+        getHandle,
+        list: () => [{ workflowId, runId }],
+      },
+    } as unknown as Client;
+    return { client, start, getHandle, history, first, runId };
+  }
+
+  it.each([false, true])(
+    'verifies one prepared decision and records its original Run separately, template=%s',
+    async (template) => {
+      const t = await trialFixture(template);
+      const { client, start, first, runId, history } = trialClient(t);
+      const sender = t.reopen(client);
+      await expect(sender.inspect(t.nonce)).rejects.toThrow(/unknown/);
+      t.rights.mockReturnValueOnce([]);
+      await expect(sender.send(t.nonce)).rejects.toThrow(/authorized/);
+      const firstAttempt = sender.send(t.nonce);
+      await expect(t.reopen(client).send(t.nonce)).rejects.toThrow(/unknown/);
+      const verified = await firstAttempt;
+      expect(verified).toMatchObject({ runId, receipt: null, revoked: false });
+      expect(start).toHaveBeenCalledTimes(1);
+      const [type, options] = start.mock.calls[0]!;
+      expect(type).toBe('PreparedLocalTaskWorkflowV1');
+      expect(options).toMatchObject({
+        workflowId: first.workflowId,
+        taskQueue: t.taskQueue,
+        workflowIdReusePolicy: 'REJECT_DUPLICATE',
+        workflowIdConflictPolicy: 'FAIL',
+        memo: { agentWorkflowDispatch: t.nonce },
+      });
+      const input = options.args[0] as Record<string, unknown>;
+      expect(input).toMatchObject({
+        schemaVersion: 1,
+        input: t.f.input,
+        summary: t.base.scope.summary,
+      });
+      expect(JSON.stringify(input)).not.toContain(t.f.transcript);
+      if ('input' in t.value)
+        expect(input.template).toEqual({
+          prepared: t.value.result,
+          approval: t.preparation.consent().signature,
+        });
+      else expect(input.template).toBeUndefined();
+      expect(() => t.open().beginEffect(t.nonce, () => true)).toThrow();
+      const dir = historyDirectory(t.base.directory);
+      const before = readdirSync(dir);
+      const snapshot = JSON.parse(readFileSync(join(dir, verified.decision), 'utf8')) as unknown;
+      expect(snapshot).toMatchObject({
+        state: {
+          assignment: {
+            options,
+            argumentsHash: digest(JSON.stringify(options.args)),
+            admission: t.f.input.startAdmission,
+          },
+        },
+      });
+      await expect(t.reopen(client).inspect(t.nonce)).resolves.toEqual(verified);
+      history.mockRejectedValueOnce(new Error('history unavailable'));
+      await expect(sender.record(t.nonce)).rejects.toThrow(/unknown/);
+      await expect(sender.record('different')).rejects.toThrow(/unknown/);
+      await expect(t.reopen(client, 'b'.repeat(64)).record(t.nonce)).rejects.toThrow(/unknown/);
+      const original = { ...first };
+      for (const change of [
+        { originalExecutionRunId: 'foreign' },
+        { identity: 'foreign' },
+        { workflowId: 'foreign' },
+        { continuedExecutionRunId: 'other' },
+        { firstExecutionRunId: 'other' },
+        { memo: { fields: { agentWorkflowDispatch: defaultPayloadConverter.toPayload('other') } } },
+        {
+          input: { payloads: [defaultPayloadConverter.toPayload({ ...input, schemaVersion: 2 })] },
+        },
+        {
+          input: {
+            payloads: [
+              { ...first.input.payloads[0], data: Buffer.from(JSON.stringify(input) + ' ') },
+            ],
+          },
+        },
+      ]) {
+        history.mockResolvedValueOnce({
+          events: [
+            { eventId: 1, workflowExecutionStartedEventAttributes: { ...original, ...change } },
+          ],
+        });
+        await expect(sender.record(t.nonce, runId)).rejects.toThrow(/unknown/);
+      }
+      expect(readdirSync(dir)).toEqual(before);
+      const registrationPath = t.a.registration.path;
+      const pinned = readFileSync(registrationPath);
+      writeFileSync(registrationPath, '{}');
+      await expect(sender.record(t.nonce)).rejects.toThrow(/unknown/);
+      writeFileSync(registrationPath, pinned);
+      if (template) t.open().accept(t.f.agree(t.revoke, 'withdraw'));
+      const lock = join(t.f.home, '.assignment-lock-neutral');
+      mkdirSync(lock);
+      try {
+        await expect(sender.inspect(t.nonce)).resolves.toMatchObject({ runId, receipt: null });
+        await expect(sender.record(t.nonce)).rejects.toThrow(/unknown/);
+      } finally {
+        realFs.rmdirSync(lock);
+      }
+      const recorded = await sender.record(t.nonce);
+      expect(recorded.receipt).toBeTruthy();
+      expect(recorded.revoked).toBe(template);
+      expect(t.open().status(null).message).toContain(runId);
+      if (!template) t.open().accept(t.f.agree(t.revoke, 'withdraw'));
+      const expected = { ...recorded, revoked: true };
+      expect(t.open().status(null)).toMatchObject({
+        unknown: false,
+        hold: true,
+        mayHaveSent: true,
+      });
+      await expect(t.reopen(client).record(t.nonce)).resolves.toEqual(expected);
+      await expect(t.reopen(client).inspect(t.nonce)).resolves.toEqual(expected);
+      await expect(t.reopen(client).record(t.nonce, 'foreign')).rejects.toThrow(/unknown/);
+      await expect(t.reopen(client).send(t.nonce)).rejects.toThrow(/revoked/);
+      await expect(priorReservation(t)()).rejects.toThrow();
+      unlinkSync(join(dir, recorded.receipt!));
+      await expect(t.reopen(client).inspect(t.nonce)).rejects.toThrow(/unknown/);
+      await expect(t.reopen(client).send(t.nonce)).rejects.toThrow();
+      expect(start).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('refuses a second indistinguishable root even with an explicit candidate and without relying on the latest Run', async () => {
+    const t = await trialFixture(false);
+    const { client, first, runId } = trialClient(t);
+    const sender = t.reopen(client);
+    await sender.send(t.nonce);
+    const dir = historyDirectory(t.base.directory);
+    const before = readdirSync(dir);
+    const other = 'duplicate';
+    const duplicate = { ...first, firstExecutionRunId: other, originalExecutionRunId: other };
+    const current = client.workflow.getHandle;
+    const conflicting = {
+      ...client,
+      workflow: {
+        ...client.workflow,
+        list: () => [{ workflowId: first.workflowId, runId: other }],
+        getHandle: (id: string, run?: string) =>
+          run === other
+            ? {
+                fetchHistory: async () => ({
+                  events: [{ eventId: 1, workflowExecutionStartedEventAttributes: duplicate }],
+                }),
+              }
+            : current(id, run),
+      },
+    } as unknown as Client;
+    await expect(t.reopen(conflicting).record(t.nonce, runId)).rejects.toThrow(/unknown/);
+    await expect(t.reopen(conflicting).inspect(t.nonce)).rejects.toThrow(/unknown/);
+    duplicate.identity = 'foreign';
+    await expect(t.reopen(conflicting).inspect(t.nonce)).resolves.toMatchObject({ runId });
+    duplicate.identity = first.identity;
+    duplicate.memo = {
+      fields: { agentWorkflowDispatch: defaultPayloadConverter.toPayload('other') },
+    };
+    await expect(t.reopen(conflicting).inspect(t.nonce)).resolves.toMatchObject({ runId });
+    expect(readdirSync(dir)).toEqual(before);
+  });
+
+  it('keeps the transition closed whichever side takes the admission lock first', async () => {
+    const a = await setup(false);
+    expect(quiesceTaskDispatch(a.base.directory)).toEqual({ status: 'quiesced', pending: [] });
+    expect(() => a.open().registerPreparation()).toThrow(/quiesced/);
+    const b = await trialFixture(false);
+    const { client } = trialClient(b);
+    const trial = b.reopen(client);
+    b.authorize.mockImplementationOnce(() => {
+      expect(() => quiesceTaskDispatch(b.base.directory)).toThrow(/EEXIST/);
+      return b.f.input.startAdmission;
+    });
+    await trial.send(b.nonce);
+    expect(quiesceTaskDispatch(b.base.directory).status).toBe('unknown');
+    expect(existsSync(join(b.base.directory, 'quiesced'))).toBe(true);
+    b.open().accept(b.f.agree(b.revoke, 'withdraw'));
+    const receipt = await trial.record(b.nonce);
+    await expect(trial.inspect(b.nonce)).resolves.toEqual(receipt);
+    expect(() => reopenTaskDispatch(b.base.directory, b.f.workspace, {})).toThrow(
+      /transition-unknown/,
+    );
+    const orphan = join(a.base.directory, 'start-v2-' + digest('missing') + '.head');
+    symlinkSync('lost', orphan);
+    expect(quiesceTaskDispatch(a.base.directory).status).toBe('unknown');
+  });
+
+  it.each([
+    ['127.0.0.1:7233', 'ordinary'],
+    ['192.0.2.1:7233', trialQueue()],
+  ])('rejects a non-trial route %s %s before the decision', async (address, queue) => {
+    const t = await trialFixture(false, address, queue);
+    const { client, start } = trialClient(t);
+    await expect(t.reopen(client).send(t.nonce)).rejects.toThrow(/trial-required/);
+    expect(t.open().status(null).mayHaveSent).toBe(false);
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('refuses implicit retries, other sender identities and ordinary queues before deciding', async () => {
+    const t = await trialFixture(false);
+    const { client, start } = trialClient(t);
+    const options = trialOptions(t);
+    for (const connection of [
+      { ...options.connection, interceptors: [() => {}] },
+      { ...options.connection, channelArgs: {} },
+    ]) {
+      const wrong = {
+        ...client,
+        connection: { ...client.connection, options: connection },
+      } as unknown as Client;
+      await expect(t.reopen(wrong).send(t.nonce)).rejects.toThrow(/trial-required/);
+    }
+    for (const workflow of [
+      { ...options.workflow, identity: 'another' },
+      { ...options.workflow, interceptors: [() => {}] },
+    ]) {
+      const wrong = {
+        ...client,
+        workflow: { ...client.workflow, options: workflow },
+      } as unknown as Client;
+      await expect(t.reopen(wrong).send(t.nonce)).rejects.toThrow(/trial-required/);
+    }
+    expect(t.open().status(null)).toMatchObject({ mayHaveSent: false });
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  // Count each wire request before forwarding. Suppress the successful payload
+  // and return retryable UNAVAILABLE to the SDK only after the server commits.
+  async function lostReplyBoundary(address: string) {
+    const upstream = http2.connect('http://' + address);
+    const server = http2.createServer();
+    const sessions = new Set<http2.ServerHttp2Session>();
+    const starts: string[] = [];
+    const discarded: string[] = [];
+    server.on('session', (session) => {
+      sessions.add(session);
+      session.once('close', () => sessions.delete(session));
+    });
+    server.on('stream', (incoming, headers) => {
+      const stream = incoming as http2.ServerHttp2Stream;
+      const path = String(headers[':path']);
+      const lose = path.endsWith('/StartWorkflowExecution');
+      if (lose) starts.push(path);
+      const destination = upstream.request({ ...headers, ':authority': address });
+      let trailers: http2.IncomingHttpHeaders = {};
+      destination.on('response', (response) => stream.respond(response, { waitForTrailers: true }));
+      destination.on('trailers', (value) => {
+        trailers = value;
+      });
+      stream.on('wantTrailers', () => {
+        if (lose) {
+          discarded.push(String(trailers['grpc-status']));
+          stream.sendTrailers({ 'grpc-status': '14', 'grpc-message': 'lost SDK response' });
+        } else stream.sendTrailers(trailers);
+      });
+      destination.on('error', (error) => stream.destroy(error));
+      stream.pipe(destination);
+      if (lose) destination.resume().on('end', () => stream.end());
+      else destination.pipe(stream);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    return {
+      address: '127.0.0.1:' + (server.address() as { port: number }).port,
+      starts,
+      discarded,
+      async close() {
+        upstream.destroy();
+        for (const session of sessions) session.destroy();
+        server.close();
+        await once(server, 'close');
+      },
+    };
+  }
+
+  async function runTrialProcess(t: Awaited<ReturnType<typeof trialFixture>>, interrupt: boolean) {
+    const file = join(t.f.root, 'trial.json');
+    const route = t.inspect().dispatch.route;
+    writeFileSync(
+      file,
+      JSON.stringify({
+        issuer: t.base.source.issuer,
+        registration: route.registration,
+        taskQueue: t.taskQueue,
+        connection: trialOptions(t).connection,
+        directory: t.base.directory,
+        transcript: t.base.transcript,
+        scope: t.base.scope,
+        admission: t.f.input.startAdmission,
+        value: t.value,
+        consent: t.preparation.consent(),
+        nonce: t.nonce,
+        right: t.rights()[0],
+        interrupt,
+      }),
+      { mode: 0o600 },
+    );
+    const invoke = () =>
+      promisify(execFile)(
+        process.execPath,
+        ['--import', 'tsx', 'tests/temporal/preparedDispatchTrial.mjs', file],
+        {
+          cwd: fileURLToPath(new URL('../../', import.meta.url)),
+          timeout: 15000,
+          env: { ...process.env, CODEX_THREAD_ID: t.f.threadId },
+        },
+      );
+    if (interrupt) {
+      await expect(invoke()).rejects.toMatchObject({ code: 73 });
+      expect(existsSync(file + '.trace')).toBe(false);
+      return [];
+    }
+    await Promise.all([invoke(), invoke()]);
+    return readFileSync(file + '.trace', 'utf8')
+      .trim()
+      .split('\n')
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            type?: string;
+            options?: {
+              args: unknown[];
+              workflowId: string;
+              taskQueue: string;
+              memo: Record<string, string>;
+            };
+            error?: string;
+            code?: number;
+          },
+      );
+  }
+
+  async function trialServer() {
+    const { TestWorkflowEnvironment } = await import('@temporalio/testing');
+    const executable = fileURLToPath(
+      new URL('../../tmp/temporal-downloads/temporal-v1.9.1', import.meta.url),
+    );
+    return TestWorkflowEnvironment.createLocal({
+      server: {
+        ip: '127.0.0.1',
+        ui: false,
+        executable: { type: 'existing-path', path: executable },
+      },
+    });
+  }
+
+  // Explicit service profile. Ordinary unit runs must never start a server.
+  if (process.env.AW_PREPARED_TRIAL_SDK === '1') {
+    it('rejects two real roots with identical SDK input, memo and identity before recording either', async () => {
+      const sdk = await vi.importActual<typeof temporalClient>('@temporalio/client');
+      const env = await trialServer();
+      let connection: temporalClient.Connection | undefined;
+      try {
+        const t = await trialFixture(false, env.address);
+        connection = sdk.Connection.lazy(trialOptions(t).connection);
+        const client = new sdk.Client({ connection, identity: t.taskQueue, namespace: 'default' });
+        const calls = vi.spyOn(client.workflow, 'start');
+        const sender = t.reopen(client);
+        const original = await sender.send(t.nonce);
+        const [type, options] = calls.mock.calls[0]!;
+        await client.workflow
+          .getHandle(options.workflowId, original.runId)
+          .terminate('isolated test');
+        const duplicate = await client.workflow.start(type, {
+          ...options,
+          workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE,
+        });
+        const dir = historyDirectory(t.base.directory);
+        const before = readdirSync(dir);
+        // Wait only for the negative visibility check to be testable. It may lag.
+        await vi.waitFor(
+          async () => {
+            const runs = [];
+            for await (const row of client.workflow.list()) runs.push(row.runId);
+            expect(runs).toContain(original.runId);
+          },
+          { timeout: 5000 },
+        );
+        for (const run of [undefined, original.runId, duplicate.firstExecutionRunId])
+          await expect(sender.record(t.nonce, run)).rejects.toThrow(/unknown/);
+        expect(readdirSync(dir)).toEqual(before);
+        await duplicate.terminate('isolated test');
+        console.info(
+          JSON.stringify({
+            original: original.runId,
+            duplicate: duplicate.firstExecutionRunId,
+            recorded: false,
+          }),
+        );
+      } finally {
+        try {
+          await connection?.close();
+        } finally {
+          await env.teardown();
+        }
+      }
+    }, 60000);
+    it.each([false, true])(
+      'loses a real SDK reply before any receipt, template=%s',
+      async (template) => {
+        const sdk = await vi.importActual<typeof temporalClient>('@temporalio/client');
+        const env = await trialServer();
+        const connections: temporalClient.Connection[] = [];
+        let boundary: Awaited<ReturnType<typeof lostReplyBoundary>> | undefined;
+        try {
+          boundary = await lostReplyBoundary(env.address);
+          const create = (t: Awaited<ReturnType<typeof trialFixture>>) => {
+            const connection = sdk.Connection.lazy(trialOptions(t).connection);
+            connections.push(connection);
+            return new sdk.Client({ connection, namespace: 'default', identity: t.taskQueue });
+          };
+          const interrupted = await trialFixture(template, boundary.address);
+          await runTrialProcess(interrupted, true);
+          expect(interrupted.open().status(null)).toMatchObject({ mayHaveSent: true });
+          const afterExit = create(interrupted);
+          const noCall = vi.spyOn(afterExit.workflow, 'start');
+          await expect(interrupted.reopen(afterExit).send(interrupted.nonce)).rejects.toThrow(
+            /unknown/,
+          );
+          await expect(interrupted.reopen(afterExit).inspect(interrupted.nonce)).rejects.toThrow(
+            /unknown/,
+          );
+          expect(noCall).not.toHaveBeenCalled();
+          expect(boundary.starts).toHaveLength(0);
+          const t = await trialFixture(template, boundary.address);
+          const trace = await runTrialProcess(t, false);
+          const calls = trace.filter((row) => row.type !== undefined);
+          expect(calls).toHaveLength(1);
+          expect(trace.filter((row) => row.error !== undefined)).toHaveLength(2);
+          expect(
+            trace.some((row) => row.error === 'task-dispatch-origin-unknown' && row.code === 14),
+          ).toBe(true);
+          expect(boundary.starts).toHaveLength(1);
+          expect(boundary.discarded).toEqual(['0']);
+          const dir = historyDirectory(t.base.directory);
+          const before = readdirSync(dir);
+          const workflowId = t.base.scope.target.workflowId;
+          const archive = taskDispatchOriginPath(t.f.workspace, workflowId);
+          expect(existsSync(archive + '.json')).toBe(false);
+          expect(existsSync(archive + '.run.json')).toBe(false);
+          // No legacy archive is required or published. Simulate stale restored
+          // files in the disposable copy, then take both away before reopening.
+          mkdirSync(dirname(archive), { recursive: true });
+          writeFileSync(archive + '.json', JSON.stringify({ workflowId, startNonce: t.nonce }));
+          writeFileSync(archive + '.run.json', JSON.stringify({ runId: 'unverified' }));
+          await expect(t.reopen(create(t)).record(t.nonce)).rejects.toThrow(/unknown/);
+          renameSync(archive + '.json', join(t.f.root, 'stale-start.json'));
+          renameSync(archive + '.run.json', join(t.f.root, 'stale-run.json'));
+          const second = create(t);
+          const retries = vi.spyOn(second.workflow, 'start');
+          const reopened = t.reopen(second);
+          await expect(reopened.send(t.nonce)).rejects.toThrow(/unknown/);
+          expect(retries).not.toHaveBeenCalled();
+          const verified = await reopened.inspect(t.nonce);
+          const original = (await env.client.workflow.getHandle(workflowId).describe()).runId;
+          expect(verified).toMatchObject({ runId: original, receipt: null });
+          expect(readdirSync(dir)).toEqual(before);
+          t.open().accept(t.f.agree(t.revoke, 'withdraw'));
+          await env.client.workflow.getHandle(workflowId, original).terminate('isolated test');
+          const options = calls[0]!.options!;
+          const foreign = await env.client.workflow.start(calls[0]!.type!, {
+            ...options,
+            workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE,
+          });
+          await expect(reopened.record(t.nonce)).rejects.toThrow(/unknown/);
+          const receipt = await reopened.record(t.nonce, original);
+          expect(receipt).toMatchObject({ runId: original, revoked: true });
+          expect(receipt.receipt).toBeTruthy();
+          await expect(reopened.inspect(t.nonce)).resolves.toEqual(receipt);
+          await expect(reopened.record(t.nonce, foreign.firstExecutionRunId)).rejects.toThrow(
+            /unknown/,
+          );
+          await foreign.terminate('isolated test');
+          expect(retries).not.toHaveBeenCalled();
+          expect(boundary.starts).toHaveLength(1);
+          console.info(
+            JSON.stringify({
+              template,
+              original,
+              foreign: foreign.firstExecutionRunId,
+              receipt,
+              interruptedBeforeSdk: noCall.mock.calls.length,
+              firstCalls: calls.length,
+              errors: trace.filter((row) => row.error !== undefined),
+              retries: retries.mock.calls.length,
+              wire: boundary.starts,
+              discarded: boundary.discarded,
+              argumentsHash: digest(JSON.stringify(options.args)),
+            }),
+          );
+        } finally {
+          try {
+            await Promise.all(connections.map((connection) => connection.close()));
+          } finally {
+            try {
+              await boundary?.close();
+            } finally {
+              await env.teardown();
+            }
+          }
+        }
+      },
+      60000,
+    );
   }
 
   it('excludes a valid competing assignment even after a revocation and keeps the checked input', async () => {

@@ -32,9 +32,19 @@ import {
   taskBackendHome,
   taskDispatchControlPath,
   taskDispatchOriginPath,
+  trustedTaskBackendRegistration,
   withTaskAssignmentLock,
 } from '../adapters/project/taskBackend.js';
 import { inspectHostPreparation, type HostPreparation } from './hostStartPreparation.js';
+import {
+  preparedAssignment,
+  submitDispatch,
+  trialQueue,
+  verifyPreparedRun,
+  type PreparedAssignment,
+  type PreparedReservation,
+  type TrialSender,
+} from './taskDispatchStart.js';
 import { checkRegisteredTasks } from './hostTaskRegistration.js';
 import {
   hasHostPreparation,
@@ -66,11 +76,9 @@ type State = {
   transcript: string;
   identity: Journal['identity'];
   prefix: ArtifactRef;
-  reservation: {
-    startNonce: string;
-    admission: ArtifactRef;
-    dispatch?: (Checked['dispatch'] & { consent: ReturnType<Checked['verify']> }) | undefined;
-  } | null;
+  reservation: PreparedReservation | null;
+  assignment?: PreparedAssignment;
+  origin?: { decision: string; runId: string };
   mayHaveSent: boolean;
   receipt: Receipt | null;
 };
@@ -102,12 +110,19 @@ function history(directory: string) {
         unknown,
       );
       let latest: unknown;
+      let decision: string | undefined;
+      let recorded: string | undefined;
+      let stopped: string | undefined;
       for (const [index, name] of names.entries()) {
         const bytes = readPrivateFile(join(directory, name));
         requireContract(name === index + '-' + digest(bytes), unknown);
         const snapshot = object(JSON.parse(bytes.toString()) as unknown);
         requireContract(snapshot.previous === (names[index - 1] ?? null), unknown);
         latest = snapshot.state;
+        const current = latest as State;
+        if (current.assignment !== undefined) decision ??= name;
+        if (current.origin !== undefined) recorded ??= name;
+        if (current.receipt !== null) stopped ??= name;
       }
       syncDirectory(dirname(head));
       // A successful observation can advance the policy between start decisions.
@@ -116,9 +131,7 @@ function history(directory: string) {
       requireContract(!present(next), unknown);
       if (state.preparation?.version === evidenceVersion)
         requireContract(
-          state.receipt === null
-            ? !present(stop)
-            : readPrivateFile(stop).toString() === names.at(-1),
+          state.receipt === null ? !present(stop) : readPrivateFile(stop).toString() === stopped,
           unknown,
         );
       let detached: string | null = null;
@@ -136,17 +149,22 @@ function history(directory: string) {
         state.receipt = receipt;
       }
       requireContract(state.receipt !== null || !present(timing), unknown);
-      return { names, state, detached };
+      return { names, state, detached, decision, recorded };
     } catch (cause) {
       throw new Error(unknown, { cause });
     }
   }
-  function append(names: string[], state: State, pin: (name: string) => void) {
+  function append(
+    names: string[],
+    state: State,
+    pin: (name: string) => void,
+    prohibiting: boolean,
+  ) {
     const bytes = Buffer.from(JSON.stringify({ previous: names.at(-1) ?? null, state }));
     const name = names.length + '-' + digest(bytes);
     // Publish the exclusion before advancing the sender. A torn advance
     // cannot restore the preceding permission, even if the sender rolls back.
-    if (state.preparation?.version === evidenceVersion && state.receipt !== null)
+    if (state.preparation?.version === evidenceVersion && prohibiting)
       publishFile(stop, Buffer.from(name));
     pin(name);
     publishFile(join(directory, name), bytes);
@@ -225,12 +243,13 @@ export function hostStartAdmission(settings: {
   function locked<T>(run: () => T) {
     return withAdmissionLock(root, run);
   }
-  function deciding<T>(run: () => T) {
+  function assigning<T>(run: () => T) {
     return locked(() =>
-      preparation === undefined
-        ? run()
-        : withTaskAssignmentLock(taskBackendHome(binding.workspace), target.projectId, run),
+      withTaskAssignmentLock(taskBackendHome(binding.workspace), target.projectId, run),
     );
+  }
+  function deciding<T>(run: () => T) {
+    return preparation === undefined ? locked(run) : assigning(run);
   }
   function ownerOf(evidence: Evidence) {
     const { binding: task } = evidence.policy.scope;
@@ -253,27 +272,36 @@ export function hostStartAdmission(settings: {
       requireUnpreparedTask(taskBackendHome(binding.workspace), target.projectId, target.taskId);
     }
   }
-  function append(names: string[], state: State) {
+  function append(names: string[], state: State, prohibiting = false) {
     const evidence = state.preparation;
-    if (names.length > 0 && state.receipt === null)
-      requireContract(same(load().names, names), unknown);
-    const head = journal.append(names, state, (name) => {
-      if (evidence?.version !== evidenceVersion) return;
-      const pin = () =>
-        pinPreparedTask(evidence.policy.policy.home, ownerOf(evidence), name, names.length === 0);
-      if (state.receipt === null) pin();
-      else {
-        // The sender's independent stop is already durable. A damaged inventory
-        // must not prevent receipt of a prohibition or recreate lost evidence.
-        try {
-          pin();
-        } catch {
-          independentTaskHold(evidence.policy.policy.home, ownerOf(evidence), name, null, true);
+    if (names.length > 0 && !prohibiting) checkedHead(names);
+    const head = journal.append(
+      names,
+      state,
+      (name) => {
+        if (evidence?.version !== evidenceVersion) return;
+        const pin = () =>
+          pinPreparedTask(evidence.policy.policy.home, ownerOf(evidence), name, names.length === 0);
+        if (!prohibiting) pin();
+        else {
+          // The sender's independent stop is already durable. A damaged inventory
+          // must not prevent receipt of a prohibition or recreate lost evidence.
+          try {
+            pin();
+          } catch {
+            independentTaskHold(evidence.policy.policy.home, ownerOf(evidence), name, null, true);
+          }
         }
-      }
-    });
-    if (evidence?.version === evidenceVersion && state.receipt === null)
-      requireContract(same(load().names, [...names, head]), unknown);
+      },
+      prohibiting,
+    );
+    if (evidence?.version === evidenceVersion && !prohibiting) checkedHead([...names, head]);
+    return head;
+  }
+  function checkedHead(names: string[]) {
+    const entry = load();
+    requireContract(same(entry.names, names), unknown);
+    if (entry.state.receipt !== null) requireContract(!uncertain(entry), unknown);
   }
   function load(accepting = false) {
     const entry = journal.read();
@@ -336,16 +364,14 @@ export function hostStartAdmission(settings: {
       ? state.preparation === undefined
       : state.preparation?.version === evidenceVersion;
   }
-  function evidence(checked: Checked): Evidence {
-    const policy = checked.currentPolicy();
-    checkRegisteredTasks(root, policy);
+  function excludeLegacy(home: string) {
     const { workspace } = binding;
     const { projectId, workflowId } = target;
     const archive = taskDispatchOriginPath(workspace, workflowId);
     const prior = join(root, digest(workflowId));
     requireContract(
       ![
-        join(policy.policy.home, 'backend-assignments', projectId, 'assignment-lock'),
+        join(home, 'backend-assignments', projectId, 'assignment-lock'),
         taskDispatchControlPath(workspace, projectId, workflowId),
         archive + '.json',
         archive + '.run.json',
@@ -355,6 +381,11 @@ export function hostStartAdmission(settings: {
       ].some((path) => lstatSync(path, { throwIfNoEntry: false }) !== undefined),
       conflict,
     );
+  }
+  function evidence(checked: Checked): Evidence {
+    const policy = checked.currentPolicy();
+    checkRegisteredTasks(root, policy);
+    excludeLegacy(policy.policy.home);
     return { version: evidenceVersion, policy, origin: checked.origin };
   }
   function inspect(previous?: Evidence) {
@@ -409,13 +440,107 @@ export function hostStartAdmission(settings: {
     );
     return { admission, dispatch };
   }
+  // Both the historical callback and the isolated SDK sender must win this
+  // same decision. No recovery path can obtain the right to send it again.
+  function decide<T extends PreparedAssignment | undefined>(
+    startNonce: string,
+    assign: (reservation: PreparedReservation, head: string) => T,
+  ) {
+    return deciding(() => {
+      const { names, state } = load();
+      const checked = check(state);
+      requireContract(state.reservation?.startNonce === startNonce, conflict);
+      const assignment = assign(state.reservation, names.at(-1)!);
+      append(names, {
+        ...state,
+        mayHaveSent: true,
+        ...(assignment === undefined ? {} : { assignment }),
+      });
+      return { ...checked, assignment };
+    });
+  }
+
+  function trial(sender: TrialSender) {
+    function read(startNonce: string) {
+      const entry = load();
+      const { state, decision, names, recorded } = entry;
+      requireContract(
+        !uncertain(entry) &&
+          state.mayHaveSent &&
+          decision !== undefined &&
+          state.reservation?.startNonce === startNonce &&
+          state.preparation?.version === evidenceVersion,
+        unknown,
+      );
+      const { policy, scope } = state.preparation.policy;
+      excludeLegacy(policy.home);
+      trustedTaskBackendRegistration(policy, binding.workspace, scope.binding);
+      const reserved = names[names.indexOf(decision) - 1]!;
+      const assignment = preparedAssignment(sender, root, binding, state.reservation, reserved);
+      requireContract(
+        same(assignment, state.assignment) &&
+          (state.origin === undefined || state.origin.decision === decision),
+        conflict,
+      );
+      return { assignment, decision, recorded, origin: state.origin, names, state };
+    }
+    async function verify(startNonce: string, candidate: string | undefined, record: boolean) {
+      try {
+        const before = read(startNonce);
+        const runId = await verifyPreparedRun(
+          sender.client,
+          before.assignment,
+          candidate ?? before.origin?.runId,
+          before.origin !== undefined,
+        );
+        const finish = () => {
+          const current = read(startNonce);
+          const origin = { decision: before.decision, runId };
+          requireContract(
+            current.decision === before.decision &&
+              (current.origin === undefined || same(current.origin, origin)),
+            conflict,
+          );
+          const receipt =
+            current.recorded ??
+            (record ? append(current.names, { ...current.state, origin }) : null);
+          return { ...origin, receipt, revoked: current.state.receipt !== null };
+        };
+        return record ? assigning(finish) : finish();
+      } catch (cause) {
+        throw new Error(unknown, { cause });
+      }
+    }
+    return {
+      async send(startNonce: string) {
+        const { assignment } = decide(startNonce, (reservation, head) =>
+          preparedAssignment(sender, root, binding, reservation, head),
+        );
+        try {
+          const handle = await submitDispatch(
+            sender.client,
+            assignment.workflowType,
+            assignment.options,
+          );
+          return await verify(startNonce, text(handle.firstExecutionRunId), false);
+        } catch (cause) {
+          throw new Error(unknown, { cause });
+        }
+      },
+      inspect: (startNonce: string, candidate?: string) => verify(startNonce, candidate, false),
+      record: (startNonce: string, candidate?: string) => verify(startNonce, candidate, true),
+    };
+  }
+
   return {
+    trial,
     // Only the host enrolling a known new preparation may initialize storage.
     // All resumed operations, including showing the preview, require the record.
     registerPreparation() {
       return deciding(() => {
         if (journal.exists()) refresh();
         else {
+          requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');
           const checked = inspect();
           const observed = source.read(transcript);
           const initial = checked === undefined ? undefined : evidence(checked);
@@ -473,12 +598,12 @@ export function hostStartAdmission(settings: {
         dispatch?: ReturnType<typeof check>['dispatch'],
       ) => T,
     ) {
-      const { admission, dispatch } = deciding(() => {
-        const { names, state } = load();
-        const checked = check(state);
-        requireContract(state.reservation?.startNonce === startNonce, conflict);
-        append(names, { ...state, mayHaveSent: true });
-        return checked;
+      const { admission, dispatch } = decide(startNonce, (reservation) => {
+        requireContract(
+          reservation.dispatch === undefined || !trialQueue(reservation.dispatch.route.taskQueue),
+          'task-dispatch-trial-required',
+        );
+        return undefined;
       });
       // Only this caller crossed the durable boundary. Never await transport under the lock.
       return dispatch === undefined
@@ -491,6 +616,7 @@ export function hostStartAdmission(settings: {
         requireContract(
           supported(state) &&
             state.receipt === null &&
+            state.assignment === undefined &&
             state.mayHaveSent &&
             state.reservation?.startNonce === startNonce,
           unknown,
@@ -545,7 +671,7 @@ export function hostStartAdmission(settings: {
             hash,
             true,
           );
-        } else append(names, { ...state, receipt });
+        } else append(names, { ...state, receipt }, true);
         const accepted = load(true);
         const stored = accepted.state.receipt!;
         try {
@@ -608,6 +734,10 @@ export function hostStartAdmission(settings: {
             : unsupported
               ? ' В этом режиме отправитель не может начать новые действия.'
               : '';
+          const origin =
+            state.origin === undefined
+              ? ''
+              : ' Исходный Run ' + state.origin.runId + ' закреплён. Сверьте квитанцию с историей.';
           const pendingAction = state.mayHaveSent
             ? 'Отправка уже допущена. Сверьте исход ' +
               state.reservation!.startNonce +
@@ -623,7 +753,7 @@ export function hostStartAdmission(settings: {
             hold: receipt !== null || unsupported,
             mayHaveSent: state.mayHaveSent,
             startNonce: state.reservation?.startNonce ?? null,
-            message: revocationMessage(receipt, waitedMs, pendingAction) + restriction,
+            message: revocationMessage(receipt, waitedMs, pendingAction) + origin + restriction,
           };
         });
       } catch {

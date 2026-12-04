@@ -82,7 +82,10 @@ import {
   withAdmissionLock,
 } from './taskDispatchLock.js';
 
-export { hostStartAdmission } from './hostStartAdmission.js';
+import { hostStartAdmission } from './hostStartAdmission.js';
+import { dispatchOptions, locateOriginal, submitDispatch } from './taskDispatchStart.js';
+
+export { hostStartAdmission };
 
 type Start = Parameters<TaskBackendSender['issue']>[0];
 type Origin = Awaited<ReturnType<TaskBackendSender['send']>>;
@@ -225,6 +228,9 @@ function pendingDispatches(root: string) {
   const files = new Set(readdirSync(root));
   return [...files].filter(
     (path) =>
+      // The legacy transition cannot account for prepared tasks, even with a
+      // Run receipt. A surviving side file also forbids claiming a clean host.
+      path.startsWith('start-v2-') ||
       path.startsWith('.pending-') ||
       (path.endsWith('.intent.json') &&
         !files.has(path.replace(/\.intent\.json$/u, '.run.json')) &&
@@ -492,7 +498,7 @@ export function createTaskDispatchService(settings: {
   const outstanding = new Map<string, number>();
   function authorize(
     fingerprint: string,
-    start: Start,
+    start: Pick<Start, 'target' | 'route' | 'workflowType'>,
     operation: 'start' | 'terminate' | TaskDispatchCommand,
   ) {
     const entry = policy.get(start.target.projectId);
@@ -681,10 +687,7 @@ export function createTaskDispatchService(settings: {
   async function recoverOrigin(path: string, requested: Start, startNonce: string) {
     const origin = await client.connection
       .withDeadline(Date.now() + 3500, async () => {
-        const { events } = await client.workflow.getHandle(requested.workflowId).fetchHistory();
-        const runId = text(
-          events?.[0]?.workflowExecutionStartedEventAttributes?.firstExecutionRunId,
-        );
+        const runId = await locateOriginal(client, requested.workflowId);
         return { request: requested, runId };
       })
       .catch(() => {
@@ -923,15 +926,10 @@ export function createTaskDispatchService(settings: {
       const nonce = submission.startNonce;
       if (submission.mayHaveSent) return recoverOrigin(path, requested, nonce);
       try {
-        const handle = await client.connection.withDeadline(Date.now() + 4500, () =>
-          client.workflow.start(requested.workflowType, {
-            args: [prepared.input],
-            workflowId: requested.workflowId,
-            taskQueue: requested.route.taskQueue,
-            workflowIdConflictPolicy: WorkflowIdConflictPolicy.USE_EXISTING,
-            workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
-            memo: { agentWorkflowDispatch: nonce },
-          }),
+        const handle = await submitDispatch(
+          client,
+          requested.workflowType,
+          dispatchOptions(requested.workflowId, requested.route.taskQueue, prepared.input, nonce),
         );
         const origin = { request: requested, runId: handle.firstExecutionRunId };
         await confirm(origin, nonce);
@@ -1026,7 +1024,7 @@ export function createTaskDispatchService(settings: {
         .terminate(reason),
     );
   }
-  return createServer(
+  const server = createServer(
     { ...settings.tls, requestCert: true, rejectUnauthorized: true },
     (req, res) => {
       void (async () => {
@@ -1060,6 +1058,23 @@ export function createTaskDispatchService(settings: {
       });
     },
   );
+  // Local trusted host only. This method is deliberately absent from dispatch()
+  // and grants no additional operation to remote peers.
+  return Object.assign(server, {
+    preparedTrial(
+      host: Omit<Parameters<typeof hostStartAdmission>[0], 'directory'>,
+      fingerprint: string,
+    ) {
+      return hostStartAdmission({ ...host, directory: root }).trial({
+        client,
+        route,
+        fingerprint: dispatchFingerprint(fingerprint),
+        authorize: (target) =>
+          authorize(fingerprint, { target, route, workflowType: 'LocalTaskWorkflow' }, 'start')
+            .registration,
+      });
+    },
+  });
 }
 
 function validateDispatchUpdate(

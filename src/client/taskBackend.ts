@@ -582,6 +582,7 @@ export async function followTaskBackendRuns(
     route: ReturnType<typeof taskStartRoute>;
     argumentsHash: string;
     startNonce?: string;
+    originalSender?: string;
   },
   checkArgs: (args: unknown[], previous: string | undefined) => Promise<void>,
   originOnly = false,
@@ -620,6 +621,19 @@ export async function followTaskBackendRuns(
         digest(JSON.stringify(args)) === origin.argumentsHash,
         'task-start-origin-unknown',
       );
+      if (origin.originalSender !== undefined) {
+        const payload = start.input?.payloads?.[0];
+        requireContract(
+          String(events?.[0]?.eventId) === '1' &&
+            start.workflowId === workflowId &&
+            start.originalExecutionRunId === runId &&
+            start.identity === origin.originalSender &&
+            start.parentWorkflowExecution == null &&
+            payload?.data != null &&
+            Buffer.from(payload.data).equals(Buffer.from(JSON.stringify(args[0]))),
+          'task-start-origin-unknown',
+        );
+      }
       if (origin.startNonce !== undefined) {
         const nonce = start.memo?.fields?.agentWorkflowDispatch;
         requireContract(
