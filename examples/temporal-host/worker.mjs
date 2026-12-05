@@ -41,7 +41,8 @@ import { controlRef } from '../../dist/policy/readerControl.js';
 import { parseTaskStartPrincipal } from '../../dist/policy/taskStartAdmission.js';
 import { openTaskResumeAuthorities, taskResumeReader } from './task-resume-reader.mjs';
 import { checkWriterInventory } from '../../dist/adapters/codex/taskWriter.js';
-import { readDispatchTls, temporalClientTls } from '../../dist/client/taskDispatch.js';
+import { workerConnectionOptions } from './temporal-connection.mjs';
+import { readDispatchTls } from '../../dist/client/taskDispatch.js';
 import {
   createTaskDispatchService,
   changeTaskDispatchPolicy,
@@ -518,10 +519,9 @@ if (offline) {
     const { promise: stopped, resolve: stop } = Promise.withResolvers();
     process.on('SIGINT', stop);
     process.on('SIGTERM', stop);
-    const connection = await NativeConnection.connect({
-      address: route.address,
-      ...(config.temporalTls === undefined ? {} : { tls: temporalClientTls(config.temporalTls) }),
-    });
+    const connection = await NativeConnection.connect(
+      workerConnectionOptions(route.address, config.temporalTls),
+    );
     const readers = [];
     const grantReaders = [];
     try {

@@ -31,13 +31,11 @@ const options = { address, connectTimeout: 5000 };
 async function connect() {
   if (temporalTls === undefined) return Connection.connect(options);
   try {
-    // Older hosts could ignore the field even when a transport helper was present.
-    const worker = readFileSync(join(activePackage, 'examples/temporal-host/worker.mjs'), 'utf8');
-    assert(worker.includes('temporalClientTls(config.temporalTls)'));
-    const { parsePrivateTlsFiles, temporalClientTls } = await import(
-      pathToFileURL(join(activePackage, 'dist/client/taskDispatch.js')).href
+    const { workerConnectionOptions } = await import(
+      pathToFileURL(join(activePackage, 'examples/temporal-host/temporal-connection.mjs')).href
     );
-    const tls = temporalClientTls(parsePrivateTlsFiles(temporalTls));
+    const { address: target, tls } = workerConnectionOptions(address, temporalTls);
+    assert.equal(target, address);
     assert(tls?.serverRootCACertificate && tls.clientCertPair?.crt && tls.clientCertPair.key);
     return await Connection.connect({ ...options, tls });
   } catch {

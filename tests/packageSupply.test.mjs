@@ -244,7 +244,7 @@ async function checkNewRunBudget(root, temporary, worker, settings, config, save
   check();
 }
 
-function checkUpdateObservation(root, temporary, configuration, owner, identity) {
+function checkUpdateObservation(root, temporary, configuration, owner, identity, temporalTls) {
   const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
   const artifact = Buffer.from('completed');
   const result = { status: 'done', result: { sha256: sha(artifact), bytes: artifact.length } };
@@ -313,13 +313,6 @@ function checkUpdateObservation(root, temporary, configuration, owner, identity)
   `,
   );
   const settings = join(temporary, 'update-worker.json');
-  const temporalTls = Object.fromEntries(
-    ['ca', 'cert', 'key'].map((name) => {
-      const path = join(temporary, 'update-' + name);
-      writeFileSync(path, 'secret-' + name, { mode: 0o600 });
-      return [name, path];
-    }),
-  );
   for (const mode of [
     'ok',
     'partial',
@@ -334,9 +327,12 @@ function checkUpdateObservation(root, temporary, configuration, owner, identity)
     const config = JSON.stringify(mode.startsWith('tls') ? { temporalTls } : {});
     writeFileSync(settings, mode === 'tls-changed' ? '{}' : config, { mode: 0o600 });
     chmodSync(temporalTls.key, mode === 'tls-public' ? 0o644 : 0o600);
-    const worker = join(root, 'examples/temporal-host/worker.mjs');
-    const original = readFileSync(worker);
-    if (mode === 'tls-old') writeFileSync(worker, 'legacy');
+    const host = join(root, 'examples/temporal-host');
+    if (mode === 'tls-old') {
+      renameSync(host, host + '.saved');
+      mkdirSync(host);
+      writeFileSync(join(host, 'worker.mjs'), '// temporalClientTls(config.temporalTls)');
+    }
     const checked = spawnSync(
       process.execPath,
       [
@@ -354,7 +350,10 @@ function checkUpdateObservation(root, temporary, configuration, owner, identity)
       ],
       { encoding: 'utf8', env: { ...process.env, OBSERVE_CASE: mode } },
     );
-    if (mode === 'tls-old') writeFileSync(worker, original);
+    if (mode === 'tls-old') {
+      rmSync(host, { recursive: true });
+      renameSync(host + '.saved', host);
+    }
     assert.ifError(checked.error);
     const blocked = ['tls-old', 'tls-public', 'tls-changed'].includes(mode);
     assert.equal(checked.stderr.match(/connect-attempt/gu)?.length ?? 0, blocked ? 0 : 1);
@@ -580,7 +579,16 @@ if (process.argv[2] === '--version') {
     import { readFileSync } from 'node:fs';
     import { Worker, Runtime, NativeConnection } from '@temporalio/worker';
     Runtime.install = () => {};
-    NativeConnection.connect = async () => ({close() {}});
+    NativeConnection.connect = async (options) => {
+      const {deepStrictEqual} = await import('node:assert');
+      const expected = {address:'127.0.0.1:7233'};
+      if (JSON.parse(readFileSync('worker.json')).temporalTls) {
+        expected.tls = {serverRootCACertificate:Buffer.from('secret-ca'),
+          clientCertPair:{crt:Buffer.from('secret-cert'),key:Buffer.from('secret-key')}};
+      }
+      deepStrictEqual(options, expected);
+      return {close() {}};
+    };
     const workers = [];
     Worker.create = async ({identity, taskQueue, workflowsPath, activities}) => {
       workers.push({identity, taskQueue, workflows: !!workflowsPath, activities: !!activities});
@@ -595,18 +603,27 @@ if (process.argv[2] === '--version') {
   const finalizationDirectory = join(temporary, 'archive');
   mkdirSync(finalizationDirectory, { mode: 0o700 });
   mkdirSync(join(temporary, 'sessions'), { mode: 0o700 });
+  const temporalTls = Object.fromEntries(
+    ['ca', 'cert', 'key'].map((name) => {
+      const path = join(temporary, 'update-' + name);
+      writeFileSync(path, 'secret-' + name, { mode: 0o600 });
+      return [name, path];
+    }),
+  );
   save(workerFile, { ...config, finalizationDirectory });
   save(
     file,
     withQueues(registration, { FinalizationWorkflow: 'archive', ReviewWorkflow: 'review.control' }),
   );
+  run(process.execPath, ['--import', hook, worker, '--run', temporary]);
+  save(workerFile, { ...config, finalizationDirectory, temporalTls });
   const expected = describe();
   const observed = JSON.parse(
     run(process.execPath, ['--import', hook, worker, '--run', temporary]),
   );
   const identity =
     observed.owner.pid + '@aw-' + observed.owner.id + '-' + expected.configurationSha256;
-  checkUpdateObservation(root, temporary, expected, observed.owner, identity);
+  checkUpdateObservation(root, temporary, expected, observed.owner, identity, temporalTls);
   const actual = [];
   for (const options of observed.workers) {
     assert.equal(options.identity, identity);
