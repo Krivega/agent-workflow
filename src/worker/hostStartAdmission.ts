@@ -80,7 +80,7 @@ function stamp(bytes: Buffer) {
   return { bytes: bytes.length, sha256: digest(bytes) };
 }
 
-function history(directory: string) {
+export function hostJournal(directory: string) {
   const head = directory + '.head',
     next = head + '.next',
     timing = directory + '.time',
@@ -150,7 +150,7 @@ export function hostStartAdmission(settings: {
   );
   const root = privateDirectory(settings.directory);
   const directory = hostPreparationDirectory(root, target.projectId, target.taskId);
-  const journal = history(directory);
+  const journal = hostJournal(directory);
   const { timing } = journal;
   const preview = revocationPreview(binding);
   function locked<T>(run: () => T) {

@@ -123,6 +123,8 @@ import { selectPreparedTaskOrigin } from '../../src/client/preparedTaskOrigin.js
 import { readPreparedLocalTask } from '../../src/client/localTaskRead.js';
 import * as dispatchClient from '../../src/client/taskDispatch.js';
 import { registerHostTask } from '../../src/worker/hostTaskRegistration.js';
+import { capturePreparedRun } from '../../src/worker/capturePreparedRun.js';
+import { readPreparedRetention } from '../../src/client/preparedRunEvidence.js';
 import * as reports from '../../src/worker/hostStartReport.js';
 import { inspectHostPreparation } from '../../src/worker/hostStartPreparation.js';
 import {
@@ -4885,6 +4887,367 @@ describe('host preparation', () => {
     return { client, start, getHandle, history, first, runId };
   }
 
+  async function primaryFixture() {
+    const t = await trialFixture(false);
+    const mock = trialClient(t);
+    const sender = t.reopen(mock.client);
+    await sender.send(t.nonce);
+    const { receipt } = await sender.record(t.nonce);
+    const key = [t.f.workspace, t.a.projectId, t.a.taskId, receipt!] as const;
+    const dir = historyDirectory(t.base.directory);
+    const startTime = { seconds: 100, nanos: 0 };
+    const closeTime = { seconds: 101, nanos: 1 };
+    const first = {
+      ...(await mock.history()).events[0]!,
+      eventTime: startTime,
+      workflowExecutionStartedEventAttributes: { ...mock.first, attempt: 1 },
+    };
+    const last = {
+      eventId: 2,
+      eventTime: closeTime,
+      eventType: proto.temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED,
+      workflowExecutionTerminatedEventAttributes: { reason: 'test' },
+    };
+    const events: unknown[] = [first];
+    const info = {
+      execution: { workflowId: mock.first.workflowId, runId: mock.runId },
+      firstRunId: mock.runId,
+      type: mock.first.workflowType,
+      taskQueue: t.taskQueue,
+      status: 1,
+      startTime,
+      historyLength: 1,
+      closeTime: null as typeof closeTime | null,
+    };
+    const fetchHistory = vi.fn(async () => ({ events }));
+    Object.assign(mock.client.workflow, {
+      getHandle: () => ({
+        fetchHistory,
+        describe: async () => ({ raw: { workflowExecutionInfo: info } }),
+      }),
+    });
+    function end() {
+      events.push(last);
+      Object.assign(info, { status: 5, historyLength: 2, closeTime });
+    }
+    return {
+      t,
+      mock,
+      sender,
+      key,
+      dir,
+      first,
+      last,
+      info,
+      events,
+      fetchHistory,
+      end,
+      capture: () => capturePreparedRun(...key),
+      read: (now = 0) => readPreparedRetention(...key, now),
+    };
+  }
+
+  it('captures primary events once, preserves nanoseconds and holds beyond the minimum', async () => {
+    const f = await primaryFixture();
+    expect(f.read()).toMatchObject({ status: 'unknown', retain: true });
+    await f.capture();
+    expect(f.read()).toMatchObject({ status: 'started', minimumWindow: null });
+    f.end();
+    await f.capture();
+    const names = readdirSync(f.dir);
+    await f.capture();
+    expect(readdirSync(f.dir)).toEqual(names);
+    const requiredThroughMs = 101001 + 30 * 86400000;
+    expect(f.read(requiredThroughMs)).toMatchObject({
+      status: 'ended',
+      end: { time: { seconds: '101', nanos: 1 } },
+      minimumWindow: { requiredThroughMs, required: true },
+    });
+    f.fetchHistory.mockRejectedValueOnce(new Error('lost'));
+    await expect(f.capture()).rejects.toThrow();
+    expect(f.read(requiredThroughMs + 1)).toMatchObject({
+      status: 'ended',
+      minimumWindow: { required: false },
+      guarantee: { required: true, requiredThroughMs: null },
+      retain: true,
+    });
+    f.last.workflowExecutionTerminatedEventAttributes.reason = 'changed';
+    await expect(f.capture()).rejects.toThrow();
+    expect(readdirSync(f.dir)).toEqual(names);
+    expect(f.mock.start).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the guarantee open for every terminal status, even at the same instant', async () => {
+    const f = await primaryFixture();
+    f.end();
+    const E = proto.temporal.api.enums.v1.EventType;
+    const { observePreparedRun, recordedRun } =
+      await import('../../src/client/preparedRunEvidence.js');
+    const run = recordedRun(...f.key);
+    f.info.closeTime = f.info.startTime;
+    for (const [status, eventType, attributes] of [
+      [
+        2,
+        E.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+        { workflowExecutionCompletedEventAttributes: {} },
+      ],
+      [3, E.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED, { workflowExecutionFailedEventAttributes: {} }],
+      [
+        4,
+        E.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED,
+        { workflowExecutionCanceledEventAttributes: {} },
+      ],
+      [
+        7,
+        E.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT,
+        { workflowExecutionTimedOutEventAttributes: {} },
+      ],
+    ] as const) {
+      f.info.status = status;
+      f.events[1] = { eventId: 2, eventType, eventTime: f.info.closeTime, ...attributes };
+      expect((await observePreparedRun(f.mock.client, run)).closure?.status).toBe(status);
+    }
+    await f.capture();
+    expect(f.read(Number.MAX_SAFE_INTEGER)).toMatchObject({
+      status: 'ended',
+      end: { status: 'TIMED_OUT' },
+      minimumWindow: { requiredThroughMs: 100000 + 30 * 86400000, required: false },
+      guarantee: { required: true },
+      retain: true,
+    });
+  });
+
+  it('rejects inconsistent primary events, transitions, retries and changed observations before publication', async () => {
+    const f = await primaryFixture();
+    const { first, last, info, events } = f;
+    await expect(capturePreparedRun(f.key[0], f.key[1], f.key[2], 'foreign')).rejects.toThrow();
+    expect(f.fetchHistory).not.toHaveBeenCalled();
+    f.end();
+    const start = first.workflowExecutionStartedEventAttributes;
+    for (const change of [
+      { attempt: 2 },
+      { continuedExecutionRunId: 'prior' },
+      { cronSchedule: '*' },
+      { identity: 'other' },
+      { input: { payloads: [] } },
+      { memo: {} },
+      { workflowId: 'other' },
+    ]) {
+      events[0] = { ...first, workflowExecutionStartedEventAttributes: { ...start, ...change } };
+      await expect(f.capture()).rejects.toThrow();
+    }
+    events[0] = first;
+    for (const change of [
+      { status: 2 },
+      { historyLength: 1 },
+      { firstRunId: 'other' },
+      { closeTime: null },
+      { closeTime: { seconds: 101, nanos: 2 } },
+    ]) {
+      const old = { ...info };
+      Object.assign(info, change);
+      await expect(f.capture()).rejects.toThrow();
+      Object.assign(info, old);
+    }
+    const E = proto.temporal.api.enums.v1.EventType;
+    for (const [status, close] of [
+      [
+        6,
+        {
+          eventType: E.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW,
+          workflowExecutionContinuedAsNewEventAttributes: { newExecutionRunId: 'next' },
+        },
+      ],
+      [
+        2,
+        {
+          eventType: E.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+          workflowExecutionCompletedEventAttributes: { newExecutionRunId: 'next' },
+        },
+      ],
+      [
+        3,
+        {
+          eventType: E.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED,
+          workflowExecutionFailedEventAttributes: {
+            retryState: proto.temporal.api.enums.v1.RetryState.RETRY_STATE_IN_PROGRESS,
+          },
+        },
+      ],
+      [5, { ...last, workflowExecutionContinuedAsNewEventAttributes: {} }],
+      [5, { ...last, workflowExecutionTerminatedEventAttributes: null }],
+      [5, { ...last, eventTime: { seconds: 99, nanos: 0 } }],
+      [5, { ...last, eventTime: { seconds: 101, nanos: 1e9 } }],
+    ] as const) {
+      events[1] = { eventId: 2, eventTime: last.eventTime, ...close };
+      info.status = status;
+      await expect(f.capture()).rejects.toThrow();
+    }
+    events[1] = last;
+    info.status = 1;
+    info.closeTime = null;
+    await expect(f.capture()).rejects.toThrow();
+    info.status = 5;
+    info.closeTime = last.eventTime;
+    f.fetchHistory.mockResolvedValueOnce({ events }).mockImplementationOnce(async () => {
+      last.workflowExecutionTerminatedEventAttributes.reason = 'changed';
+      return { events };
+    });
+    await expect(f.capture()).rejects.toThrow();
+    expect(existsSync(f.dir + '.events')).toBe(false);
+    expect(f.read()).toMatchObject({ status: 'unknown', retain: true });
+  });
+
+  it('distinguishes a separate root from a reset or a hidden successor', async () => {
+    const f = await primaryFixture();
+    f.end();
+    const id = f.mock.first.workflowId;
+    const foreign = {
+      ...f.first,
+      workflowExecutionStartedEventAttributes: {
+        ...f.first.workflowExecutionStartedEventAttributes,
+        firstExecutionRunId: 'foreign',
+        originalExecutionRunId: 'foreign',
+      },
+    };
+    const other = {
+      ...f.info,
+      firstRunId: 'foreign',
+      execution: { workflowId: id, runId: 'foreign' },
+    };
+    const linked = { ...other, firstRunId: f.mock.runId };
+    Object.assign(f.mock.client.workflow, {
+      getHandle: (_id: string, runId?: string) => ({
+        describe: async () => ({
+          raw: {
+            workflowExecutionInfo:
+              runId === f.mock.runId ? f.info : runId === 'linked' ? linked : other,
+          },
+        }),
+        fetchHistory: runId === f.mock.runId ? f.fetchHistory : async () => ({ events: [foreign] }),
+      }),
+      list: () => [{ workflowId: id, runId: 'foreign' }],
+    });
+    await f.capture();
+    other.firstRunId = 'independent';
+    foreign.workflowExecutionStartedEventAttributes.firstExecutionRunId = 'independent';
+    foreign.workflowExecutionStartedEventAttributes.originalExecutionRunId = 'independent';
+    await f.capture();
+    other.firstRunId = 'foreign';
+    foreign.workflowExecutionStartedEventAttributes.firstExecutionRunId = 'foreign';
+    foreign.workflowExecutionStartedEventAttributes.originalExecutionRunId = f.mock.runId;
+    await expect(f.capture()).rejects.toThrow();
+    foreign.workflowExecutionStartedEventAttributes.originalExecutionRunId = 'foreign';
+    Object.assign(f.mock.client.workflow, { list: () => [{ workflowId: id, runId: 'linked' }] });
+    await expect(f.capture()).rejects.toThrow();
+    expect(f.read().status).toBe('ended');
+  });
+
+  it('holds both journals after interruption between independent pins and the sender snapshot', async () => {
+    const f = await primaryFixture();
+    await f.capture();
+    f.end();
+    const root = f.dir + '.events';
+    const before = readdirSync(f.dir);
+    const fail = vi.spyOn(fs, 'linkSync').mockImplementation((from, to) => {
+      if (String(to).startsWith(f.dir + '/')) throw new Error('interrupted snapshot');
+      realFs.linkSync(from, to);
+    });
+    await expect(f.capture()).rejects.toThrow('interrupted snapshot');
+    fail.mockRestore();
+    expect(readdirSync(root)).toHaveLength(2);
+    expect(readdirSync(f.dir)).toEqual(before);
+    expect(f.read()).toMatchObject({ status: 'unknown', retain: true });
+    await expect(f.capture()).rejects.toThrow();
+    await expect(f.sender.send(f.t.nonce)).rejects.toThrow();
+    expect(f.mock.start).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechecks the pinned journal after transport and keeps withdrawal available with damaged events', async () => {
+    const f = await primaryFixture();
+    f.end();
+    const summary = f.dir + '.report/summary';
+    f.fetchHistory.mockImplementationOnce(async () => {
+      chmodSync(summary, 0o644);
+      return { events: f.events };
+    });
+    await expect(f.capture()).rejects.toThrow();
+    expect(existsSync(f.dir + '.events')).toBe(false);
+    chmodSync(summary, 0o600);
+    await f.capture();
+    const { state, names } = readPreparedHistory(f.dir);
+    const root = f.dir + '.events';
+    const file = join(root, state.events!.end!.sha256);
+    const bytes = readFileSync(file);
+    chmodSync(file, 0o644);
+    expect(f.read().status).toBe('unknown');
+    chmodSync(file, 0o600);
+    writeFileSync(file, 'changed');
+    await expect(f.capture()).rejects.toThrow();
+    expect(f.read().status).toBe('unknown');
+    unlinkSync(file);
+    await expect(f.capture()).rejects.toThrow();
+    expect(existsSync(file)).toBe(false);
+    expect(readdirSync(f.dir).sort()).toEqual(names);
+    f.t.open().accept(f.t.f.agree(f.t.revoke, 'withdraw'));
+    writeFileSync(file, bytes, { mode: 0o600 });
+    expect(f.read().status).toBe('ended');
+    unlinkSync(f.dir + '.report/publication');
+    expect(f.read()).toMatchObject({ status: 'ended', startReportAvailable: false });
+    const archive = taskDispatchOriginPath(f.t.f.workspace, f.mock.first.workflowId) + '.json';
+    mkdirSync(dirname(archive), { recursive: true });
+    writeFileSync(archive, '{}');
+    expect(f.read().status).toBe('unknown');
+    await expect(f.capture()).rejects.toThrow();
+    unlinkSync(archive);
+    unlinkSync(f.t.file);
+    unlinkSync(f.t.f.transcript);
+    await f.capture();
+    expect(f.read().status).toBe('ended');
+    renameSync(join(f.t.f.home, 'backend-assignments'), join(f.t.f.root, 'lost'));
+    expect(f.read().status).toBe('unknown');
+  });
+
+  it('accepts only an exact orphan after fresh verification and detects a changed event chain', async () => {
+    const f = await primaryFixture();
+    await f.capture();
+    f.end();
+    const root = f.dir + '.events';
+    const fail = vi.spyOn(fs, 'fsyncSync').mockImplementation((fd) => {
+      if (realFs.fstatSync(fd).ino === lstatSync(root).ino && readdirSync(root).length === 2)
+        throw new Error('interrupted barrier');
+      realFs.fsyncSync(fd);
+    });
+    await expect(f.capture()).rejects.toThrow('interrupted barrier');
+    fail.mockRestore();
+    expect(f.read().status).toBe('unknown');
+    const leftovers = readdirSync(root);
+    f.last.workflowExecutionTerminatedEventAttributes.reason = 'conflicting orphan';
+    await expect(f.capture()).rejects.toThrow();
+    expect(readdirSync(root)).toEqual(leftovers);
+    f.last.workflowExecutionTerminatedEventAttributes.reason = 'test';
+    await f.capture();
+    const { state, names } = readPreparedHistory(f.dir);
+    const previous = names.at(-1)!;
+    for (const events of [
+      undefined,
+      { ...state.events, receipt: 'foreign' },
+      { ...state.events, end: null },
+    ]) {
+      const bytes = Buffer.from(JSON.stringify({ previous, state: { ...state, events } }));
+      const name = names.length + '-' + digest(bytes);
+      writeFileSync(join(f.dir, name), bytes);
+      writeFileSync(f.dir + '.head', name);
+      expect(readPreparedHistory(f.dir)).toMatchObject({
+        consistent: true,
+        reportConsistent: false,
+      });
+      unlinkSync(join(f.dir, name));
+    }
+    writeFileSync(f.dir + '.head', previous);
+    expect(f.read().status).toBe('ended');
+  });
+
   it.each([
     ['reserved', false],
     ['sent', false],
@@ -5865,6 +6228,72 @@ describe('host preparation', () => {
 
   // Explicit service profile. Ordinary unit runs must never start a server.
   if (process.env.AW_PREPARED_TRIAL_SDK === '1') {
+    it('captures primary events through real termination and reopens offline', async () => {
+      const sdk = await actualSdk;
+      const env = await trialServer();
+      let connection: temporalClient.Connection | undefined;
+      let key: [string, string, string, string];
+      try {
+        const t = await trialFixture(true, env.address);
+        connection = sdk.Connection.lazy(trialOptions(t).connection);
+        const sender = t.reopen(
+          new sdk.Client({ connection, identity: t.taskQueue, namespace: 'default' }),
+        );
+        await sender.send(t.nonce);
+        const { receipt, runId } = await sender.record(t.nonce);
+        key = [t.f.workspace, t.a.projectId, t.a.taskId, receipt!];
+        await capturePreparedRun(...key);
+        expect(readPreparedRetention(...key, Date.now())).toMatchObject({
+          status: 'started',
+          minimumWindow: null,
+        });
+        t.open().accept(t.f.agree(t.revoke, 'withdraw'));
+        await env.client.workflow
+          .getHandle(t.base.scope.target.workflowId, runId)
+          .terminate('isolated test');
+        const foreign = await env.client.workflow.start('Unrelated', {
+          workflowId: t.base.scope.target.workflowId,
+          taskQueue: t.taskQueue,
+          workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE,
+        });
+        expect(foreign.firstExecutionRunId).not.toBe(runId);
+        await capturePreparedRun(...key);
+        await capturePreparedRun(...key);
+        console.info(
+          JSON.stringify({ receipt, runId, retention: readPreparedRetention(...key, Date.now()) }),
+        );
+      } finally {
+        try {
+          await connection?.close();
+        } finally {
+          await env.teardown();
+        }
+      }
+      const reopened = execFileSync(
+        process.execPath,
+        [
+          '--permission',
+          '--allow-fs-read=*',
+          '--allow-child-process',
+          '--input-type=module',
+          '-e',
+          `
+        import {registerHooks} from 'node:module';
+        registerHooks({resolve(id,context,next){return next(id.startsWith('.')&&id.endsWith('.js')&&!context.parentURL.includes('node_modules')?id.slice(0,-3)+'.ts':id,context);}});
+        const {readPreparedRetention}=await import('./src/client/preparedRunEvidence.ts');
+        console.log(JSON.stringify(readPreparedRetention(...process.argv.slice(1),Date.now())));
+      `,
+          ...key,
+        ],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      expect(JSON.parse(reopened)).toMatchObject({
+        status: 'ended',
+        end: { status: 'TERMINATED' },
+        retain: true,
+      });
+    });
+
     it('rejects channel-level handlers before deciding and never uses a disguised service channel', async () => {
       const sdk = await vi.importActual<typeof temporalClient>('@temporalio/client');
       const env = await trialServer();

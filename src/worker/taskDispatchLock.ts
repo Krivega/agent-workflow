@@ -2,7 +2,7 @@ import { lstatSync, mkdirSync, rmdirSync } from 'node:fs';
 import { join } from 'node:path';
 export { hostPreparationDirectory } from '../adapters/project/taskBackend.js';
 export function hasHostPreparation(directory: string) {
-  return ['', '.head', '.head.next', '.time', '.stop', '.withdrawal', '.report'].some(
+  return ['', '.head', '.head.next', '.time', '.stop', '.withdrawal', '.report', '.events'].some(
     (suffix) => lstatSync(directory + suffix, { throwIfNoEntry: false }) !== undefined,
   );
 }

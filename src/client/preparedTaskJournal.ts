@@ -58,6 +58,18 @@ export type StartReport = {
   messages: null | { publication: ArtifactRef; consent: ArtifactRef };
 };
 export type State = {
+  events?: {
+    version: 1;
+    receipt: string;
+    terms: { daysAfterClosure: number; terms: string };
+    start: ArtifactRef;
+    end: ArtifactRef | null;
+    closure: {
+      status: number;
+      historyLength: string;
+      closeTime: { seconds: string; nanos: number };
+    } | null;
+  };
   report?: StartReport;
   preparation?: Evidence;
   binding: Binding;
@@ -215,6 +227,18 @@ function inspectHistory(directory: string, durable: boolean) {
       const snapshot = object(JSON.parse(bytes.toString()) as unknown);
       requireContract(snapshot.previous === (names[index - 1] ?? null), unknown);
       const current = snapshot.state as State;
+      // Evidence may extend a recorded start exactly once. Keep Run recovery
+      // and withdrawal independent of missing or conflicting report material.
+      const prior = latest?.events;
+      if (
+        (current.events !== undefined &&
+          (recorded === undefined || current.events.receipt !== recorded)) ||
+        (prior !== undefined &&
+          (!same(prior.start, current.events?.start) ||
+            !same(prior.terms, current.events?.terms) ||
+            (prior.end !== null && !same(prior, current.events))))
+      )
+        reportConsistent = false;
       // Report loss must close new starts without hiding an earlier send or stop.
       // The only permitted change is pinning both messages at first reservation.
       if (
