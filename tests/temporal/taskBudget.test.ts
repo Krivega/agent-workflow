@@ -9,6 +9,8 @@ import {
   lstatSync,
 } from 'node:fs';
 import * as fs from 'node:fs';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { controlFixture } from './controlFixture.js';
@@ -816,4 +818,139 @@ describe('uncertain link and staging ownership', () => {
       if (mode === 'root') expect(readdirSync(f.directory)).toContain('lock');
     },
   );
+});
+
+describe('overlapping first limit publications', () => {
+  it.each(['file', 'directory'])('waits for the other opener at %s sync', async (boundary) => {
+    const f = controlFixture(),
+      directory = join(f.root, 'credits'),
+      release = join(f.root, 'release');
+    const script = `import fs from 'node:fs';
+      import {syncBuiltinESMExports} from 'node:module';
+      const [source,root,boundary,release]=process.argv.slice(1);
+      const sync=fs.fsyncSync;
+      fs.fsyncSync=fd=>{
+        if(fs.fstatSync(fd).isDirectory()===(boundary==='directory')){
+          fs.writeSync(1,'ready');
+          while(!fs.existsSync(release)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,1);
+        }
+        sync(fd);
+      };
+      syncBuiltinESMExports();
+      const {readerBudget}=await import(source);
+      readerBudget(root,1);`;
+    const child = spawn(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        '--input-type=module',
+        '-e',
+        script,
+        new URL('../../src/adapters/codex/readerBudget.ts', import.meta.url).href,
+        directory,
+        boundary,
+        release,
+      ],
+      { timeout: 4500 },
+    );
+    const done = once(child, 'exit');
+    try {
+      await Promise.race([
+        once(child.stdout, 'data'),
+        done.then(() => {
+          throw Error('opener exited before sync: ' + String(child.stderr.read()));
+        }),
+      ]);
+      const debit = readerBudget(directory, 1);
+      const read = fs.readdirSync;
+      let overlapped = false,
+        lockedReads = 0;
+      vi.spyOn(fs, 'readdirSync').mockImplementation(((path: string) => {
+        const names = read(path);
+        if (
+          path === directory &&
+          names.includes('lock') &&
+          ++lockedReads === 2 && // The first listing reads extensions, the second captures inventory.
+          names.some((name) => name.startsWith('.pending-')) &&
+          !overlapped
+        ) {
+          overlapped = true;
+          writeFileSync(release, '');
+        }
+        return names;
+      }) as typeof fs.readdirSync);
+      debit(files.digest('key'), files.digest('hash'));
+      expect(overlapped).toBe(true);
+      expect(await done).toEqual([0, null]);
+      expect(captureTaskBudget(directory, f.store, null).used).toBe(1);
+    } finally {
+      writeFileSync(release, '');
+      await done;
+    }
+  });
+  it.each(['clean', 'rewound'])(
+    'rereads after late staging without replaying publication (%s)',
+    (mode) => {
+      const f = fixture(),
+        path = join(f.directory, '.pending-00000000-0000-4000-8000-000000000000'),
+        read = files.readPrivateFile,
+        publish = vi.spyOn(files, 'publishFile');
+      let staged = false;
+      vi.spyOn(files, 'readPrivateFile').mockImplementation((file) => {
+        const bytes = read(file);
+        if (!staged && file === join(f.directory, '1.credit')) {
+          staged = true;
+          writeFileSync(path, read(join(f.directory, 'limit')));
+        }
+        return bytes;
+      });
+      vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => {
+        unlinkSync(path);
+        if (mode === 'rewound') unlinkSync(join(f.directory, '1.credit'));
+        return 'timed-out';
+      });
+      const debit = () => f.charge(files.digest('new'), files.digest('request'));
+      if (mode === 'rewound') expect(debit).toThrow('task-budget-rewound');
+      else debit();
+      expect(staged).toBe(true);
+      expect(publish).toHaveBeenCalledTimes(1);
+    },
+  );
+  it('bounds pauses even with a frozen clock and retains a foreign lock', () => {
+    const f = fixture(),
+      path = join(f.directory, '.pending-00000000-0000-4000-8000-000000000000'),
+      lock = join(f.directory, 'lock');
+    writeFileSync(path, '');
+    vi.spyOn(performance, 'now').mockReturnValue(0);
+    const wait = vi.spyOn(Atomics, 'wait').mockReturnValue('timed-out');
+    expect(() => f.charge(...f.one)).toThrow('task-budget-inventory-unknown');
+    expect(wait).toHaveBeenCalledTimes(20);
+    wait.mockImplementationOnce(() => {
+      rmdirSync(lock);
+      mkdirSync(lock);
+      unlinkSync(path);
+      return 'timed-out';
+    });
+    expect(() => f.charge(...f.one)).toThrow('task-budget-lock-changed');
+    expect(lstatSync(lock).isDirectory()).toBe(true);
+  });
+  it('does not wait through unrelated inventory changes', () => {
+    const f = fixture();
+    writeFileSync(join(f.directory, '.pending-00000000-0000-4000-8000-000000000000'), '');
+    writeFileSync(join(f.directory, 'unknown'), '');
+    const wait = vi.spyOn(Atomics, 'wait');
+    expect(() => f.charge(...f.one)).toThrow('task-budget-inventory-unknown');
+    expect(wait).not.toHaveBeenCalled();
+  });
+  it('refuses a leftover pending file without deleting it or charging', () => {
+    const f = fixture(),
+      path = join(f.directory, '.pending-00000000-0000-4000-8000-000000000000');
+    writeFileSync(path, readFileSync(join(f.directory, 'limit')));
+    const before = snapshot(f.directory);
+    expect(() => f.charge(files.digest('new'), files.digest('request'))).toThrow(
+      'task-budget-inventory-unknown',
+    );
+    expect(snapshot(f.directory)).toEqual(before);
+  });
 });

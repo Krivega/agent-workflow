@@ -21,6 +21,7 @@ import { requireContract } from '../../contracts/project.js';
 import {
   creditName,
   ledgerImage,
+  PendingLimitPublication,
   verifyExtensions,
   type TaskBudgetRecord,
 } from './budgetLedger.js';
@@ -96,12 +97,30 @@ export function openReaderBudget(directory: string, limit: number) {
     );
     checkRoot();
     withBudgetLock(root, (check) => {
+      // Share a single short wait across all reads. Never replay publication.
+      const deadline = performance.now() + 200;
+      let pauses = 0;
       function inspect(temporary?: string) {
-        const image = ledgerImage(root, null, 'locked', { extension: extension?.bytes, temporary });
-        verifyExtensions(image);
-        observe(image.record);
-        check();
-        return image.record.credits;
+        for (;;) {
+          try {
+            const image = ledgerImage(root, null, 'locked', {
+              extension: extension?.bytes,
+              temporary,
+            });
+            verifyExtensions(image);
+            observe(image.record);
+            check();
+            return image.record.credits;
+          } catch (error) {
+            const remaining = deadline - performance.now();
+            if (!(error instanceof PendingLimitPublication) || remaining <= 0 || pauses === 20)
+              throw error;
+            checkRoot();
+            check();
+            pauses++;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(10, remaining));
+          }
+        }
       }
       const credits = inspect();
       const previous = credits.find((credit) => credit.key === key);

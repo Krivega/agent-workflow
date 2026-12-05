@@ -21,6 +21,11 @@ export function retainedPrefix(store: ReturnType<typeof artifactStore>, ref: Art
 }
 
 export class TaskBudgetBusy extends Error {}
+export class PendingLimitPublication extends Error {}
+
+// A concurrent opener may still be publishing limit without the debit lock.
+// The name permits only a fresh read. No snapshot may include this file.
+const pending = /^\.pending-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
 
 export const creditName = /^(?:0|[1-9][0-9]*)\.credit$/u;
 
@@ -66,6 +71,7 @@ export function ledgerImage(
     credits = [];
   if (mode === 'running' && names.includes('lock'))
     throw new TaskBudgetBusy('task-budget-operation-pending');
+  let publishingLimit = false;
   for (const name of names) {
     if (
       name === 'limit' ||
@@ -74,6 +80,10 @@ export function ledgerImage(
       (locked && name === 'lock')
     )
       continue;
+    if (debit && !extension && pending.test(name)) {
+      publishingLimit = true;
+      continue;
+    }
     requireContract(creditName.test(name), 'task-budget-inventory-unknown');
     const bytes = readPrivateFile(join(directory, name)),
       value = object(JSON.parse(bytes.toString()));
@@ -92,6 +102,7 @@ export function ledgerImage(
       ref: { sha256: digest(bytes), bytes: bytes.length },
     });
   }
+  if (publishingLimit) throw new PendingLimitPublication('task-budget-inventory-unknown');
   credits.sort((a, b) => a.index - b.index);
   requireContract(
     credits.length <= effective &&
@@ -127,6 +138,15 @@ export function ledgerImage(
     throw new Busy('task-budget-inventory-changed');
   const endNames = readdirSync(directory).sort();
   if (!same(endNames, names)) {
+    if (
+      debit &&
+      !extension &&
+      same(
+        names,
+        endNames.filter((name) => !pending.test(name) || join(directory, name) === debit.temporary),
+      )
+    )
+      throw new PendingLimitPublication('task-budget-inventory-changed');
     if (mode === 'running' && possibleCharge(names, endNames))
       throw new TaskBudgetBusy('task-budget-inventory-changed');
     throw new Error('task-budget-inventory-changed');
