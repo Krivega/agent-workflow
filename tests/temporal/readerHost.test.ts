@@ -1,6 +1,10 @@
 import { parsePreparedTaskRegistration } from '../../src/client/preparedTaskRegistration.js';
 import { Connection } from '@temporalio/client';
 import {
+  dispatchInstanceStore,
+  initializeDispatchInstanceStore,
+} from '../../src/worker/dispatchInstanceStore.js';
+import {
   pinDispatchInstance,
   checkDispatchInstance,
   parseDispatchObservation,
@@ -28,6 +32,10 @@ import { join } from 'node:path';
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
+  chmodSync,
+  linkSync,
+  symlinkSync,
   renameSync,
   rmdirSync,
   readFileSync,
@@ -1931,6 +1939,7 @@ describe('dispatch instance pin', () => {
       entry,
       currentConfiguration,
       line,
+      deadline,
       receipt: (generation: number) => join(directory, 'dispatch-pin-' + generation),
       as: (name: string) => {
         actor = name;
@@ -1983,6 +1992,303 @@ describe('dispatch instance pin', () => {
     });
     expect(f.connection.close).toHaveBeenCalledTimes(3);
     await expect(f.pin()).rejects.toThrow();
+  });
+
+  function durableFixture() {
+    const f = fixture();
+    const options = {
+      directory: f.host.directory,
+      store: join(f.host.directory, '..', 'store'),
+      witness: join(f.host.directory, '..', 'witness'),
+      authority: f.host.current,
+      authenticatedActor: f.host.authenticatedActor,
+    };
+    const genesis = initializeDispatchInstanceStore(options);
+    const reopen = () => dispatchInstanceStore({ ...options, genesis });
+    const host = reopen();
+    const check = () => checkDispatchInstance(reopen(), f.deadline());
+    const pin = () => reopen().pin(f.deadline());
+    return { ...f, options, genesis, reopen, host, check, pin };
+  }
+
+  it('reopens a durable pin, closes it before replacement and binds each new generation', async () => {
+    const f = durableFixture();
+    expect(f.host.head()).toBe(f.genesis);
+    await expect(f.check()).rejects.toThrow();
+    f.as('operator');
+    const selected = f.host.select(f.genesis);
+    expect(f.reopen().select(f.genesis)).toBe(selected);
+    await expect(f.check()).rejects.toThrow();
+    const pinned = await advance(f.pin());
+    expect(f.reopen().current()).toMatchObject({
+      receiptSha256: pinned.receiptSha256,
+      generation: 1,
+    });
+    expect((await advance(f.pin())).receiptSha256).toBe(pinned.receiptSha256);
+    const verify = await advance(f.check());
+    expect(verify(f.host.directory, f.entry)).toMatchObject({
+      receiptSha256: pinned.receiptSha256,
+    });
+    const stale = await advance(f.check());
+    const first = f.host.head();
+    expect(() => f.host.select(first)).toThrow();
+    const closed = f.host.invalidate(first);
+    expect(f.reopen().invalidate(first)).toBe(closed);
+    expect(() => stale(f.host.directory, f.entry)).toThrow();
+    await expect(f.check()).rejects.toThrow();
+    f.current.protection = 'second';
+    f.host.select(closed);
+    expect(f.host.current()).toMatchObject({
+      generation: 2,
+      previous: pinned.receiptSha256,
+      receiptSha256: null,
+    });
+    expect((await advance(f.pin())).generation).toBe(2);
+    expect(() => f.host.invalidate(first)).toThrow();
+    f.current.operators = [];
+    await expect(f.check()).rejects.toThrow();
+    expect(() => f.host.invalidate(f.host.head())).toThrow();
+    f.as('owner');
+    const next = f.host.invalidate(f.host.head());
+    f.current.protection = 'held';
+    expect(() => f.host.select(next)).toThrow();
+  });
+
+  it('requires separate private roots, explicit enrollment and a retained genesis', () => {
+    const f = durableFixture();
+    expect(() => initializeDispatchInstanceStore(f.options)).toThrow();
+    expect(() => dispatchInstanceStore({ ...f.options, genesis: '0'.repeat(64) }).head()).toThrow();
+    for (const path of [f.options.store, f.options.witness]) {
+      for (const name of readdirSync(path)) unlinkSync(join(path, name));
+    }
+    expect(() => f.reopen().head()).toThrow();
+    expect(() => initializeDispatchInstanceStore(f.options)).toThrow();
+    const store = f.options.store + '2';
+    const witness = f.options.witness + '2';
+    f.as('operator');
+    expect(() => initializeDispatchInstanceStore({ ...f.options, store, witness })).toThrow();
+    f.as('owner');
+    for (const nested of [store, join(f.options.directory, 'nested'), join(store, 'nested')])
+      expect(() =>
+        initializeDispatchInstanceStore({ ...f.options, store, witness: nested }),
+      ).toThrow();
+    expect(existsSync(store)).toBe(false);
+    symlinkSync(f.options.directory, store);
+    expect(() =>
+      initializeDispatchInstanceStore({
+        ...f.options,
+        directory: store,
+        store: store + '3',
+        witness,
+      }),
+    ).toThrow();
+  });
+
+  it('rejects tampering, links, rollback of either record and replacement of a root', () => {
+    const f = durableFixture();
+    f.host.select(f.genesis);
+    const [first, last] = readdirSync(f.options.store).sort();
+    const path = join(f.options.store, first!);
+    const bytes = readFileSync(path);
+    writeFileSync(path, '{}');
+    expect(() => f.host.current()).toThrow();
+    writeFileSync(path, bytes);
+    chmodSync(path, 0o644);
+    expect(() => f.host.current()).toThrow();
+    chmodSync(path, 0o600);
+    linkSync(path, path + '.link');
+    renameSync(path + '.link', f.options.store + '-link');
+    expect(() => f.host.current()).toThrow();
+    unlinkSync(f.options.store + '-link');
+    for (const root of [f.options.store, f.options.witness]) {
+      const tail = join(root, last!);
+      renameSync(tail, root + '-tail');
+      expect(() => f.host.current()).toThrow();
+      renameSync(root + '-tail', tail);
+    }
+    renameSync(f.options.store, f.options.store + '-old');
+    mkdirSync(f.options.store, { mode: 0o700 });
+    for (const name of readdirSync(f.options.witness))
+      writeFileSync(join(f.options.store, name), readFileSync(join(f.options.witness, name)), {
+        mode: 0o600,
+      });
+    expect(() => f.host.current()).toThrow();
+  });
+
+  it('serializes replacement with admission and rejects reuse of a closed protection period', async () => {
+    const f = durableFixture();
+    f.as('registrar');
+    expect(() => f.host.select(f.genesis)).toThrow();
+    f.as('owner');
+    const publish = files.publishFile;
+    vi.spyOn(files, 'publishFile').mockImplementationOnce((...args) => {
+      expect(() => f.reopen().select(f.genesis)).toThrow();
+      publish(...args);
+    });
+    const selected = f.host.select(f.genesis);
+    const pending = expect(f.pin()).rejects.toThrow();
+    const closed = f.host.invalidate(selected);
+    expect(() => f.host.select(closed)).toThrow();
+    f.current.protection = 'again';
+    f.host.select(closed);
+    await advance(pending);
+    expect(existsSync(f.receipt(1))).toBe(false);
+    await advance(f.pin());
+  });
+
+  it('retires a local receipt stranded by loss of delegation without ever confirming it', async () => {
+    const f = durableFixture();
+    f.as('operator');
+    const selected = f.host.select(f.genesis);
+    const publish = files.publishFile;
+    vi.spyOn(files, 'publishFile').mockImplementationOnce((...args) => {
+      publish(...args);
+      f.current.operators = [];
+    });
+    await advance(expect(f.pin()).rejects.toThrow());
+    const orphan = files.digest(readFileSync(f.receipt(1)));
+    f.as('owner');
+    await expect(f.check()).rejects.toThrow();
+    expect(() => f.host.invalidate(selected)).toThrow();
+    expect(() => f.host.invalidate(selected, 'a'.repeat(64))).toThrow();
+    f.current.protection = 'replacement';
+    const closed = f.host.invalidate(selected, orphan);
+    f.host.select(closed);
+    expect(f.host.current()).toMatchObject({
+      generation: 2,
+      previous: orphan,
+      receiptSha256: null,
+    });
+    await advance(f.pin());
+    expect(() => f.host.invalidate(f.host.head(), orphan)).toThrow();
+  });
+
+  it('repairs only the independently identified final mirror write and keeps revocation effective', async () => {
+    const f = durableFixture();
+    f.as('operator');
+    f.host.select(f.genesis);
+    const publish = files.publishFile;
+    vi.spyOn(files, 'publishFile').mockImplementation((...args) => {
+      if (args[0].startsWith(f.options.store + '/')) throw Error('mirror unavailable');
+      publish(...args);
+    });
+    await advance(expect(f.pin()).rejects.toThrow('mirror unavailable'));
+    vi.mocked(files.publishFile).mockRestore();
+    const tail = readdirSync(f.options.witness).sort().at(-1)!;
+    const expected = files.digest(readFileSync(join(f.options.witness, tail)));
+    await expect(f.check()).rejects.toThrow();
+    expect(() => f.host.repair(expected)).toThrow();
+    f.as('owner');
+    expect(() => f.host.repair(f.genesis)).toThrow();
+    f.current.operators = [];
+    f.current.protection = 'later';
+    expect(f.reopen().repair(expected)).toBe(expected);
+    expect(f.reopen().repair(expected)).toBe(expected);
+    await expect(f.check()).rejects.toThrow();
+    const closed = f.host.invalidate(expected);
+    f.host.select(closed);
+    await advance(f.pin());
+  });
+
+  it('reestablishes durability after a lost reply, including the final directory sync', async () => {
+    const f = durableFixture();
+    const sync = files.syncDirectory;
+    let fail = false;
+    const spy = vi.spyOn(files, 'syncDirectory').mockImplementation((root) => {
+      if (fail && root === f.options.store) throw Error('sync failed');
+      sync(root);
+    });
+    const publish = files.publishFile;
+    vi.spyOn(files, 'publishFile').mockImplementation((...args) => {
+      publish(...args);
+      if (args[0].startsWith(f.options.store + '/')) fail = true;
+    });
+    expect(() => f.host.select(f.genesis)).toThrow('sync failed');
+    expect(() => f.host.select(f.genesis)).toThrow('sync failed');
+    fail = false;
+    expect(f.host.select(f.genesis)).toBe(f.host.head());
+    await advance(expect(f.pin()).rejects.toThrow('sync failed'));
+    await expect(f.check()).rejects.toThrow('sync failed');
+    await expect(f.pin()).rejects.toThrow('sync failed');
+    fail = false;
+    spy.mockClear();
+    await advance(f.pin());
+    expect(spy).toHaveBeenCalledWith(f.options.witness);
+    expect(spy).toHaveBeenCalledWith(f.options.store);
+    await advance(f.check());
+  });
+
+  it('refuses extra records, missing predecessors, a divergent mirror and changed authority during publication', () => {
+    const f = durableFixture();
+    const publish = files.publishFile;
+    vi.spyOn(files, 'publishFile').mockImplementationOnce((...args) => {
+      publish(...args);
+      f.current.policyOwner = 'other';
+    });
+    expect(() => f.host.select(f.genesis)).toThrow();
+    f.current.policyOwner = 'owner';
+    const [first, last] = readdirSync(f.options.witness).sort();
+    const digest = files.digest(readFileSync(join(f.options.witness, last!)));
+    f.host.repair(digest);
+    writeFileSync(join(f.options.store, 'extra'), '');
+    expect(() => f.host.current()).toThrow();
+    unlinkSync(join(f.options.store, 'extra'));
+    writeFileSync(join(f.options.store, last!), 'wrong');
+    expect(() => f.host.repair(digest)).toThrow();
+    unlinkSync(join(f.options.store, last!));
+    unlinkSync(join(f.options.store, first!));
+    expect(() => f.host.repair(digest)).toThrow();
+    unlinkSync(join(f.options.witness, first!));
+    expect(() => f.host.repair(digest)).toThrow();
+  });
+
+  it('keeps the enrolled paths fixed across trusted callbacks', () => {
+    const f = durableFixture();
+    const other = files.privateDirectory(f.options.store + '-other');
+    const options = {
+      ...f.options,
+      genesis: f.genesis,
+      authority() {
+        this.store = other;
+        return f.current;
+      },
+    };
+    const host = dispatchInstanceStore(options);
+    const selected = host.select(f.genesis);
+    expect(host.head()).toBe(selected);
+    expect(readdirSync(other)).toEqual([]);
+  });
+
+  it('rejects a concurrent change of names before returning the observed head', () => {
+    const f = durableFixture();
+    const sync = files.syncDirectory;
+    vi.spyOn(files, 'syncDirectory').mockImplementationOnce((root) => {
+      sync(root);
+      writeFileSync(join(f.options.witness, 'foreign'), '');
+    });
+    expect(() => f.host.head()).toThrow();
+  });
+
+  it('recovers a lost invalidation reply and never restores the old permission from the mirror', async () => {
+    const f = durableFixture();
+    f.host.select(f.genesis);
+    await advance(f.pin());
+    const before = f.host.head();
+    const publish = files.publishFile;
+    vi.spyOn(files, 'publishFile').mockImplementation((...args) => {
+      publish(...args);
+      if (args[0].startsWith(f.options.store + '/')) throw Error('lost reply');
+    });
+    expect(() => f.host.invalidate(before)).toThrow('lost reply');
+    vi.mocked(files.publishFile).mockRestore();
+    const closed = f.reopen().invalidate(before);
+    expect(() => f.host.repair(before)).toThrow();
+    expect(f.host.repair(closed)).toBe(closed);
+    await expect(f.check()).rejects.toThrow();
+    const last = readdirSync(f.options.witness).sort().at(-1)!;
+    unlinkSync(join(f.options.witness, last));
+    expect(() => f.host.repair(before)).toThrow();
+    await expect(f.check()).rejects.toThrow();
   });
 
   it('requires the explicitly assigned operator through publication and later use', async () => {

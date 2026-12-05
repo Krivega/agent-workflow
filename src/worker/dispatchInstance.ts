@@ -145,13 +145,13 @@ function inventory({ hostId, entries }: DispatchInstanceState) {
   };
 }
 
-function directoryId(path: string) {
+export function directoryId(path: string) {
   const stat = lstatSync(path, { bigint: true });
   requireContract(realpathSync(path) === path && stat.isDirectory(), conflict);
   return [String(stat.dev), String(stat.ino)];
 }
 
-function privateStat(path: string) {
+export function privateStat(path: string) {
   const stat = lstatSync(path, { bigint: true });
   requireContract(
     Number(stat.uid) === process.geteuid?.() && (stat.mode & 0o077n) === 0n,
@@ -166,7 +166,7 @@ function stamp(path: string) {
   return [String(stat.dev), String(stat.ino), String(stat.ctimeNs)];
 }
 
-function read(path: string) {
+export function readDispatchFile(path: string) {
   const before = stamp(path);
   const bytes = readPrivateFile(path);
   requireContract(same(stamp(path), before), conflict);
@@ -187,14 +187,14 @@ function history(directory: string, state: DispatchInstanceState) {
   for (let i = 1; i < generation; i++) {
     const name = prefix + i;
     requireContract(names.delete(name), conflict);
-    const { bytes } = read(join(directory, name));
+    const { bytes } = readDispatchFile(join(directory, name));
     requireContract(object(JSON.parse(bytes.toString()) as unknown).previous === prior, conflict);
     prior = digest(bytes);
   }
   requireContract(prior === previous, conflict);
   const name = prefix + generation;
   const path = join(directory, name);
-  const saved = names.delete(name) ? read(path).bytes : undefined;
+  const saved = names.delete(name) ? readDispatchFile(path).bytes : undefined;
   requireContract(
     names.size === 0 && (receiptSha256 === null || (saved && digest(saved) === receiptSha256)),
     conflict,
@@ -223,7 +223,7 @@ function snapshot(host: Host, publisher?: Publisher) {
     actor === policyOwner || (Array.isArray(operators) && operators.includes(actor)),
     'dispatch-instance-denied',
   );
-  const observation = read(join(directory, 'dispatch-instance.json'));
+  const observation = readDispatchFile(join(directory, 'dispatch-instance.json'));
   const { configuration, owner } = parseDispatchObservation(
     observation.bytes,
     observationSha256,
