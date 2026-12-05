@@ -182,12 +182,18 @@ export function hostStartAdmission(settings: {
     return preparation === undefined ? locked(run) : assigning(run);
   }
   const ownerOf = (evidence: Evidence) => preparedOwner(directory, evidence);
-  function checkOwner(names: string[], state: State) {
+  function checkOwner({ names, state, enrollment }: ReturnType<typeof journal.read>) {
     const evidence = state.preparation;
     if (hasPreparedOwner(evidence)) {
       const home = taskBackendHome(binding.workspace);
-      requireContract(home === evidence.policy.policy.home, unknown);
-      checkPreparedTask(home, ownerOf(evidence), names);
+      const owner = ownerOf(evidence);
+      requireContract(
+        home === evidence.policy.policy.home &&
+          home === enrollment!.policy.policy.home &&
+          same(owner, ownerOf(enrollment!)),
+        unknown,
+      );
+      checkPreparedTask(home, owner, names);
     } else if (evidence === undefined) {
       requireUnpreparedTask(taskBackendHome(binding.workspace), target.projectId, target.taskId);
     }
@@ -216,7 +222,13 @@ export function hostStartAdmission(settings: {
           try {
             pin();
           } catch {
-            independentTaskHold(evidence.policy.policy.home, ownerOf(evidence), name, null, true);
+            independentTaskHold(
+              evidence.policy.policy.home,
+              ownerOf(evidence),
+              [...names, name],
+              null,
+              true,
+            );
           }
         }
       },
@@ -243,7 +255,7 @@ export function hostStartAdmission(settings: {
     requireContract(same(state.binding, binding) && state.transcript === transcript, conflict);
     if (!accepting && state.receipt === null) {
       requireContract(entry.consistent, unknown);
-      checkOwner(entry.names, state);
+      checkOwner(entry);
     }
     return entry;
   }
@@ -252,23 +264,30 @@ export function hostStartAdmission(settings: {
   function uncertain(entry: ReturnType<typeof load>) {
     if (entry.detached || !entry.consistent) return true;
     try {
-      checkOwner(entry.names, entry.state);
+      checkOwner(entry);
       return false;
     } catch {
       return true;
     }
   }
+  function hold(entry: ReturnType<typeof load>, detached: string | null, repair: boolean) {
+    const evidence = entry.enrollment;
+    if (!hasPreparedOwner(evidence)) return entry.consistent ? null : false;
+    try {
+      return independentTaskHold(
+        evidence.policy.policy.home,
+        ownerOf(evidence),
+        entry.names,
+        detached,
+        repair,
+      );
+    } catch {
+      // A malformed enrollment must not suppress the durable local warning.
+      return false;
+    }
+  }
   function reported(entry: ReturnType<typeof load>, repair: boolean) {
-    const evidence = entry.state.preparation;
-    const independentHold = hasPreparedOwner(evidence)
-      ? independentTaskHold(
-          evidence.policy.policy.home,
-          ownerOf(evidence),
-          entry.names.at(-1)!,
-          entry.detached,
-          repair,
-        )
-      : null;
+    const independentHold = hold(entry, entry.detached, repair);
     const disputed = independentHold === false || uncertain(entry);
     const { state } = entry;
     const receipt = state.receipt!;
@@ -692,20 +711,13 @@ export function hostStartAdmission(settings: {
           startNonce: state.reservation?.startNonce ?? null,
           mayHaveSent: state.mayHaveSent,
         };
-        const evidence = state.preparation;
-        if (hasPreparedOwner(evidence) && uncertain(entry)) {
+        if (!entry.consistent || (hasPreparedOwner(entry.enrollment) && uncertain(entry))) {
           // Do not fork the owner's chain from a possibly rolled-back head.
           // This independent receipt can only prohibit. Keep the original
           // measurement bound to it even if a later restore recovers a nonce.
           const detached = { ...receipt, mayHaveSent: state.mayHaveSent || null };
           const hash = journal.prohibit(names.at(-1)!, detached);
-          independentTaskHold(
-            evidence.policy.policy.home,
-            ownerOf(evidence),
-            names.at(-1)!,
-            hash,
-            true,
-          );
+          hold(entry, hash, true);
         } else append(names, { ...state, receipt }, 'stop');
         const accepted = load(true);
         const stored = accepted.state.receipt!;

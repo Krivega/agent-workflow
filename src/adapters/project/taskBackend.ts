@@ -807,7 +807,10 @@ export function pinPreparedTask(
 
 function exactSnapshot(path: string, owner: PreparedOwner, head: string) {
   try {
-    return readPrivateFile(path).equals(Buffer.from(JSON.stringify({ owner, head })));
+    return (
+      lstatSync(path).nlink === 1 &&
+      readPrivateFile(path).equals(Buffer.from(JSON.stringify({ owner, head })))
+    );
   } catch {
     // Even an unreadable snapshot must not prevent a separate prohibition.
     return false;
@@ -819,10 +822,11 @@ function exactSnapshot(path: string, owner: PreparedOwner, head: string) {
 export function independentTaskHold(
   home: string,
   owner: PreparedOwner,
-  head: string,
+  heads: readonly string[],
   detachedHash: string | null,
   repair: boolean,
 ) {
+  const head = heads.at(-1)!;
   const hash = detachedHash ?? digest(head);
   let confirmed = false;
   for (const directory of preparedDirectories(
@@ -837,8 +841,15 @@ export function independentTaskHold(
       const marker = join(directory, 'withdrawal-' + hash);
       const pinned = detachedHash === null && exactSnapshot(snapshot, owner, head);
       if (!pinned) {
+        // A path from a damaged sender cannot authorize writing into a
+        // private directory. Require an independent pin for this owner and
+        // this chain at the destination, even when repairing a known stop.
+        if (!heads.some((name) => exactSnapshot(join(directory, name), owner, name))) continue;
         if (repair && !present(marker)) publishFile(marker, Buffer.from(hash));
-        requireContract(readPrivateFile(marker).toString() === hash, preparedUnknown);
+        requireContract(
+          lstatSync(marker).nlink === 1 && readPrivateFile(marker).toString() === hash,
+          preparedUnknown,
+        );
       }
       syncDirectory(directory);
       // A mark inside the sender rollback is still a prohibition, but cannot

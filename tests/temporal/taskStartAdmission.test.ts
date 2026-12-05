@@ -44,7 +44,7 @@ import {
 } from 'node:fs';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   RouteStep,
@@ -4343,6 +4343,142 @@ describe('host preparation', () => {
       });
     },
   );
+
+  function holdGroups(t: Awaited<ReturnType<typeof verifiedFixture>>) {
+    const project = '.prepared-' + t.a.projectId;
+    return [
+      join(t.f.home, 'backend-assignments', project),
+      join(dirname(t.a.registration.path), '.agent-workflow-preparations', project),
+    ];
+  }
+
+  it.each([
+    [4, 'obsolete'],
+    [4, 'missing'],
+    [4, 'redirect'],
+    [4, 'registration'],
+    [3, 'obsolete'],
+    [3, 'missing'],
+    [3, 'redirect'],
+  ] as const)(
+    'keeps the original withdrawal owner after sender-only damage (v%i %s)',
+    async (version, damage) => {
+      const t = await verifiedFixture(false);
+      const { revoke } =
+        version === 4
+          ? t.openVerified().registerVerifiedPreparation()
+          : t.open().registerPreparation();
+      await t.approve();
+      const nonce = version === 4 ? await t.reserve() : t.open().reserve();
+      const { names, state } = t.read();
+      const directory = historyDirectory(t.base.directory);
+      const backup = join(t.f.root, 'before-damage');
+      cpSync(t.base.directory, backup, { recursive: true });
+      const groups = holdGroups(t);
+      const foreign = join(t.f.root, 'foreign');
+      for (const group of groups)
+        cpSync(group, join(foreign, basename(dirname(group)), basename(group)), {
+          recursive: true,
+        });
+      if (damage === 'missing') delete state.preparation;
+      else if (damage === 'obsolete') state.preparation!.version = 2;
+      else {
+        if (damage === 'redirect') state.preparation!.policy.policy.home = foreign;
+        state.preparation!.policy.scope.binding.registration.path = join(foreign, 'other.json');
+      }
+      const { hostJournal } = await import('../../src/worker/hostStartAdmission.js');
+      hostJournal(directory).append(names, state, () => {}, false);
+      const request = t.f.agree(revoke, 'withdraw');
+      const { host, chat } = localChannel();
+      const [, reply] = await Promise.all([
+        t.open().receiveRevocation(host),
+        requestStartRevocation(chat, { action: 'deliver', revoke, source: request }, () => true),
+      ]);
+      expect(reply.state).toBe('accepted');
+      expect(t.open().status(null)).toMatchObject({
+        unknown: true,
+        hold: true,
+        receipt: { independentHold: true },
+      });
+      const hash = t.read().detached;
+      expect(hash).toBeTruthy();
+      for (const group of groups)
+        for (const key of readdirSync(group))
+          expect(readFileSync(join(group, key, 'withdrawal-' + hash), 'utf8')).toBe(hash);
+      expect(
+        readdirSync(foreign, { recursive: true, encoding: 'utf8' }).some((path) =>
+          path.includes('withdrawal-'),
+        ),
+      ).toBe(false);
+      // Restore only the sender files, preserving the directory identity bound
+      // into its Worker pin. Each surviving inventory must block the old nonce.
+      const saved = join(t.f.root, 'damaged');
+      mkdirSync(saved);
+      for (const file of readdirSync(t.base.directory))
+        renameSync(join(t.base.directory, file), join(saved, file));
+      for (const file of readdirSync(backup))
+        renameSync(join(backup, file), join(t.base.directory, file));
+      const send = vi.fn(() => undefined);
+      if (version === 4)
+        await expect(t.openVerified().sendVerified(nonce, t.deadline(), send)).rejects.toThrow(
+          'backend-prepared-unknown',
+        );
+      else expect(() => t.open().send(nonce, send)).toThrow('backend-prepared-unknown');
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['malformed', 'unsupported'])(
+    'keeps a local withdrawal with an unconfirmed enrollment (%s)',
+    async (damage) => {
+      const t = await verifiedFixture(false);
+      const { revoke } = t.openVerified().registerVerifiedPreparation();
+      const directory = historyDirectory(t.base.directory);
+      const { names, state } = t.read();
+      const first = structuredClone(state);
+      if (damage === 'malformed') Object.assign(first.preparation!, { policy: null });
+      else delete first.preparation;
+      renameSync(join(directory, names[0]!), join(t.f.root, 'original'));
+      const { hostJournal } = await import('../../src/worker/hostStartAdmission.js');
+      const journal = hostJournal(directory);
+      const head = journal.append([], first, () => {}, false);
+      if (damage === 'unsupported') journal.append([head], state, () => {}, false);
+      const request = t.f.agree(revoke, 'withdraw');
+      expect(t.open().accept(request)).toMatchObject({ independentHold: false });
+      expect(t.open().status(null).message).toContain(
+        'Независимая отметка запрета не подтверждена',
+      );
+      expect(t.read().detached).toBeTruthy();
+      for (const group of holdGroups(t))
+        for (const key of readdirSync(group)) expect(readdirSync(join(group, key))).toEqual(names);
+    },
+  );
+
+  it('reports an unconfirmed original withdrawal owner and repairs only a matching surviving key', async () => {
+    const t = await verifiedFixture(false);
+    const { revoke } = t.openVerified().registerVerifiedPreparation();
+    await t.approve();
+    await t.reserve();
+    const { names } = t.read();
+    const keys = holdGroups(t).flatMap((group) =>
+      readdirSync(group).map((key) => join(group, key)),
+    );
+    for (const key of keys)
+      for (const name of names) renameSync(join(key, name), join(key, name + '.lost'));
+    const first = names[0]!;
+    fs.linkSync(join(keys[0]!, first + '.lost'), join(keys[0]!, first));
+    writeFileSync(join(keys[1]!, first), 'foreign');
+    const request = t.f.agree(revoke, 'withdraw');
+    expect(t.open().accept(request)).toMatchObject({ independentHold: false });
+    expect(t.open().status(null).message).toContain('Независимая отметка запрета не подтверждена');
+    const marker = 'withdrawal-' + t.read().detached;
+    expect(keys.every((key) => !existsSync(join(key, marker)))).toBe(true);
+    const last = keys.at(-1)!;
+    const head = names.at(-1)!;
+    renameSync(join(last, head + '.lost'), join(last, head));
+    expect(t.open().accept(request)).toMatchObject({ independentHold: true });
+    expect(keys.filter((key) => existsSync(join(key, marker)))).toEqual([last]);
+  });
 
   it('rejects a verified Worker on the isolated trial queue through both send paths', async () => {
     const t = await verifiedFixture(false, trialQueue());

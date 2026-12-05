@@ -240,6 +240,7 @@ function inspectHistory(directory: string, durable: boolean) {
     );
     requireContract(names.length > 0 && names.at(-1) === readPrivateFile(head).toString(), unknown);
     let latest: State | undefined;
+    let enrollment: Evidence | undefined;
     let decision: string | undefined;
     let recorded: string | undefined;
     let stopped: string | undefined;
@@ -255,6 +256,9 @@ function inspectHistory(directory: string, durable: boolean) {
       const snapshot = object(JSON.parse(bytes.toString()) as unknown);
       requireContract(snapshot.previous === (names[index - 1] ?? null), unknown);
       const current = snapshot.state as State;
+      // A damaged tail may omit or redirect the owner. Withdrawal still
+      // needs the original destinations and their independent snapshot pins.
+      if (index === 0) enrollment = current.preparation;
       // A refresh may extend policy, but cannot opt an existing preparation
       // into or out of mandatory instance verification.
       if (
@@ -356,6 +360,7 @@ function inspectHistory(directory: string, durable: boolean) {
     requireContract(state.receipt !== null || !present(timing), unknown);
     return {
       names,
+      enrollment,
       state,
       detached,
       decision,
