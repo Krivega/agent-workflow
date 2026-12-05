@@ -2,15 +2,25 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmdirSync } from 'node:fs';
+import {
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmdirSync,
+} from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
+import { isDeepStrictEqual } from 'node:util';
 import { Context } from '@temporalio/activity';
 import { Client, Connection } from '@temporalio/client';
 import { NativeConnection, Runtime } from '@temporalio/worker';
 import { register } from 'tsx/esm/api';
+import { verifyTaskBudgetForNewRun } from '../../dist/worker/taskBudget.js';
+import { exactFields, identifier, object } from '../../dist/contracts/project.js';
 import { createReaderHost } from '../../dist/worker/readerHost.js';
 import { createFinalizationWorker } from '../../dist/worker/finalizationHost.js';
 import { parsePreparedTaskRegistration } from '../../dist/client/localTask.js';
@@ -57,6 +67,7 @@ const [action, root, ...extra] = process.argv.slice(2);
 assert(
   [
     '--check',
+    '--check-new-run-budget',
     '--check-writer',
     '--plist',
     '--run',
@@ -66,10 +77,93 @@ assert(
     '--restore-dispatch-policy',
     '--reopen-dispatch',
   ].includes(action) && !extra.length,
-  'Use --check|--check-writer|--plist|--run|--dispatch|--quiesce-dispatch|--upgrade-dispatch-policy|--restore-dispatch-policy|--reopen-dispatch HOST_DIRECTORY',
+  'Use --check|--check-new-run-budget|--check-writer|--plist|--run|--dispatch|--quiesce-dispatch|--upgrade-dispatch-policy|--restore-dispatch-policy|--reopen-dispatch HOST_DIRECTORY',
 );
+// The operator fences all writers. Recheck identities and bytes to reject observable changes.
+function stoppedBudgetInputs(root) {
+  const files = new Map();
+  const state = join(root, 'state');
+  const ledger = join(state, 'turn-credits');
+  function identity(path, directory) {
+    const stat = lstatSync(privatePath(path, directory), { bigint: true });
+    return [stat.dev, stat.ino, stat.ctimeNs];
+  }
+  function stopped() {
+    const directories = [root, state, ledger].map((path) => identity(path, true));
+    assert(
+      !readdirSync(state).some((name) =>
+        /^(?:host-owner$|host-recovery-lock$|host-successor-|\.pending-)/iu.test(name),
+      ),
+      'Host ownership or recovery unresolved',
+    );
+    return {
+      directories,
+      files: readdirSync(ledger)
+        .sort()
+        .map((name) => [name, identity(join(ledger, name), false)]),
+    };
+  }
+  const initial = stopped();
+  function snapshot(path) {
+    return { identity: identity(path, false), bytes: readFileSync(path) };
+  }
+  return {
+    json(path) {
+      assert(!files.has(path), 'Repeated host input path');
+      const input = snapshot(path);
+      files.set(path, input);
+      const source = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(input.bytes);
+      // JSON.parse collapses duplicate names. Count member separators outside strings.
+      let members = 0;
+      const value = JSON.parse(source, (key, item, context) => {
+        // Do not accept a fractional receipt rounded to the expected integer by JSON.parse.
+        if (
+          typeof item === 'number' &&
+          ['limit', 'used', 'bytes', 'maxTurnStarts', 'generation'].includes(key)
+        )
+          assert(
+            Number.isSafeInteger(item) && context.source === String(item),
+            'Expected exact decimal integer',
+          );
+        if (item && typeof item === 'object' && !Array.isArray(item))
+          members += Object.keys(item).length;
+        return item;
+      });
+      assert.equal(
+        source.replace(/"(?:[^"\\]|\\.)*"/gu, '').split(':').length - 1,
+        members,
+        'Duplicate host input field',
+      );
+      return value;
+    },
+    verify(registration, budget, maxTurnStarts) {
+      const store = artifactStore(privatePath(registration.artifactRoot, true), {
+        existingOnly: true,
+      });
+      const manifest = join(registration.artifactRoot, budget.manifest.sha256);
+      const original = identity(manifest, false);
+      const balance = verifyTaskBudgetForNewRun(ledger, store, budget, maxTurnStarts);
+      assert.deepEqual(identity(manifest, false), original, 'Budget manifest changed');
+      for (const [path, input] of files)
+        assert(isDeepStrictEqual(snapshot(path), input), 'Host input changed');
+      assert.deepEqual(stopped(), initial, 'Stopped host changed');
+      return balance;
+    },
+  };
+}
+
+const checkingBudget = action === '--check-new-run-budget';
+if (checkingBudget) {
+  // This single-action process must never print private JSON fragments or assertion operands.
+  process.once('uncaughtException', () => {
+    process.exitCode = 1;
+    console.error('new-run-budget-unverified');
+  });
+}
 privatePath(root, true);
-const config = json(join(root, 'worker.json'));
+const offline = checkingBudget ? stoppedBudgetInputs(root) : undefined;
+const settingsJson = offline?.json ?? json;
+const config = settingsJson(join(root, 'worker.json'));
 const { maxTurnStarts, codexBinary, codexHome, disabledServers } = config;
 const configuredProfile = readerExecution(config.profile).profile;
 assert(supportedTaskClient(configuredProfile.clientVersion));
@@ -83,7 +177,7 @@ assert(
 assert(config.projects.length > 0);
 const entries = config.projects.map(
   ({ file, threadId, retainedStartApproval, resumeGrant, resumeGrantHistory }) => {
-    const settings = json(file);
+    const settings = settingsJson(file);
     const { registration, ...route } = parsePreparedTaskRegistration(
       settings,
       realpathSync(settings.registration.workspaceRoot),
@@ -135,7 +229,7 @@ const entries = config.projects.map(
           maxTurnStarts,
         },
       };
-      if (action !== '--run') openTaskResumeAuthorities(grantOptions);
+      if (!offline && action !== '--run') openTaskResumeAuthorities(grantOptions);
     }
     return { route, threadId, registration, retainedStartApproval, grantOptions };
   },
@@ -149,7 +243,31 @@ for (const { route: projectRoute, registration } of entries) {
   assert(!projectIds.has(registration.project.projectId), 'Duplicate project ID');
   projectIds.add(registration.project.projectId);
 }
-if (action === '--plist') {
+if (offline) {
+  assert(config.resumeWritten === undefined, 'Resolve written task recovery first');
+  const request = object(offline.json(join(root, 'new-run-budget.json')));
+  exactFields(request, ['projectId', 'budget']);
+  const projectId = identifier(request.projectId);
+  const entry = entries.find(({ registration }) => registration.project.projectId === projectId);
+  assert(entry, 'Unknown budget project');
+  const { hostId, owner, generation } = entry.registration;
+  const manifest = controlRef(object(request.budget).manifest);
+  const balance = offline.verify(entry.registration, request.budget, maxTurnStarts);
+  const exhausted = balance.remaining === 0;
+  console.log(
+    JSON.stringify({
+      newRunBudget: exhausted ? 'exhausted' : 'compatible',
+      ...route,
+      projectId,
+      hostId,
+      owner,
+      generation,
+      manifest,
+      ...balance,
+    }),
+  );
+  process.exitCode = exhausted ? 2 : 0;
+} else if (action === '--plist') {
   const plist = {
     Label: 'com.krivega.agent-workflow.worker',
     ProgramArguments: [process.execPath, fileURLToPath(import.meta.url), '--run', root],

@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  chmodSync,
+  lstatSync,
+  renameSync,
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -19,7 +23,179 @@ import { checkPackageClosure } from './temporal/packageClosure.mjs';
 
 const repository = fileURLToPath(new URL('../', import.meta.url));
 
-function checkPackagedWorker(root, temporary, run) {
+async function checkNewRunBudget(root, temporary, worker, settings, config, save) {
+  const { captureTaskBudget, extendTaskBudget } = await import(
+    join(root, 'dist/worker/taskBudget.js')
+  );
+  const { artifactStore } = await import(join(root, 'dist/adapters/artifacts/files.js'));
+  const { readerBudget } = await import(join(root, 'dist/adapters/codex/readerBudget.js'));
+  const host = join(temporary, 'offline');
+  const state = join(host, 'state');
+  const ledger = join(state, 'turn-credits');
+  const artifactRoot = join(host, 'artifacts');
+  const file = join(host, 'registration.json');
+  const request = join(host, 'new-run-budget.json');
+  const workerFile = join(host, 'worker.json');
+  const { registration, address, namespace, taskQueue } = settings;
+  const {
+    hostId,
+    owner,
+    generation,
+    project: { projectId },
+  } = registration;
+  mkdirSync(host, { mode: 0o700 });
+  execFileSync('git', ['init', '-q', host]);
+  save(file, { ...settings, registration: { ...registration, artifactRoot, workspaceRoot: host } });
+  const absent = { sha256: 'a'.repeat(64), bytes: 1 };
+  const project = {
+    file,
+    threadId: 'issuer',
+    resumeGrant: absent,
+    retainedStartApproval: {
+      workflowId: 'aw/task/' + projectId + '/task',
+      runId: '00000000-0000-0000-0000-000000000001',
+      workspace: host,
+      principal: {
+        owner,
+        threadId: 'issuer',
+        turnId: 'turn',
+        proof: absent,
+        source: { locator: 'missing', hash: absent.sha256 },
+      },
+    },
+  };
+  const configured = { ...config, maxTurnStarts: 1, projects: [project], temporalTls: {} };
+  save(workerFile, configured);
+  function snapshot() {
+    return readdirSync(host, { recursive: true })
+      .sort()
+      .map((name) => {
+        const path = join(host, name);
+        const stat = lstatSync(path, { bigint: true });
+        return [name, stat.ino, stat.ctimeNs, stat.isFile() ? readFileSync(path) : null];
+      });
+  }
+  function check(status = 1, expected) {
+    const before = snapshot();
+    const result = spawnSync(process.execPath, [worker, '--check-new-run-budget', host], {
+      encoding: 'utf8',
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, status, result.stderr);
+    if (expected) assert.deepEqual(JSON.parse(result.stdout), expected);
+    else {
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr.trim(), 'new-run-budget-unverified');
+    }
+    assert.deepEqual(snapshot(), before);
+  }
+  save(request, { projectId, budget: { limit: 1, used: 0, manifest: absent } });
+  check();
+  const spend = readerBudget(ledger, 1);
+  check();
+  const store = artifactStore(artifactRoot);
+  check();
+  const budget = captureTaskBudget(ledger, store, null);
+  const input = { projectId, budget };
+  save(request, input);
+  const output = { address, namespace, taskQueue, projectId, hostId, owner, generation, ...budget };
+  check(0, { ...output, newRunBudget: 'compatible', remaining: 1 });
+  const other = join(host, 'other.json');
+  save(other, {
+    ...settings,
+    registration: {
+      ...registration,
+      workspaceRoot: host,
+      artifactRoot: join(host, 'missing'),
+      project: { ...registration.project, projectId: 'other' },
+    },
+  });
+  save(workerFile, { ...configured, projects: [{ file: other, threadId: 'other' }, project] });
+  check(0, { ...output, newRunBudget: 'compatible', remaining: 1 });
+  save(workerFile, configured);
+  // Change an already parsed input while the real verifier opens its manifest.
+  const hook = join(temporary, 'replace-input.cjs');
+  writeFileSync(
+    hook,
+    `
+    const fs = require('node:fs');
+    const open = fs.openSync;
+    fs.openSync = function(path, ...args) {
+      if (path === ${JSON.stringify(join(artifactRoot, budget.manifest.sha256))})
+        fs.writeFileSync(${JSON.stringify(workerFile)}, '{}');
+      return open.call(this, path, ...args);
+    };
+    require('node:module').syncBuiltinESMExports();
+  `,
+  );
+  const changed = spawnSync(
+    process.execPath,
+    ['--require', hook, worker, '--check-new-run-budget', host],
+    { encoding: 'utf8' },
+  );
+  assert.equal(changed.status, 1);
+  assert.equal(changed.stdout, '');
+  assert.equal(readFileSync(workerFile, 'utf8'), '{}');
+  assert.equal(changed.stderr.trim(), 'new-run-budget-unverified');
+  save(workerFile, configured);
+  writeFileSync(request, JSON.stringify(input).replace('"used":0', '"used":1,"used":0'));
+  check();
+  writeFileSync(request, JSON.stringify(input).replace('"limit":1', '"limit":1.00000000000000001'));
+  check();
+  for (const invalid of [
+    { ...input, projectId: 'missing' },
+    { ...input, directory: ledger },
+    { projectId, budget: { ...budget, used: 1 } },
+    { projectId, budget: { ...budget, manifest: { ...budget.manifest, bytes: 0 } } },
+  ]) {
+    save(request, invalid);
+    check();
+  }
+  save(request, input);
+  writeFileSync(request, '{private-secret');
+  check();
+  save(request, input);
+  chmodSync(request, 0o644);
+  check();
+  chmodSync(request, 0o600);
+  for (const change of [
+    { projects: [project, project] },
+    { maxTurnStarts: 2 },
+    { resumeWritten: {} },
+  ]) {
+    save(workerFile, { ...configured, ...change });
+    check();
+  }
+  save(workerFile, configured);
+  for (const marker of [
+    'host-owner',
+    'host-recovery-lock',
+    'host-successor-interrupted',
+    'turn-credits/lock',
+  ]) {
+    const path = join(state, marker);
+    symlinkSync('missing', path);
+    check();
+    rmSync(path);
+  }
+  renameSync(ledger, ledger + '-original');
+  cpSync(ledger + '-original', ledger, { recursive: true });
+  check();
+  rmSync(ledger, { recursive: true });
+  renameSync(ledger + '-original', ledger);
+  spend('b'.repeat(64), 'c'.repeat(64));
+  check();
+  const full = captureTaskBudget(ledger, store, budget.manifest);
+  save(request, { projectId, budget: full });
+  check(2, { ...output, ...full, newRunBudget: 'exhausted', remaining: 0 });
+  extendTaskBudget(ledger, store, full, 2, 'run');
+  const { limit, used, manifest } = captureTaskBudget(ledger, store, full.manifest);
+  save(workerFile, { ...configured, maxTurnStarts: 2 });
+  save(request, { projectId, budget: { limit, used, manifest } });
+  check();
+}
+
+async function checkPackagedWorker(root, temporary, run) {
   const worker = join(root, 'examples/temporal-host/worker.mjs');
   const route = { address: '127.0.0.1:7233', namespace: 'host-test', taskQueue: 'tasks' };
   const registration = {
@@ -53,6 +229,7 @@ function checkPackagedWorker(root, temporary, run) {
     queues: ['tasks', 'tasks.control'],
     projects: 1,
   });
+  await checkNewRunBudget(root, temporary, worker, registration, config, save);
   const writerAccount = join(temporary, 'writer-account.json');
   const inventory = join(temporary, 'writer-inventory.json');
   writeFileSync(
@@ -145,7 +322,7 @@ if (process.argv[2] === '--version') {
   assert.match(mismatch.stderr, /Project routes must match/u);
 }
 
-test('actual package keeps CLI, SDK and versioned instructions without development payloads', () => {
+test('actual package keeps CLI, SDK and versioned instructions without development payloads', async () => {
   const temporary = realpathSync(mkdtempSync(join(tmpdir(), 'aw-package-supply-')));
   const run = (file, args, cwd = temporary) =>
     execFileSync(file, args, {
@@ -242,7 +419,7 @@ test('actual package keeps CLI, SDK and versioned instructions without developme
     const cli = join(root, metadata.bin['agent-workflow']);
     assert.match(run(process.execPath, [cli, '--help'], root), /Использование: agent-workflow/u);
 
-    checkPackagedWorker(root, temporary, run);
+    await checkPackagedWorker(root, temporary, run);
 
     const setup = join(temporary, 'setup');
     mkdirSync(join(setup, 'node_modules/@krivega'), { recursive: true });
