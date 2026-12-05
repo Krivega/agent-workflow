@@ -44,7 +44,9 @@ import { auditorRuntime } from './auditorRuntime.mjs';
 import { auditParentProfile } from '../../dist/adapters/codex/nativeAudit.js';
 import { NativeWriterProcesses } from '../../dist/adapters/codex/writerProcesses.js';
 
-const [mode, model, grantFile] = process.argv.slice(2),
+const [mode, argument, grantFile] = process.argv.slice(2),
+  budgetLive = mode === '--budget-live',
+  model = budgetLive ? undefined : argument,
   finalization = [
     '--finalization',
     '--finalization-cancel-before',
@@ -73,6 +75,7 @@ const [mode, model, grantFile] = process.argv.slice(2),
     !initial &&
     (arbitration || mode === '--correction' || Boolean(mode?.startsWith('--correction-fault='))),
   substantial =
+    budgetLive ||
     continuation ||
     supervised ||
     initial ||
@@ -118,7 +121,8 @@ const [mode, model, grantFile] = process.argv.slice(2),
               ? mode.slice(8)
               : null;
 assert.ok(
-  mode === undefined ||
+  budgetLive ||
+    mode === undefined ||
     (native && model) ||
     initial ||
     continuation ||
@@ -151,7 +155,7 @@ assert.ok(
         'cancel-check',
       ].includes(fault)) ||
     ['baseline', 'acceptance', 'cancel-writer', 'cancel-check'].includes(fault),
-  'Pass no arguments, --fault=CASE, --native AUTHORIZED_MODEL or --mechanical [AUTHORIZED_MODEL]',
+  'Pass no arguments, --budget-live EXISTING_EVIDENCE_DIRECTORY, --fault=CASE, --native AUTHORIZED_MODEL or --mechanical [AUTHORIZED_MODEL]',
 );
 assert.ok(
   !finalization || !model,
@@ -165,29 +169,37 @@ assert.ok(
   !supervisedCancel || !native,
   'This cancellation fixture is SDK-only; native cancellation requires a separate bounded batch',
 );
+assert.ok(!process.argv.slice(3).includes('--budget-live'), 'Pass --budget-live as the only mode');
+if (budgetLive)
+  assert.ok(
+    process.argv.length === 4 && argument && !argument.startsWith('--'),
+    'Use --budget-live EXISTING_EVIDENCE_DIRECTORY',
+  );
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 mkdirSync(join(packageRoot, 'tmp/temporal-downloads'), { recursive: true });
 const evidence = realpathSync(
     mkdtempSync(
       join(
-        packageRoot,
-        continuation
-          ? 'tmp/temporal-continuation-'
-          : progressSupervised
-            ? 'tmp/temporal-progress-'
-            : supervised
-              ? 'tmp/temporal-supervised-'
-              : initial
-                ? 'tmp/temporal-initial-conflict-'
-                : arbitration
-                  ? 'tmp/temporal-arbitration-'
-                  : correction
-                    ? 'tmp/temporal-correction-'
-                    : substantial
-                      ? 'tmp/temporal-substantial-'
-                      : mechanical
-                        ? 'tmp/temporal-m1-'
-                        : 'tmp/temporal-b1-',
+        budgetLive ? resolve(argument) : packageRoot,
+        budgetLive
+          ? 'budget-live-'
+          : continuation
+            ? 'tmp/temporal-continuation-'
+            : progressSupervised
+              ? 'tmp/temporal-progress-'
+              : supervised
+                ? 'tmp/temporal-supervised-'
+                : initial
+                  ? 'tmp/temporal-initial-conflict-'
+                  : arbitration
+                    ? 'tmp/temporal-arbitration-'
+                    : correction
+                      ? 'tmp/temporal-correction-'
+                      : substantial
+                        ? 'tmp/temporal-substantial-'
+                        : mechanical
+                          ? 'tmp/temporal-m1-'
+                          : 'tmp/temporal-b1-',
       ),
     ),
   ),
@@ -233,7 +245,7 @@ function sourceInventory() {
 const before = supervised || continuation || finalization ? sourceInventory() : null;
 if (supervised || continuation || finalization) save('source-before.json', before);
 Runtime.install({ logger: { log() {}, trace() {}, debug() {}, info() {}, warn() {}, error() {} } });
-try {
+qualification: try {
   mkdirSync(join(workspace, 'tasks'));
   const contents = {
     'RULES.md':
@@ -1161,11 +1173,16 @@ request_permissions_tool = false
       ip: '127.0.0.1',
       ui: false,
       dbFilename: join(evidence, 'temporal.sqlite'),
-      executable: {
-        type: 'cached-download',
-        version: 'v1.9.1',
-        downloadDir: join(packageRoot, 'tmp/temporal-downloads'),
-      },
+      executable: budgetLive
+        ? {
+            type: 'existing-path',
+            path: join(packageRoot, 'tmp/temporal-downloads/temporal-v1.9.1'),
+          }
+        : {
+            type: 'cached-download',
+            version: 'v1.9.1',
+            downloadDir: join(packageRoot, 'tmp/temporal-downloads'),
+          },
     },
   });
   bindTaskBackendClient(environment.client, registration);
@@ -1271,6 +1288,34 @@ request_permissions_tool = false
         return auditPort.request(method, params);
       },
     };
+  }
+  if (budgetLive) {
+    assert.equal(native, false);
+    controlledStop = false;
+    const { exerciseBudget } = await import('./budgetLive.mjs');
+    const replayed = await exerciseBudget({
+      environment,
+      evidence,
+      save,
+      store,
+      profile,
+      starts: () => starts,
+      project: {
+        registration,
+        rpc: readerRpc,
+        authority: {
+          async verify() {
+            throw new Error('No human grant');
+          },
+        },
+        localTasks: { profile, createRuntime, disabledServers: disabled },
+      },
+      input: { ...input, schemaVersion: 11, continuation: { attempt: 0, previous: null } },
+    });
+    histories.push(...replayed);
+    assert.equal(writerRuntimes, 0);
+    controlledStop = true;
+    break qualification;
   }
   let continuationAuthority = null;
   const host = await createReaderHost(
@@ -2101,23 +2146,26 @@ request_permissions_tool = false
 save('report.json', {
   status: 'PASS',
   fault,
-  route: progressSupervised
-    ? 'progress-' + progressKind
-    : stageSupervised
-      ? 'supervised-writing'
-      : supervised
-        ? 'supervised-planning'
-        : initial
-          ? 'initial-conflict'
-          : arbitration
-            ? 'arbitration'
-            : correction
-              ? 'correction'
-              : substantial
-                ? 'substantial'
-                : mechanical
-                  ? 'M1'
-                  : 'B1',
+  ...(budgetLive ? { workflow: 'BudgetProbe' } : {}),
+  route: budgetLive
+    ? 'budget-live'
+    : progressSupervised
+      ? 'progress-' + progressKind
+      : stageSupervised
+        ? 'supervised-writing'
+        : supervised
+          ? 'supervised-planning'
+          : initial
+            ? 'initial-conflict'
+            : arbitration
+              ? 'arbitration'
+              : correction
+                ? 'correction'
+                : substantial
+                  ? 'substantial'
+                  : mechanical
+                    ? 'M1'
+                    : 'B1',
   nativeModelStarts: native ? starts + auditStarts : 0,
   ...(supervised ? { mainStarts: starts, auditStarts } : {}),
   simulatedStarts: native ? 0 : starts + auditStarts,
@@ -2128,6 +2176,7 @@ save('report.json', {
 console.log(
   JSON.stringify({
     status: 'PASS',
+    ...(budgetLive ? { route: 'budget-live', workflow: 'BudgetProbe' } : {}),
     evidence,
     nativeModelStarts: native ? starts + auditStarts : 0,
     ...(supervised ? { mainStarts: starts, auditStarts } : {}),
