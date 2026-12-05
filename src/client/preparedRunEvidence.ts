@@ -9,13 +9,20 @@ import type { ArtifactRef } from '../contracts/preparation.js';
 import { object, requireContract, text } from '../contracts/project.js';
 import { reportAvailability, reportAvailabilityWindow } from '../policy/reportAvailability.js';
 import {
+  type State,
   excludeLegacy,
   runEvidenceVersion,
   fixedAssignment,
   trialQueue,
   reservedDispatch,
 } from './preparedTaskJournal.js';
-import { checkReportParent, protectedPath, stamp, storedStartReport } from './storedStartReport.js';
+import {
+  inspectStartMaterials,
+  checkReportParent,
+  protectedPath,
+  stamp,
+  storedStartReport,
+} from './storedStartReport.js';
 
 const unknown = 'task-dispatch-events-unknown';
 const { HistoryEvent } = proto.temporal.api.history.v1;
@@ -71,6 +78,20 @@ function timestamp(value: Event['eventTime']) {
   return { seconds, nanos };
 }
 
+function checkJournalFiles(directory: string, names: string[]) {
+  protectedPath(directory, 'report');
+  for (const name of names) protectedPath(join(directory, name), 'file');
+  protectedPath(directory + '.head', 'file');
+}
+
+function confirmedTerms(summary: string) {
+  const content = object(JSON.parse(summary) as unknown);
+  return (
+    content.kind === 'host-start-preparation/2' &&
+    same(object(content.summary).reportAvailability, reportAvailability)
+  );
+}
+
 export function recordedRun(workspace: string, projectId: string, taskId: string, receipt: string) {
   const stored = storedStartReport(workspace, projectId, taskId);
   const { directory, entry, owner, report } = stored;
@@ -82,12 +103,7 @@ export function recordedRun(workspace: string, projectId: string, taskId: string
   // report texts. Surface that loss separately from execution provenance.
   let startReportAvailable = true;
   try {
-    const content = object(JSON.parse(report().summary) as unknown);
-    requireContract(
-      content.kind === 'host-start-preparation/2' &&
-        same(object(content.summary).reportAvailability, reportAvailability),
-      unknown,
-    );
+    startReportAvailable = confirmedTerms(report().summary);
   } catch {
     startReportAvailable = false;
   }
@@ -123,9 +139,7 @@ export function recordedRun(workspace: string, projectId: string, taskId: string
       ),
     unknown,
   );
-  protectedPath(directory, 'report');
-  for (const name of names) protectedPath(join(directory, name), 'file');
-  protectedPath(directory + '.head', 'file');
+  checkJournalFiles(directory, names);
   return {
     ...stored,
     startReportAvailable,
@@ -315,6 +329,19 @@ export async function observePreparedRun(client: Client, run: ReturnType<typeof 
   const handle = client.workflow.getHandle(workflowId, runId, { followRuns: false });
   const { events } = await handle.fetchHistory();
   const { raw } = await handle.describe();
+  const pair = await verifyLiveEvents(client, origin, events, raw);
+  checkRecordedEvents(run, pair);
+  return pair;
+}
+
+export async function verifyLiveEvents(
+  client: Client,
+  origin: Origin,
+  events: readonly Event[] | null | undefined,
+  raw: proto.temporal.api.workflowservice.v1.IDescribeWorkflowExecutionResponse,
+) {
+  const { assignment, runId } = origin;
+  const { workflowId } = assignment.options;
   requireUnresetDescription(raw);
   const info = raw.workflowExecutionInfo;
   requireContract(
@@ -343,7 +370,8 @@ export async function observePreparedRun(client: Client, run: ReturnType<typeof 
     unknown,
   );
   await excludeRelatedRuns(client, origin, info);
-  const pair = {
+  return {
+    status: end?.status ?? ('RUNNING' as const),
     start: encode(first),
     end: last === null ? null : encode(last),
     closure:
@@ -355,8 +383,6 @@ export async function observePreparedRun(client: Client, run: ReturnType<typeof 
             closeTime: timestamp(info.closeTime),
           },
   };
-  checkRecordedEvents(run, pair);
-  return pair;
 }
 
 export function readEvent(root: string, ref: ArtifactRef) {
@@ -370,24 +396,23 @@ export function readEvent(root: string, ref: ArtifactRef) {
   return event;
 }
 
+type LivePair = Awaited<ReturnType<typeof verifyLiveEvents>>;
+
 // A live observation may add the end but can never replace a pinned prefix.
 // Check again under the writer locks since another capture may have advanced.
-export function checkRecordedEvents(
-  run: ReturnType<typeof recordedRun>,
-  pair: {
-    start: Buffer;
-    end: Buffer | null;
-    closure: NonNullable<typeof run.entry.state.events>['closure'];
-  },
-) {
+export function checkRecordedEvents(run: ReturnType<typeof recordedRun>, pair: LivePair) {
   const prior = run.entry.state.events;
   if (prior === undefined) return;
   protectedPath(run.root, 'report');
   readEvent(run.root, prior.start);
   if (prior.end !== null) readEvent(run.root, prior.end);
+  requireContract(prior.version === runEvidenceVersion, unknown);
+  matchPinned(prior, pair);
+}
+
+function matchPinned(prior: NonNullable<State['events']>, pair: LivePair) {
   requireContract(
-    prior.version === runEvidenceVersion &&
-      same(prior.start, stamp(pair.start)) &&
+    same(prior.start, stamp(pair.start)) &&
       (prior.end === null
         ? prior.closure === null
         : pair.end !== null &&
@@ -421,6 +446,74 @@ export function retainedPair(run: ReturnType<typeof recordedRun>) {
   return verified;
 }
 
+function minimumWindow(time: { seconds: string; nanos: number }, nowMs: number) {
+  const earliest = Number(time.seconds) * 1000 + Math.ceil(time.nanos / 1e6);
+  return reportAvailabilityWindow(earliest, nowMs);
+}
+
+// The caller rechecks registration and both inventories after the live reads.
+// A missing local copy cannot excuse a mismatch with a journal commitment.
+export function ownerReport(
+  directory: string,
+  entry: ReturnType<typeof recordedRun>['entry'],
+  pair: LivePair,
+  nowMs: number,
+) {
+  checkJournalFiles(directory, entry.names);
+  const { state, eventsConsistent, reportConsistent } = entry;
+  requireContract(eventsConsistent, unknown);
+  const prior = state.events;
+  const issues = [
+    'Полный отчёт с приложением недоступен. Окончательное закрытие задачи не подтверждено.',
+  ];
+  const materials = inspectStartMaterials(directory, state);
+  if (!reportConsistent || !materials.complete)
+    issues.push('Материалы подготовки неполны или недоступны.');
+  let terms = materials.summary !== null && confirmedTerms(materials.summary);
+  if (prior === undefined) issues.push('Первичные события исполнения не закреплены.');
+  else {
+    requireContract(
+      (prior.version === 1 || prior.version === runEvidenceVersion) &&
+        same(prior.terms, reportAvailability),
+      unknown,
+    );
+    matchPinned(prior, pair);
+    requireContract(materials.summary === null || terms, unknown);
+    terms = true;
+    if (prior.version === 1)
+      issues.push(
+        'Запись версии 1 не подтверждает проверку Reset при закреплении. Сейчас проверена живая история.',
+      );
+    if (prior.end === null && pair.end !== null)
+      issues.push('Окончание исполнения ещё не закреплено.');
+    try {
+      const root = directory + '.events';
+      protectedPath(root, 'report');
+      readEvent(root, prior.start);
+      if (prior.end !== null) readEvent(root, prior.end);
+      requireContract(readdirSync(root).length === (prior.end === null ? 1 : 2), unknown);
+    } catch {
+      issues.push('Сохранённые события неполны или повреждены.');
+    }
+  }
+  if (!terms) issues.push('Согласованный срок выдачи не подтверждён.');
+  const executionEnd = pair.closure?.closeTime ?? null;
+  return {
+    complete: false,
+    issues,
+    executionEnd,
+    availability: terms
+      ? {
+          ...reportAvailability,
+          guarantee: reportAvailabilityWindow(null, nowMs),
+          explanation:
+            'Окончательное закрытие всей задачи не подтверждено. Обязательство остаётся открытым. Конец исполнения даёт только нижнюю границу срока выдачи в миллисекундах Unix включительно.',
+          minimumWindow: executionEnd === null ? null : minimumWindow(executionEnd, nowMs),
+        }
+      : null,
+  } as const;
+}
+
 // No whole-task closure contract exists for this protocol. Even after the
 // earliest possible deadline, keep the obligation open pending reconciliation.
 export function readPreparedRetention(
@@ -443,13 +536,12 @@ export function readPreparedRetention(
     };
     if (end === null)
       return { ...hold, ...identity, status: 'started', minimumWindow: null } as const;
-    const earliest = Number(end.time.seconds) * 1000 + Math.ceil(end.time.nanos / 1e6);
     return {
       ...hold,
       ...identity,
       status: 'ended',
       end,
-      minimumWindow: reportAvailabilityWindow(earliest, nowMs),
+      minimumWindow: minimumWindow(end.time, nowMs),
     } as const;
   } catch {
     return { ...hold, status: 'unknown', minimumWindow: null } as const;

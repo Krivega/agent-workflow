@@ -23,6 +23,7 @@ import {
   type PreparedAssignment,
 } from './preparedTaskJournal.js';
 import { revocationMessage } from './taskStartRevocation.js';
+import { ownerReport, verifyLiveEvents } from './preparedRunEvidence.js';
 import { followTaskBackendRuns } from './taskBackend.js';
 
 const unknown = 'task-dispatch-origin-unknown';
@@ -71,7 +72,8 @@ function recordedOrigin(
     policy !== null && parseProject(route.registration.project).projectId === projectId,
     unknown,
   );
-  const { state, names, decision, recorded, detached, consistent } = readPreparedHistory(directory);
+  const entry = readPreparedHistory(directory);
+  const { state, names, decision, recorded, detached, consistent } = entry;
   const { preparation, binding, reservation, origin, assignment } = state;
   requireContract(
     consistent &&
@@ -142,34 +144,53 @@ function recordedOrigin(
   );
   return {
     directory,
+    entry,
     withdrawal,
     origin: { decision, receipt: recorded, runId: text(origin.runId), assignment },
   };
 }
 
-async function observe(
+type Recorded = NonNullable<ReturnType<typeof recordedOrigin>>;
+
+async function readLive(client: Client, origin: Recorded['origin']) {
+  async function once() {
+    const { description, events } = await verifyPreparedRoot(
+      client,
+      origin.assignment,
+      origin.runId,
+      false,
+    );
+    const pair = await verifyLiveEvents(client, origin, events, description.raw);
+    requireContract(pair.status === description.status.name, unknown);
+    return pair;
+  }
+  const pair = await once();
+  requireContract(same(pair, await once()), unknown);
+  return pair;
+}
+
+async function observe<T>(
   workspace: string,
   route: Route,
   workflowId: string,
   receipt: string | undefined,
-  originOnly: boolean,
+  inspect: (client: Client, origin: Recorded['origin']) => Promise<T>,
 ) {
   const before = recordedOrigin(workspace, route, workflowId, receipt);
   if (before === null) return null;
-  const { assignment, runId } = before.origin;
+  const { assignment } = before.origin;
   const { address, namespace, taskQueue } = assignment.route;
   const connection = Connection.lazy({
     address,
     interceptors: [],
     channelArgs: { 'grpc.enable_retries': 0 },
   });
-  let originalStatus;
+  let observation;
   try {
     const client = new Client({ connection, namespace, identity: taskQueue });
-    const { description } = await connection.withDeadline(Date.now() + 5000, () =>
-      verifyPreparedRoot(client, assignment, runId, originOnly),
+    observation = await connection.withDeadline(Date.now() + 5000, () =>
+      inspect(client, before.origin),
     );
-    originalStatus = description.status.name;
   } finally {
     await connection.close();
   }
@@ -177,10 +198,11 @@ async function observe(
   requireContract(
     current !== null &&
       same(before.origin, current.origin) &&
+      same(before.entry.names, current.entry.names.slice(0, before.entry.names.length)) &&
       (before.withdrawal === null || same(before.withdrawal, current.withdrawal)),
     unknown,
   );
-  return { ...current, originalStatus };
+  return { ...current, observation };
 }
 
 // Internal proof of the original Run only, even after Continue-As-New.
@@ -191,13 +213,20 @@ export async function selectPreparedTaskOrigin(
   receipt?: string,
 ) {
   try {
-    const selected = await observe(workspace, route, workflowId, receipt, true);
+    const selected = await observe(
+      workspace,
+      route,
+      workflowId,
+      receipt,
+      async (client, origin) =>
+        (await verifyPreparedRoot(client, origin.assignment, origin.runId)).description.status.name,
+    );
     return selected === null
       ? null
       : {
           ...selected.origin,
           revoked: selected.withdrawal !== null,
-          originalStatus: selected.originalStatus,
+          originalStatus: selected.observation,
         };
   } catch (cause) {
     throw new Error(unknown, { cause });
@@ -215,10 +244,10 @@ export async function readWithPreparedOrigin<T>(
   const unavailable = { status: 'unknown', reason: unknown, workflowId } as const;
   const route = () => parsePreparedTaskRegistration(config, workspace);
   try {
-    const selected = await observe(workspace, route, workflowId, receipt, false);
+    const selected = await observe(workspace, route, workflowId, receipt, readLive);
     if (selected !== null) {
       if (requiresLegacyInput) return unavailable;
-      const { origin, withdrawal, directory, originalStatus } = selected;
+      const { origin, withdrawal, directory, entry, observation } = selected;
       const timed = withdrawal === null ? null : timedReceipt(directory + '.time', withdrawal);
       return {
         status: 'incomplete',
@@ -226,7 +255,8 @@ export async function readWithPreparedOrigin<T>(
         workflowId,
         receipt: origin.receipt,
         runId: origin.runId,
-        executionStatus: originalStatus,
+        executionStatus: observation.status,
+        report: ownerReport(directory, entry, observation, Date.now()),
         revoked: timed !== null,
         revocation:
           timed === null

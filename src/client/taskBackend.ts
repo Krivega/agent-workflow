@@ -719,7 +719,7 @@ export async function followTaskBackendRuns(
         stopRunId === undefined || runId === stopRunId,
         'task-dispatch-origin-conflict',
       );
-      return { handle, description };
+      return { handle, description, events };
     }
     // The Run can close between describe and fetchHistory. Confirm the same exact Run once.
     if (description.status.name === 'RUNNING' || description.status.name === 'PAUSED')

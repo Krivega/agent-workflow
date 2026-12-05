@@ -222,6 +222,7 @@ function inspectHistory(directory: string, durable: boolean) {
     let assigned: State | undefined;
     let pinned: State | undefined;
     let consistent = true;
+    let eventsConsistent = true;
     let reportConsistent = true;
     for (const [index, name] of names.entries()) {
       const bytes = readPrivateFile(join(directory, name));
@@ -241,7 +242,7 @@ function inspectHistory(directory: string, durable: boolean) {
             !same(prior.terms, current.events?.terms) ||
             (prior.end !== null && !same(prior, current.events))))
       )
-        reportConsistent = false;
+        eventsConsistent = false;
       // Report loss must close new starts without hiding an earlier send or stop.
       // The only permitted change is pinning both messages at first reservation.
       if (
@@ -305,7 +306,16 @@ function inspectHistory(directory: string, durable: boolean) {
       state.receipt = receipt;
     }
     requireContract(state.receipt !== null || !present(timing), unknown);
-    return { names, state, detached, decision, recorded, consistent, reportConsistent };
+    return {
+      names,
+      state,
+      detached,
+      decision,
+      recorded,
+      consistent,
+      eventsConsistent,
+      reportConsistent: reportConsistent && eventsConsistent,
+    };
   } catch (cause) {
     throw new Error(unknown, { cause });
   }

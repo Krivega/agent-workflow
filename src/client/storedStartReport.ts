@@ -15,7 +15,8 @@ import {
   type State,
 } from './preparedTaskJournal.js';
 import type { ArtifactRef } from '../contracts/preparation.js';
-import { requireContract } from '../contracts/project.js';
+import { object, requireContract } from '../contracts/project.js';
+import { taskHumanCanonical } from '../policy/taskHuman.js';
 
 const unavailable = 'task-dispatch-report-unavailable';
 
@@ -50,6 +51,47 @@ export function checkStartReport(directory: string, state: State) {
   return readReport(directory, state, true);
 }
 
+function read(root: string, name: string, ref: ArtifactRef) {
+  const path = join(root, name);
+  protectedPath(path, 'file');
+  const bytes = readPrivateFile(path);
+  requireContract(same(stamp(bytes), ref), unavailable);
+  return bytes.toString();
+}
+
+function survivingSummary(root: string, state: State) {
+  const ref = state.binding.summary;
+  try {
+    return read(root, 'summary', ref);
+  } catch {
+    // The published message contains another copy. Only the original
+    // canonical bytes qualify, even when the publication itself verifies.
+    const messages = state.report?.messages;
+    requireContract(messages != null, unavailable);
+    const publication = object(
+      JSON.parse(read(root, 'publication', messages.publication)) as unknown,
+    );
+    const summary = taskHumanCanonical(publication.content);
+    requireContract(same(stamp(Buffer.from(summary)), ref), unavailable);
+    return summary;
+  }
+}
+
+// The binding commits to the summary independently of both message files.
+export function inspectStartMaterials(directory: string, state: State) {
+  try {
+    return { summary: readReport(directory, state, false).summary, complete: true };
+  } catch {
+    try {
+      const root = reportDirectory(directory);
+      protectedPath(root, 'report');
+      return { summary: survivingSummary(root, state), complete: false };
+    } catch {
+      return { summary: null, complete: false };
+    }
+  }
+}
+
 function readReport(directory: string, state: State, durable: boolean) {
   try {
     const root = reportDirectory(directory);
@@ -67,14 +109,7 @@ function readReport(directory: string, state: State, durable: boolean) {
     // success its temporary link is removed afterwards. Every admission must
     // confirm the clean directory on disk, including after an interrupted write.
     if (durable) syncDirectory(root);
-    function read(name: string, ref: ArtifactRef) {
-      const path = join(root, name);
-      protectedPath(path, 'file');
-      const bytes = readPrivateFile(path);
-      requireContract(same(stamp(bytes), ref), unavailable);
-      return bytes.toString();
-    }
-    const summary = read('summary', state.binding.summary);
+    const summary = read(root, 'summary', state.binding.summary);
     if (report.messages === null) {
       requireContract(state.reservation === null, unavailable);
       return { summary, messages: null, proof: null };
@@ -84,8 +119,8 @@ function readReport(directory: string, state: State, durable: boolean) {
     return {
       summary,
       messages: {
-        publication: read('publication', report.messages.publication),
-        consent: read('consent', report.messages.consent),
+        publication: read(root, 'publication', report.messages.publication),
+        consent: read(root, 'consent', report.messages.consent),
       },
       proof,
     };

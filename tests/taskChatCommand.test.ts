@@ -393,6 +393,12 @@ describe('task-chat Temporal start', () => {
       receipt,
       runId: 'original',
       executionStatus: 'RUNNING',
+      report: {
+        complete: false,
+        issues: ['Отчёт неполон.'] as string[],
+        availability: null,
+        executionEnd: null,
+      },
       revoked: false,
       revocation: null,
     } as const;

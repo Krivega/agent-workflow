@@ -4846,6 +4846,7 @@ describe('host preparation', () => {
     const taskQueue = t.taskQueue;
     const first = {
       workflowId,
+      attempt: 1,
       firstExecutionRunId: runId,
       originalExecutionRunId: runId,
       identity: taskQueue,
@@ -4858,13 +4859,31 @@ describe('host preparation', () => {
       events: [
         {
           eventId: 1,
+          eventTime: { seconds: 100, nanos: 0 },
           eventType: proto.temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
           workflowExecutionStartedEventAttributes: first,
         },
       ],
     }));
     const getHandle = vi.fn(() => ({
-      describe: () => ({ workflowId, runId, type, taskQueue, status: { name: 'RUNNING' } }),
+      describe: () => ({
+        workflowId,
+        runId,
+        type,
+        taskQueue,
+        status: { name: 'RUNNING' },
+        raw: {
+          workflowExecutionInfo: {
+            execution: { workflowId, runId },
+            firstRunId: runId,
+            type: { name: type },
+            taskQueue,
+            status: 1,
+            startTime: { seconds: 100, nanos: 0 },
+            historyLength: 1,
+          },
+        },
+      }),
       fetchHistory: history,
     }));
     const start = vi.fn(async (_type: string, options: { args: unknown[] }) => {
@@ -4923,7 +4942,11 @@ describe('host preparation', () => {
     Object.assign(mock.client.workflow, {
       getHandle: () => ({
         fetchHistory,
-        describe: async () => ({ raw: { workflowExecutionInfo: info } }),
+        describe: async () => ({
+          ...mock.getHandle().describe(),
+          status: { name: info.status === 1 ? 'RUNNING' : 'TERMINATED' },
+          raw: { workflowExecutionInfo: info },
+        }),
       }),
     });
     function end() {
@@ -4942,10 +4965,184 @@ describe('host preparation', () => {
       events,
       fetchHistory,
       end,
+      readOwner: () =>
+        readPreparedLocalTask(
+          t.f.workspace,
+          t.f.ordinaryConfig,
+          mock.first.workflowId,
+          'result',
+          receipt!,
+        ),
       capture: () => capturePreparedRun(...key),
       read: (now = 0) => readPreparedRetention(...key, now),
     };
   }
+
+  it('reads the live report through the last millisecond without writing or trusting lost materials', async () => {
+    const f = await primaryFixture();
+    const summary = join(f.dir + '.report', 'summary');
+    const consent = join(f.dir + '.report', 'consent');
+    renameSync(consent, consent + '.saved');
+    expect(await f.readOwner()).toMatchObject({
+      status: 'incomplete',
+      report: {
+        complete: false,
+        availability: { daysAfterClosure: 30 },
+        issues: expect.arrayContaining(['Материалы подготовки неполны или недоступны.']) as unknown,
+      },
+    });
+    renameSync(consent + '.saved', consent);
+    renameSync(summary, summary + '.saved');
+    expect(await f.readOwner()).toMatchObject({
+      status: 'incomplete',
+      report: { availability: { daysAfterClosure: 30 } },
+    });
+    const publication = join(f.dir + '.report', 'publication');
+    renameSync(publication, publication + '.saved');
+    expect(await f.readOwner()).toMatchObject({
+      status: 'incomplete',
+      report: { availability: null },
+    });
+    renameSync(summary + '.saved', summary);
+    renameSync(publication + '.saved', publication);
+    await f.capture();
+    unlinkSync(summary);
+    f.end();
+    const requiredThroughMs = 101001 + 30 * 86400000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(requiredThroughMs);
+    try {
+      for (const required of [true, false]) {
+        clock.mockReturnValue(requiredThroughMs + Number(!required));
+        expect(await f.readOwner()).toMatchObject({
+          status: 'incomplete',
+          report: {
+            executionEnd: { seconds: '101', nanos: 1 },
+            availability: {
+              daysAfterClosure: 30,
+              guarantee: { required: true, requiredThroughMs: null },
+              minimumWindow: { required, requiredThroughMs },
+            },
+          },
+        });
+      }
+    } finally {
+      clock.mockRestore();
+    }
+    await f.capture();
+    const root = f.dir + '.events';
+    const file = join(root, readdirSync(root)[0]!);
+    unlinkSync(file);
+    expect(await f.readOwner()).toMatchObject({
+      status: 'incomplete',
+      report: {
+        availability: { daysAfterClosure: 30 },
+        issues: expect.arrayContaining(['Сохранённые события неполны или повреждены.']) as unknown,
+      },
+    });
+    expect(existsSync(file)).toBe(false);
+    f.last.workflowExecutionTerminatedEventAttributes.reason = 'private conflict';
+    expect(await f.readOwner()).toEqual({
+      status: 'unknown',
+      reason: 'task-dispatch-origin-unknown',
+      workflowId: f.mock.first.workflowId,
+    });
+  });
+
+  it('rejects a changed live snapshot and Reset on either read before any capture', async () => {
+    const f = await primaryFixture();
+    const get = f.mock.client.workflow.getHandle.bind(f.mock.client.workflow);
+    for (const at of [1, 3]) {
+      let count = 0;
+      Object.assign(f.mock.client.workflow, {
+        getHandle: () => {
+          const handle = get(f.mock.first.workflowId);
+          return {
+            ...handle,
+            describe: async () => {
+              const description = await handle.describe();
+              if (++count === at)
+                Object.assign(description.raw, { workflowExtendedInfo: { resetRunId: 'other' } });
+              return description;
+            },
+          };
+        },
+      });
+      expect(await f.readOwner()).toMatchObject({ status: 'unknown' });
+    }
+    Object.assign(f.mock.client.workflow, { getHandle: get });
+    f.fetchHistory
+      .mockImplementationOnce(async () => ({ events: f.events }))
+      .mockImplementationOnce(async () => {
+        Object.assign(f.first, { version: 2 });
+        return { events: f.events };
+      });
+    expect(await f.readOwner()).toMatchObject({ status: 'unknown' });
+  });
+
+  it('rechecks new event commitments and current registration after connection close', async () => {
+    const f = await primaryFixture();
+    await f.capture();
+    expect(await f.readOwner()).toMatchObject({
+      status: 'incomplete',
+      report: { availability: { minimumWindow: null } },
+    });
+    transport.close.mockImplementationOnce(async () => {
+      f.end();
+      await f.capture();
+    });
+    expect(await f.readOwner()).toMatchObject({ status: 'unknown' });
+    expect(await f.readOwner()).toMatchObject({
+      status: 'incomplete',
+      executionStatus: 'TERMINATED',
+    });
+    chmodSync(f.dir + '.head', 0o644);
+    expect(await f.readOwner()).toMatchObject({ status: 'unknown' });
+    chmodSync(f.dir + '.head', 0o600);
+    transport.close.mockImplementationOnce(async () => unlinkSync(f.t.a.registration.path));
+    expect(await f.readOwner()).toMatchObject({ status: 'unknown' });
+  });
+
+  it('withholds both SDK views and CLI guidance on missing history or a conflicting pin', async () => {
+    const f = await primaryFixture();
+    f.end();
+    await f.capture();
+    const workflowId = f.mock.first.workflowId;
+    const expected = { status: 'unknown', reason: 'task-dispatch-origin-unknown', workflowId };
+    const before = readdirSync(f.dir);
+    for (const missing of [true, false]) {
+      const fetch = f.fetchHistory.getMockImplementation()!;
+      if (missing)
+        f.fetchHistory.mockRejectedValue(Object.assign(new Error('private'), { code: 5 }));
+      else f.last.workflowExecutionTerminatedEventAttributes.reason = 'different';
+      for (const read of [readPreparedLocalTask, readDispatchedLocalTask]) {
+        expect(await read(f.t.f.workspace, f.t.f.ordinaryConfig, workflowId, 'status')).toEqual(
+          expected,
+        );
+      }
+      const lines: string[] = [];
+      expect(
+        await runTemporalTaskChat(
+          [
+            'result',
+            '--workflow-id',
+            workflowId,
+            '--start-receipt',
+            f.key[3],
+            '--temporal-registration',
+            f.t.a.registration.path,
+          ],
+          f.t.f.workspace,
+          (line) => lines.push(line),
+          (line) => {
+            throw new Error(line);
+          },
+        ),
+      ).toBe(1);
+      expect(JSON.parse(lines[0]!)).toEqual({ ...expected, next_action: null });
+      f.fetchHistory.mockImplementation(fetch);
+    }
+    expect(readdirSync(f.dir)).toEqual(before);
+  });
 
   it('captures primary events once, preserves nanoseconds and holds beyond the minimum', async () => {
     const f = await primaryFixture();
@@ -5128,6 +5325,13 @@ describe('host preparation', () => {
       false,
     );
     const names = readdirSync(f.dir);
+    expect(await f.readOwner()).toMatchObject({
+      status: 'incomplete',
+      report: {
+        availability: { daysAfterClosure: 30 },
+        issues: expect.arrayContaining([expect.stringContaining('версии 1')]) as unknown,
+      },
+    });
     expect(f.read()).toMatchObject({ status: 'unknown', minimumWindow: null, retain: true });
     await expect(f.capture()).rejects.toThrow();
     expect(readdirSync(f.dir)).toEqual(names);
@@ -5406,12 +5610,21 @@ describe('host preparation', () => {
       // Supply the original server history without calling today's sender.
       if (sent) await start(state.assignment!.workflowType, state.assignment!.options);
       if (phase === 'recorded') {
-        expect(originalReceipt).toBeTypeOf('string');
         await expect(t.reopen(client).inspect(nonce)).resolves.toMatchObject({
           runId,
           receipt: originalReceipt,
           revoked: false,
         });
+        expect(originalReceipt).toBeTypeOf('string');
+        await expect(
+          readPreparedLocalTask(
+            f.workspace,
+            f.config,
+            t.base.scope.target.workflowId,
+            'status',
+            originalReceipt,
+          ),
+        ).resolves.toMatchObject({ status: 'incomplete', report: { availability: null } });
       }
       expect(inspect().preview.previewDigest === preview.previewDigest).toBe(terms);
       const blocked = terms ? 'task-dispatch-report-unavailable' : 'task-dispatch-origin-conflict';
@@ -5527,6 +5740,7 @@ describe('host preparation', () => {
           events: [
             {
               eventId: 1,
+              eventTime: { seconds: 100, nanos: 0 },
               eventType:
                 proto.temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
               workflowExecutionStartedEventAttributes: { ...original, ...change },
@@ -5692,6 +5906,7 @@ describe('host preparation', () => {
       for (const read of readers) await expect(read('result')).resolves.toEqual(unknown);
       const inspected = await sender.send(t.nonce);
       const receipt = (await sender.record(t.nonce)).receipt!;
+      const { reportAvailability } = await import('../../src/policy/reportAvailability.js');
       const incomplete = {
         status: 'incomplete',
         reason: 'task-prepared-state-incomplete',
@@ -5699,6 +5914,20 @@ describe('host preparation', () => {
         receipt,
         runId,
         executionStatus: 'RUNNING',
+        report: {
+          complete: false,
+          executionEnd: null,
+          issues: [
+            'Полный отчёт с приложением недоступен. Окончательное закрытие задачи не подтверждено.',
+            'Первичные события исполнения не закреплены.',
+          ],
+          availability: {
+            ...reportAvailability,
+            guarantee: { required: true, requiredThroughMs: null },
+            minimumWindow: null,
+            explanation: expect.stringContaining('нижнюю границу') as unknown,
+          },
+        },
         revoked: false,
         revocation: null,
       };
@@ -6376,6 +6605,27 @@ describe('host preparation', () => {
         expect(foreign.firstExecutionRunId).not.toBe(runId);
         await capturePreparedRun(...key);
         await capturePreparedRun(...key);
+        const retained = readPreparedRetention(...key, Date.now());
+        if (retained.status !== 'ended') throw new Error('missing end');
+        for (const read of [readPreparedLocalTask, readDispatchedLocalTask]) {
+          expect(
+            await read(t.f.workspace, t.f.config, t.base.scope.target.workflowId, 'result'),
+          ).toMatchObject({
+            status: 'incomplete',
+            runId,
+            executionStatus: 'TERMINATED',
+            revoked: true,
+            report: {
+              complete: false,
+              executionEnd: retained.end.time,
+              availability: {
+                daysAfterClosure: 30,
+                minimumWindow: retained.minimumWindow,
+                guarantee: { required: true, requiredThroughMs: null },
+              },
+            },
+          });
+        }
         console.info(
           JSON.stringify({ receipt, runId, retention: readPreparedRetention(...key, Date.now()) }),
         );
@@ -6602,6 +6852,7 @@ describe('host preparation', () => {
             ).resolves.toMatchObject(receipt);
           }
           const config = template ? t.f.config : t.f.ordinaryConfig;
+          await capturePreparedRun(t.f.workspace, t.a.projectId, t.a.taskId, receipt.receipt!);
           for (const observation of [
             await readPreparedLocalTask(
               t.f.workspace,
@@ -6617,6 +6868,10 @@ describe('host preparation', () => {
               receipt: receipt.receipt,
               runId: original,
               executionStatus: 'TERMINATED',
+              report: {
+                complete: false,
+                availability: { daysAfterClosure: 30, minimumWindow: { required: true } },
+              },
               revoked: true,
             });
           await checkReceiptCli(
