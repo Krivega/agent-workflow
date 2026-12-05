@@ -101,7 +101,45 @@ async function fixture(clientVersion = '0.154.0') {
   return { ...f, root, host, controls, models };
 }
 describe('shared reader host', () => {
-  it('starts queues for its assigned roles and refuses new preparations after shutdown', async () => {
+  it.each(
+    [
+      [{ ReviewWorkflow: 'primary' }],
+      [{ ReviewWorkflow: '\ud800' }, { AuditWorkflow: '\ufffd.control' }],
+      [{ ReviewWorkflow: 'primary.control' }],
+      [{ ReviewWorkflow: 'shared' }, { AuditWorkflow: 'shared.control' }],
+      [{ AuditWorkflow: 'shared.control' }, { ReviewWorkflow: 'shared' }],
+      [{ FinalizationWorkflow: 'archive' }, { FinalizationWorkflow: 'archive' }],
+      [{ FinalizationWorkflow: 'primary' }],
+      [{ FinalizationWorkflow: 'primary.control' }],
+      [{ FinalizationWorkflow: 'shared' }, { ReviewWorkflow: 'shared' }],
+      [{ ReviewWorkflow: 'shared' }, { FinalizationWorkflow: 'shared.control' }],
+    ].map((roles) => ({ roles })),
+  )('rejects $roles before claiming the host', async ({ roles }) => {
+    const f = controlFixture();
+    const root = join(f.root, 'host');
+    const projects = roles.map((roleQueues, index) => ({
+      rpc: f.rpc,
+      authority: f.authority,
+      registration: {
+        ...f.registration,
+        project: { ...f.input.preparation.project, projectId: 'project' + index },
+        taskDispatch: {
+          url: 'https://localhost/',
+          ca: '/unused',
+          cert: '/unused',
+          key: '/unused',
+          serverFingerprint: 'a'.repeat(64),
+          roleQueues,
+        },
+      },
+    }));
+    await expect(
+      createReaderHost(connection, 'primary', 'w', projects, f.profile, root, 2),
+    ).rejects.toThrow('task-dispatch-role-queue');
+    expect(existsSync(root)).toBe(false);
+    expect(sdk.create).not.toHaveBeenCalled();
+  });
+  it('shares reader pairs across projects, leaves finalization external and refuses preparations after shutdown', async () => {
     const f = controlFixture();
     const registration = {
       ...f.registration,
@@ -111,14 +149,32 @@ describe('shared reader host', () => {
         cert: '/unused',
         key: '/unused',
         serverFingerprint: 'a'.repeat(64),
-        roleQueues: { ControlledReaderWorkflow: 'dedicated', FinalizationWorkflow: 'archive' },
+        roleQueues: {
+          ControlledReaderWorkflow: 'dedicated',
+          ReviewWorkflow: 'dedicated',
+          FinalizationWorkflow: 'archive',
+        },
       },
     };
     const host = await createReaderHost(
       connection,
       'primary',
       'workflows.js',
-      [{ registration, rpc: f.rpc, authority: f.authority }],
+      [
+        { registration, rpc: f.rpc, authority: f.authority },
+        {
+          registration: {
+            ...registration,
+            project: { ...f.input.preparation.project, projectId: 'other' },
+            taskDispatch: {
+              ...registration.taskDispatch,
+              roleQueues: { ReviewWorkflow: 'dedicated', FinalizationWorkflow: 'other-archive' },
+            },
+          },
+          rpc: f.rpc,
+          authority: f.authority,
+        },
+      ],
       f.profile,
       join(f.root, 'host'),
       2,

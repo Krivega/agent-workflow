@@ -17,6 +17,7 @@ import type { TaskTemplateRouteActivities } from '../contracts/taskTemplates.js'
 import type { TaskHostAdmission } from '../contracts/taskRecovery.js';
 import { taskHostPermissionOwner } from '../adapters/project/taskPermissionLock.js';
 import { taskAdmissionIdentity, taskAdmissionsRelativePath } from '../policy/taskRecovery.js';
+import { hostQueues } from './hostQueues.js';
 import { captureRegistration } from '../adapters/project/preparation.js';
 import { captureTaskBudget, inspectTaskBudgetForRun, TaskBudgetBusy } from './taskBudget.js';
 import type { TaskStageAuditActivities } from '../contracts/stageAudit.js';
@@ -108,6 +109,7 @@ export async function createReaderHost(
   }));
   const execution = readerExecution(profile);
   profile = execution.profile;
+  const { readers } = hostQueues(taskQueue, projects);
   const root = privateDirectory(directory);
   const instance = randomUUID(),
     tasksEnabled = projects.some((project) => project.localTasks !== undefined);
@@ -260,7 +262,7 @@ export async function createReaderHost(
                   instance,
                   ...(continued === null ? {} : { continued }),
                   owner: taskHostPermissionOwner(root, project.registration.artifactRoot, instance),
-                  taskQueue: taskQueue + '.control',
+                  taskQueue: readers.get(taskQueue)!,
                   namespace,
                   budget(_input, previous) {
                     return captureTaskBudget(
@@ -836,14 +838,6 @@ export async function createReaderHost(
         return project(input).controls.stopReader(input, permit, revision);
       },
     };
-    const queues = new Set([taskQueue]);
-    for (const { registration } of projects)
-      for (const [role, queue] of Object.entries(registration.taskDispatch?.roleQueues ?? {}))
-        if (role !== 'FinalizationWorkflow') queues.add(queue);
-    requireContract(
-      [...queues].every((queue) => !queues.has(queue + '.control')),
-      'task-dispatch-role-queue',
-    );
     const workerOptions = {
       connection,
       namespace,
@@ -851,11 +845,11 @@ export async function createReaderHost(
       shutdownGraceTime: '5 seconds',
       shutdownForceTime: '10 seconds',
     } as const;
-    for (const queue of queues) {
+    for (const [queue, control] of readers) {
       workers.push(
         await Worker.create({
           ...workerOptions,
-          taskQueue: queue + '.control',
+          taskQueue: control,
           activities: controlActivities,
         }),
       );

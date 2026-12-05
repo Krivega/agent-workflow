@@ -25,6 +25,23 @@ import { checkPackageClosure } from './temporal/packageClosure.mjs';
 
 const repository = fileURLToPath(new URL('../', import.meta.url));
 
+function withQueues(settings, roleQueues) {
+  return {
+    ...settings,
+    registration: {
+      ...settings.registration,
+      taskDispatch: {
+        url: 'https://localhost/',
+        ca: '/unused',
+        cert: '/unused',
+        key: '/unused',
+        serverFingerprint: 'a'.repeat(64),
+        roleQueues,
+      },
+    },
+  };
+}
+
 async function checkNewRunBudget(root, temporary, worker, settings, config, save) {
   const { captureTaskBudget, extendTaskBudget } = await import(
     join(root, 'dist/worker/taskBudget.js')
@@ -130,6 +147,13 @@ async function checkNewRunBudget(root, temporary, worker, settings, config, save
   });
   save(workerFile, { ...configured, projects: [{ file: other, threadId: 'other' }, project] });
   check(0, { ...output, newRunBudget: 'compatible', remaining: 1 });
+  const second = JSON.parse(readFileSync(other, 'utf8'));
+  save(other, withQueues(second, { ReviewWorkflow: 'reviews' }));
+  check(0, { ...output, newRunBudget: 'compatible', remaining: 1 });
+  save(other, withQueues(second, { ReviewWorkflow: taskQueue + '.control' }));
+  check();
+  save(other, withQueues(second, { FinalizationWorkflow: 'archive' }));
+  check();
   save(workerFile, configured);
   // Change an already parsed input while the real verifier opens its manifest.
   const hook = join(temporary, 'replace-input.cjs');
@@ -254,6 +278,39 @@ async function checkPackagedWorker(root, temporary, run) {
     queues: ['tasks', 'tasks.control'],
     projects: 1,
   });
+  save(
+    file,
+    withQueues(registration, {
+      FinalizationWorkflow: 'archive',
+      ReviewWorkflow: 'archive.control',
+      AuditWorkflow: 'archive.control',
+    }),
+  );
+  assert.deepEqual(JSON.parse(run(process.execPath, [worker, '--check', temporary])), {
+    ...route,
+    queues: ['tasks', 'tasks.control', 'archive', 'archive.control', 'archive.control.control'],
+    projects: 1,
+  });
+  save(
+    file,
+    withQueues(registration, {
+      FinalizationWorkflow: 'reviews.control',
+      ReviewWorkflow: 'reviews',
+    }),
+  );
+  for (const action of ['--check', '--run']) {
+    const rejected = spawnSync(process.execPath, [worker, action, temporary], { encoding: 'utf8' });
+    assert.equal(rejected.status, 1);
+    assert.equal(rejected.stdout, '');
+    assert.match(rejected.stderr, /task-dispatch-role-queue/u);
+  }
+  // Dispatch must still reach its own configuration so existing runs can be controlled.
+  const dispatch = spawnSync(process.execPath, [worker, '--dispatch', temporary], {
+    encoding: 'utf8',
+  });
+  assert.equal(dispatch.status, 1);
+  assert.match(dispatch.stderr, /ENOENT.*dispatch\.json/u);
+  save(file, registration);
   await checkNewRunBudget(root, temporary, worker, registration, config, save);
   const writerAccount = join(temporary, 'writer-account.json');
   const inventory = join(temporary, 'writer-inventory.json');

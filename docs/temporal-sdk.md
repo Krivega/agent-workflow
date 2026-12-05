@@ -203,9 +203,16 @@ launchctl bootstrap "gui/$(id -u)" "$AW_PLIST"
 launchctl print "gui/$(id -u)/com.krivega.agent-workflow.worker"
 ```
 
-Проверьте обе очереди командой `temporal task-queue describe --address 127.0.0.1:7233
---namespace NAMESPACE --task-queue QUEUE`: подставьте сначала основную очередь, затем
-её имя с суффиксом `.control` и проверьте наличие Activity poller у каждой.
+Команды `--check`, `--check-new-run-budget` и `--run` сверяют назначения очередей всех
+проектов этого хоста. Основная очередь и каждая отдельная очередь обычных ролей получают
+свою очередь управления с суффиксом `.control`. Обычные роли могут делить одну пару.
+Нельзя назначать роли основную очередь или занимать очереди управления. Для
+`FinalizationWorkflow` нужна отдельная очередь без дополнительной пары. Пример
+`worker.mjs` запускает финализацию только для хоста с одним проектом.
+
+Для каждого имени из `queues` в выводе `--check` проверьте наличие Activity poller командой
+`temporal task-queue describe --address 127.0.0.1:7233 --namespace NAMESPACE --task-queue QUEUE`.
+Состав Workers других хостов и доступную ёмкость управления проверьте отдельно.
 Журналы находятся в `worker.stdout.log`, `worker.stderr.log` и каталоге `rpc` хоста.
 LaunchAgent запускается при входе пользователя и повторяет запуск при аварийном выходе.
 Для остановки выполните `launchctl bootout "gui/$(id -u)" "$AW_PLIST"`.

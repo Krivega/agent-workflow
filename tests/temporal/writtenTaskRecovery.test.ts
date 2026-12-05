@@ -127,6 +127,24 @@ async function fixture() {
   };
 }
 describe('post-write Worker replacement', { timeout: 20000 }, () => {
+  it('rejects conflicting queues before contacting Temporal or replacing the former owner', async () => {
+    const v = await fixture();
+    const owner = join(v.root, 'host-owner');
+    const before = readFileSync(owner);
+    Object.assign(v.f.registration, {
+      taskDispatch: {
+        url: 'https://localhost/',
+        ca: '/unused',
+        cert: '/unused',
+        key: '/unused',
+        serverFingerprint: 'a'.repeat(64),
+        roleQueues: { ReviewWorkflow: 'q.control' },
+      },
+    });
+    await expect(v.host()).rejects.toThrow('task-dispatch-role-queue');
+    expect(v.getHandle).not.toHaveBeenCalled();
+    expect(readFileSync(owner)).toEqual(before);
+  });
   it('reconciles a timed-out write against the original accepted native turn without transferring its grant', async () => {
     const v = await fixture();
     const savedOwner = readFileSync(join(v.root, 'host-owner'));

@@ -22,6 +22,7 @@ import { NativeConnection, Runtime } from '@temporalio/worker';
 import { register } from 'tsx/esm/api';
 import { verifyTaskBudgetForNewRun } from '../../dist/worker/taskBudget.js';
 import { exactFields, identifier, object } from '../../dist/contracts/project.js';
+import { hostQueues } from '../../dist/worker/hostQueues.js';
 import { createReaderHost } from '../../dist/worker/readerHost.js';
 import { createFinalizationWorker } from '../../dist/worker/finalizationHost.js';
 import { parsePreparedTaskRegistration } from '../../dist/client/localTask.js';
@@ -230,7 +231,6 @@ const entries = config.projects.map(
           maxTurnStarts,
         },
       };
-      if (!offline && action !== '--run') openTaskResumeAuthorities(grantOptions);
     }
     return { route, threadId, registration, retainedStartApproval, grantOptions };
   },
@@ -244,6 +244,21 @@ for (const { route: projectRoute, registration } of entries) {
   assert(!projectIds.has(registration.project.projectId), 'Duplicate project ID');
   projectIds.add(registration.project.projectId);
 }
+// Keep dispatch controls and journal recovery available when the Worker cannot start.
+const checksWorker = [
+  '--check',
+  '--check-new-run-budget',
+  '--run',
+  '--check-writer',
+  '--plist',
+].includes(action);
+const queues = checksWorker ? hostQueues(route.taskQueue, entries) : undefined;
+const finalizationQueue = queues?.finalization[0];
+if (finalizationQueue !== undefined)
+  assert.equal(entries.length, 1, 'Finalization requires its own project Worker');
+if (!offline && action !== '--run')
+  for (const { grantOptions } of entries)
+    if (grantOptions !== undefined) openTaskResumeAuthorities(grantOptions);
 if (offline) {
   assert(config.resumeWritten === undefined, 'Resolve written task recovery first');
   const request = object(offline.json(join(root, 'new-run-budget.json')));
@@ -297,17 +312,10 @@ if (offline) {
     }),
   );
 } else if (action === '--check') {
-  const queues = new Set([route.taskQueue, route.taskQueue + '.control']);
-  for (const { registration } of entries) {
-    for (const [role, queue] of Object.entries(registration.taskDispatch?.roleQueues ?? {})) {
-      queues.add(queue);
-      if (role !== 'FinalizationWorkflow') queues.add(queue + '.control');
-    }
-  }
   console.log(
     JSON.stringify({
       ...route,
-      queues: [...queues],
+      queues: queues.names,
       projects: entries.length,
     }),
   );
@@ -560,35 +568,19 @@ if (offline) {
         resumeWritten,
         route.namespace,
       );
-      const finalizers = [];
-      for (const { registration, authority } of projects) {
-        const queue = registration.taskDispatch?.roleQueues?.FinalizationWorkflow;
-        if (queue === undefined) continue;
-        assert.equal(projects.length, 1, 'Finalization requires its own project Worker');
-        assert.notEqual(queue, route.taskQueue);
-        assert.notEqual(queue, route.taskQueue + '.control');
-        const roleQueues = registration.taskDispatch.roleQueues;
-        assert(
-          Object.entries(roleQueues).every(
-            ([role, own]) =>
-              role === 'FinalizationWorkflow' || (queue !== own && queue !== own + '.control'),
-          ),
-          'Finalization queue must be exclusive',
-        );
-        finalizers.push(
-          await createFinalizationWorker(
-            connection,
-            queue,
-            fileURLToPath(new URL('../../dist/workflows/finalization.js', import.meta.url)),
-            registration,
-            authority,
-            privatePath(config.finalizationDirectory, true),
-            route.namespace,
-          ),
-        );
-      }
+      const finalizer =
+        finalizationQueue === undefined
+          ? undefined
+          : await createFinalizationWorker(
+              connection,
+              finalizationQueue,
+              fileURLToPath(new URL('../../dist/workflows/finalization.js', import.meta.url)),
+              projects[0].registration,
+              projects[0].authority,
+              privatePath(config.finalizationDirectory, true),
+              route.namespace,
+            );
       await host.runUntil(async () => {
-        const [finalizer] = finalizers;
         if (finalizer === undefined) await stopped;
         else await finalizer.runUntil(() => stopped);
       });
