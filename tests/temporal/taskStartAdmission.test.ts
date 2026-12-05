@@ -5360,11 +5360,17 @@ describe('host preparation', () => {
     const nonce = await t.reserve();
     const { service, fingerprint, rights, projects } = await trialService(t, template);
     const config = template ? t.f.config : t.f.ordinaryConfig;
-    function reopen(client: Client, actor = fingerprint, files = t.state.temporalTls) {
+    function reopen(
+      client: Client,
+      actor = fingerprint,
+      files = t.state.temporalTls,
+      recovery?: ReturnType<typeof recoveryAuthority>['authority'],
+    ) {
       return service(client).verifiedTrial(
         { ...t.base, preparation: t.preparation, currentInstance: t.current },
         actor,
         files,
+        recovery,
       );
     }
     return { ...t, taskQueue, revoke, nonce, reopen, config, rights, projects };
@@ -5412,6 +5418,182 @@ describe('host preparation', () => {
       expect(start).toHaveBeenCalledTimes(1);
     },
   );
+
+  function recoveryAuthority(hostId: string, projectId: string) {
+    const decision = {
+      hostId,
+      projectId,
+      policyOwner: 'owner',
+      decisionId: 'first',
+      recoveryOperators: [] as string[],
+    };
+    const actor = vi.fn(() => 'operator');
+    const current = vi.fn(() => decision);
+    return { decision, actor, current, authority: { authenticatedActor: actor, current } };
+  }
+
+  it.each(['owner', 'operator'])(
+    'recovers the original verified Run as the current %s without restoring start',
+    async (role) => {
+      const t = await verifiedTrialFixture();
+      const { client, start, runId } = trialClient(t);
+      const sender = t.reopen(client);
+      await sender.send(t.nonce, t.deadline());
+      const assignment = t.read().state.assignment;
+      t.rights.mockReturnValue([]);
+      const auth = recoveryAuthority(t.state.hostId, t.a.projectId);
+      const recover = () =>
+        t.reopen(client, 'b'.repeat(64), undefined, auth.authority).recover(t.nonce);
+      await expect(sender.recover(t.nonce)).rejects.toThrow(/unknown/);
+      await expect(recover()).rejects.toThrow(/unknown/);
+      t.state.operators = [];
+      unlinkSync(t.state.temporalTls.key);
+      t.open().accept(t.f.agree(t.revoke, 'withdraw'));
+      auth.decision.policyOwner = 'successor';
+      auth.decision.decisionId = 'second';
+      auth.actor.mockReturnValue(role === 'owner' ? 'successor' : 'delegate');
+      if (role === 'operator') auth.decision.recoveryOperators.push('delegate');
+      const recorded = await recover();
+      expect(recorded).toMatchObject({
+        runId,
+        revoked: true,
+        recovery: {
+          version: 1,
+          decision: {
+            decisionId: auth.decision.decisionId,
+            policyOwner: auth.decision.policyOwner,
+          },
+          actor: auth.actor(),
+          role,
+        },
+      });
+      expect(recorded.receipt).toEqual(expect.any(String));
+      expect(t.read().state.assignment).toEqual(assignment);
+      expect(recorded.recovery!.decision).not.toHaveProperty('recoveryOperators');
+      expect(t.read().state.origin?.recovery).toEqual({
+        ...recorded.recovery,
+        decision: auth.decision,
+      });
+      auth.actor.mockReturnValue('next');
+      auth.decision.policyOwner = 'next';
+      auth.decision.decisionId = 'third';
+      expect(await recover()).toEqual(recorded);
+      expect(await sender.inspect(t.nonce)).toEqual(recorded);
+      await expect(sender.record(t.nonce)).rejects.toThrow(/unknown/);
+      await expect(sender.send(t.nonce, t.deadline())).rejects.toThrow();
+      expect(start).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('rechecks the recovery decision and authenticated actor after network access', async () => {
+    const t = await verifiedTrialFixture();
+    const { client, history } = trialClient(t);
+    await t.reopen(client).send(t.nonce, t.deadline());
+    t.rights.mockReturnValue([]);
+    const auth = recoveryAuthority(t.state.hostId, t.a.projectId);
+    auth.decision.recoveryOperators.push('operator', 'other');
+    const sender = t.reopen(client, undefined, undefined, auth.authority);
+    const recover = () => sender.recover(t.nonce);
+    history.mockClear();
+    for (const patch of [
+      { hostId: 'other' },
+      { projectId: 'other' },
+      { decisionId: '' },
+      { policyOwner: '' },
+      { recoveryOperators: ['operator', 'operator'] },
+      { recoveryOperators: 'operator' },
+      { operators: ['operator'] },
+    ]) {
+      auth.current.mockReturnValueOnce({ ...auth.decision, ...patch } as typeof auth.decision);
+      await expect(recover()).rejects.toThrow(/unknown/);
+    }
+    expect(history).not.toHaveBeenCalled();
+    const read = history.getMockImplementation()!;
+    for (const mutate of [
+      () => {
+        auth.decision.recoveryOperators = [];
+      },
+      () => {
+        auth.decision.policyOwner = 'successor';
+      },
+      () => {
+        auth.decision.decisionId = 'changed';
+      },
+      () => {
+        auth.actor.mockReturnValue('other');
+      },
+    ]) {
+      history.mockImplementationOnce(async () => {
+        mutate();
+        return read();
+      });
+      await expect(recover()).rejects.toThrow(/unknown/);
+      expect(t.read().state.origin).toBeUndefined();
+      auth.decision.recoveryOperators = ['operator', 'other'];
+    }
+    await expect(sender.recover(t.nonce, 'foreign')).rejects.toThrow(/unknown/);
+    expect(t.read().state.origin).toBeUndefined();
+    await expect(recover()).resolves.toMatchObject({ runId: 'original' });
+  });
+
+  it('rejects malformed recovery evidence without losing the original withdrawal', async () => {
+    const t = await verifiedTrialFixture();
+    const { client } = trialClient(t);
+    const auth = recoveryAuthority(t.state.hostId, t.a.projectId);
+    auth.decision.recoveryOperators.push('operator');
+    const sender = t.reopen(client, undefined, undefined, auth.authority);
+    await sender.send(t.nonce, t.deadline());
+    t.open().accept(t.f.agree(t.revoke, 'withdraw'));
+    const recorded = await sender.recover(t.nonce);
+    const directory = historyDirectory(t.base.directory);
+    const head = directory + '.head';
+    const original = join(directory, recorded.receipt!);
+    const bytes = readFileSync(original);
+    const recovery = t.read().state.origin!.recovery!;
+    const decision = recovery.decision;
+    for (const bad of [
+      { ...recovery, extra: true },
+      { ...recovery, version: 2 },
+      { ...recovery, role: 'owner' },
+      { ...recovery, actor: 'foreign' },
+      { ...recovery, decision: { ...decision, projectId: 'foreign' } },
+    ]) {
+      const row = JSON.parse(bytes.toString()) as { state: { origin: { recovery: unknown } } };
+      row.state.origin.recovery = bad;
+      const changed = Buffer.from(JSON.stringify(row));
+      const name = recorded.receipt!.split('-')[0] + '-' + digest(changed);
+      renameSync(original, join(directory, name));
+      writeFileSync(join(directory, name), changed);
+      writeFileSync(head, name);
+      expect(t.read().consistent).toBe(false);
+      expect(t.open().status(null)).toMatchObject({
+        unknown: true,
+        hold: true,
+        receipt: { mayHaveSent: true },
+      });
+      await expect(sender.inspect(t.nonce)).rejects.toThrow(/unknown/);
+      renameSync(join(directory, name), original);
+      writeFileSync(original, bytes);
+      writeFileSync(head, recorded.receipt!);
+    }
+    expect(await sender.inspect(t.nonce)).toEqual(recorded);
+    expect(t.open().status(null)).toMatchObject({ unknown: false, hold: true });
+  });
+
+  it('keeps recovery separate from v3 and preserves an ordinary receipt', async () => {
+    const previous = await trialFixture(false);
+    expect(previous.reopen(trialClient(previous).client)).not.toHaveProperty('recover');
+    const t = await verifiedTrialFixture();
+    const { client } = trialClient(t);
+    const auth = recoveryAuthority(t.state.hostId, t.a.projectId);
+    auth.actor.mockReturnValue('owner');
+    const sender = t.reopen(client, undefined, undefined, auth.authority);
+    await sender.send(t.nonce, t.deadline());
+    const ordinary = await sender.record(t.nonce);
+    t.rights.mockReturnValue([]);
+    expect(await sender.recover(t.nonce)).toEqual(ordinary);
+    expect(t.read().state.origin).not.toHaveProperty('recovery');
+  });
 
   it('rejects mismatched TLS trial credentials, rights and cross-version evidence before sending', async () => {
     const t = await verifiedTrialFixture();
@@ -7948,6 +8130,7 @@ describe('host preparation', () => {
                 await test.approve();
                 const nonce = await admission.reserveVerified(deadline());
                 const { service, fingerprint, rights } = await trialService(test, template);
+                const auth = recoveryAuthority(test.state.hostId, test.a.projectId);
                 const sender = () =>
                   service(
                     new sdk.Client({
@@ -7959,26 +8142,52 @@ describe('host preparation', () => {
                     { ...enrolled, currentInstance: reopenStore().current },
                     fingerprint,
                     files,
+                    auth.authority,
                   );
                 await expect(sender().send(nonce, deadline())).rejects.toThrow(/unknown/);
                 const decision = readPreparedHistory(historyDirectory(directory)).state;
                 expect(decision.mayHaveSent).toBe(true);
                 expect(decision.assignment?.instance?.receiptSha256).toBe(pin.receiptSha256);
                 expect(wire.discarded).toEqual(['0']);
+                rights.mockReturnValue([]);
+                // The authenticated Worker operator has no recovery assignment.
+                await expect(sender().recover(nonce)).rejects.toThrow(/unknown/);
                 test.state.operators = [];
                 expect(() => reopenStore().current()).toThrow();
                 const withdrawal = test.open().accept(test.f.agree(revoke, 'withdraw'));
                 expect(withdrawal).toMatchObject({ mayHaveSent: true, independentHold: true });
                 await expect(sender().send(nonce, deadline())).rejects.toThrow();
-                const originalRights = rights();
-                rights.mockReturnValue([]);
                 const found = await sender().inspect(nonce);
                 expect(found).toMatchObject({ revoked: true, receipt: null });
                 await expect(sender().record(nonce)).rejects.toThrow(/unknown/);
-                rights.mockReturnValue(originalRights);
-                const recorded = await sender().record(nonce);
-                expect(recorded.runId).toBe(found.runId);
-                expect(await sender().record(nonce)).toEqual(recorded);
+                const recoveryRole = template ? 'operator' : 'owner';
+                auth.actor.mockReturnValue(template ? 'delegate' : test.state.policyOwner);
+                if (template) auth.decision.recoveryOperators.push('delegate');
+                auth.decision.decisionId = 'assigned';
+                auth.current.mockReturnValueOnce(auth.decision).mockReturnValueOnce({
+                  ...auth.decision,
+                  decisionId: 'revoked',
+                  policyOwner: 'other',
+                  recoveryOperators: [],
+                });
+                await expect(sender().recover(nonce)).rejects.toThrow(/unknown/);
+                expect(
+                  readPreparedHistory(historyDirectory(directory)).state.origin,
+                ).toBeUndefined();
+                auth.decision.decisionId = 'renewed';
+                const recorded = await sender().recover(nonce);
+                expect(recorded).toMatchObject({
+                  runId: found.runId,
+                  recovery: {
+                    role: recoveryRole,
+                    actor: auth.actor(),
+                    decision: { decisionId: auth.decision.decisionId },
+                  },
+                });
+                expect(await sender().recover(nonce)).toEqual(recorded);
+                expect(await sender().inspect(nonce)).toEqual(recorded);
+                await expect(sender().record(nonce)).rejects.toThrow(/unknown/);
+                expect(rights()).toEqual([]);
                 expect(wire.starts).toHaveLength(1);
                 const { runId } = recorded;
                 const receipt = recorded.receipt!;
@@ -8061,6 +8270,8 @@ describe('host preparation', () => {
                   JSON.stringify({
                     verifiedDispatch: {
                       template,
+                      recoveryRole: recorded.recovery!.role,
+                      startRestored: rights().some((right) => right.start),
                       cliExit: cli.code,
                       runId,
                       receipt,

@@ -86,7 +86,7 @@ import {
 } from './taskDispatchLock.js';
 
 import { hostQueues } from './hostQueues.js';
-import { hostStartAdmission } from './hostStartAdmission.js';
+import { hostStartAdmission, type PreparedRecoveryAuthority } from './hostStartAdmission.js';
 import { dispatchOptions, locateOriginal, submitDispatch } from './taskDispatchStart.js';
 
 export { hostStartAdmission };
@@ -1166,10 +1166,12 @@ export function createTaskDispatchService(settings: {
       host: Omit<Parameters<typeof hostStartAdmission>[0], 'directory'>,
       fingerprint: string,
       temporalTls: PrivateTlsFiles,
+      recovery?: PreparedRecoveryAuthority,
     ) {
       return hostStartAdmission({ ...host, directory: root }).verifiedTrial(
         trialSender(fingerprint),
         temporalTls,
+        recovery,
       );
     },
   });

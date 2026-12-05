@@ -14,7 +14,7 @@ import {
   type scopedTaskPolicy,
 } from '../adapters/project/taskBackend.js';
 import type { ArtifactRef } from '../contracts/preparation.js';
-import { exactFields, object, requireContract, text } from '../contracts/project.js';
+import { exactFields, identifier, object, requireContract, text } from '../contracts/project.js';
 import { dispatchFingerprint } from '../adapters/project/taskDispatchTransport.js';
 import type { StartScope } from './taskStartRevocation.js';
 import type { preparedTaskInput } from './taskStartPreview.js';
@@ -104,13 +104,71 @@ export type State = {
   prefix: ArtifactRef;
   reservation: PreparedReservation | null;
   assignment?: PreparedAssignment;
-  origin?: { decision: string; runId: string };
+  origin?: { decision: string; runId: string; recovery?: ReturnType<typeof recoveryEvidence> };
   mayHaveSent: boolean;
   dispatchProgress?: PollProgress;
   receipt: Receipt | null;
 };
 const unknown = 'task-dispatch-origin-unknown';
 const conflict = 'task-dispatch-origin-conflict';
+// The host retains the current owner's decision under a never reused id.
+// This scope is independent of Worker selection and grants no start rights.
+export type RecoveryDecision = {
+  hostId: string;
+  projectId: string;
+  policyOwner: string;
+  decisionId: string;
+  recoveryOperators: string[];
+};
+
+export function recoveryEvidence(
+  target: Binding['target'],
+  value: RecoveryDecision,
+  identity: string,
+) {
+  const decision = structuredClone(value);
+  exactFields(object(decision), [
+    'hostId',
+    'projectId',
+    'policyOwner',
+    'decisionId',
+    'recoveryOperators',
+  ]);
+  const actor = identifier(identity);
+  const { hostId, projectId, policyOwner, decisionId, recoveryOperators } = decision;
+  identifier(policyOwner);
+  identifier(decisionId);
+  requireContract(
+    hostId === target.hostId && projectId === target.projectId && Array.isArray(recoveryOperators),
+    conflict,
+  );
+  for (const operator of recoveryOperators) identifier(operator);
+  requireContract(new Set(recoveryOperators).size === recoveryOperators.length, conflict);
+  const role = actor === policyOwner ? 'owner' : 'operator';
+  requireContract(role === 'owner' || recoveryOperators.includes(actor), conflict);
+  return { version: 1, decision, actor, role };
+}
+
+// A damaged recovery record cannot authorize a Run, but an independent
+// withdrawal in this history must remain visible.
+function validOrigin(state: State, decision: string | undefined) {
+  try {
+    const origin = state.origin!;
+    const expected = { decision: text(decision), runId: text(origin.runId) };
+    if (origin.recovery === undefined) return same(origin, expected);
+    const { actor, decision: authority } = origin.recovery;
+    return (
+      state.preparation?.version === verifiedEvidenceVersion &&
+      same(origin, {
+        ...expected,
+        recovery: recoveryEvidence(state.binding.target, authority, actor),
+      })
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function dispatchOptions(
   workflowId: string,
   taskQueue: string,
@@ -355,7 +413,10 @@ function inspectHistory(directory: string, durable: boolean) {
         decision ??= name;
         assigned ??= current;
       }
-      if (current.origin !== undefined) pinned ??= current;
+      if (current.origin !== undefined && !pinned) {
+        if (!validOrigin(current, decision)) consistent = false;
+        pinned = current;
+      }
       // Keep prohibitions readable even when a later snapshot contradicts the
       // first assignment or origin. Such a chain can never select a Run.
       if (

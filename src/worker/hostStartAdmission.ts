@@ -18,7 +18,10 @@ import {
   type StartScope,
 } from '../client/taskStartRevocation.js';
 import type { ArtifactRef, PrivateTlsFiles } from '../contracts/preparation.js';
-import { parsePrivateTlsFiles } from '../adapters/project/taskDispatchTransport.js';
+import {
+  dispatchFingerprint,
+  parsePrivateTlsFiles,
+} from '../adapters/project/taskDispatchTransport.js';
 import { activePreparedRoute } from '../client/preparedTaskOrigin.js';
 import { preparedReadOptions, withPreparedReader } from '../client/preparedRunEvidence.js';
 import { answerRevocation, type RevocationPipes } from '../client/taskStartRevocationDelivery.js';
@@ -40,6 +43,8 @@ import {
 } from '../adapters/project/taskBackend.js';
 import {
   assignedInstance,
+  recoveryEvidence,
+  type RecoveryDecision,
   fixedAssignment,
   evidenceVersion,
   verifiedEvidenceVersion,
@@ -80,6 +85,24 @@ import {
   withAdmissionLock,
   withPolicyAdmissionLock,
 } from './taskDispatchLock.js';
+
+// Only the trusted host supplies the actor and current owner's decision.
+// Hold both stable under the admission lock through the journal append.
+export type PreparedRecoveryAuthority = {
+  authenticatedActor(): string;
+  current(): RecoveryDecision;
+};
+
+function recoverySummary(evidence: ReturnType<typeof recoveryEvidence>) {
+  // The full delegation stays in the private journal.
+  const {
+    version,
+    actor,
+    role,
+    decision: { hostId, projectId, policyOwner, decisionId },
+  } = evidence;
+  return { version, actor, role, decision: { hostId, projectId, policyOwner, decisionId } };
+}
 
 type Source = ReturnType<typeof nativeTaskSource>;
 type Journal = ReturnType<Source['read']>;
@@ -481,9 +504,21 @@ export function hostStartAdmission(settings: {
     });
   }
 
-  function sdkTrial(sender: TrialSender, files?: PrivateTlsFiles) {
+  function sdkTrial(
+    sender: TrialSender,
+    files?: PrivateTlsFiles,
+    authority?: PreparedRecoveryAuthority,
+  ) {
+    type Action = 'inspect' | 'record' | 'recover';
+    function authorizeRecovery() {
+      requireContract(authority !== undefined, conflict);
+      const actor = authority.authenticatedActor();
+      return recoveryEvidence(binding.target, authority.current(), actor);
+    }
     const trialVersion = files ? verifiedEvidenceVersion : evidenceVersion;
-    function read(startNonce: string, record: boolean) {
+    function read(startNonce: string, action: Action) {
+      const recovery = action === 'recover' ? authorizeRecovery() : undefined;
+      const record = action === 'record';
       const entry = load();
       const { state, decision, names, recorded } = entry;
       requireContract(
@@ -507,7 +542,13 @@ export function hostStartAdmission(settings: {
         if (record) requireContract(same(authorized, registration), conflict);
         options = preparedReadOptions({ route, instance });
         assignment = fixedAssignment(
-          { directory: root, identity: route.taskQueue, fingerprint: sender.fingerprint },
+          {
+            directory: root,
+            identity: route.taskQueue,
+            fingerprint: recovery
+              ? dispatchFingerprint(state.assignment!.sender.fingerprint)
+              : sender.fingerprint,
+          },
           binding,
           state.reservation,
           reserved,
@@ -522,16 +563,26 @@ export function hostStartAdmission(settings: {
           (state.origin === undefined || state.origin.decision === decision),
         conflict,
       );
-      return { assignment, decision, recorded, origin: state.origin, names, state, options };
+      return {
+        assignment,
+        decision,
+        recorded,
+        origin: state.origin,
+        names,
+        state,
+        options,
+        recovery,
+      };
     }
     async function verify(
       open: (assignment: PreparedAssignment) => TrialSender['client'],
       startNonce: string,
       candidate: string | undefined,
-      record: boolean,
+      action: Action,
     ) {
+      const record = action !== 'inspect';
       try {
-        const before = read(startNonce, record);
+        const before = read(startNonce, action);
         const inspect = (client: TrialSender['client']) =>
           verifyPreparedRun(
             client,
@@ -543,18 +594,31 @@ export function hostStartAdmission(settings: {
           ? await withPreparedReader(before.assignment, before.options, inspect)
           : await inspect(open(before.assignment));
         const finish = () => {
-          const current = read(startNonce, record);
-          const origin = { decision: before.decision, runId };
+          const current = read(startNonce, action);
+          // The first receipt owns its authorship, even on an authorized
+          // retry by another operator or the original sender.
+          const origin = current.origin ?? {
+            decision: before.decision,
+            runId,
+            ...(current.recovery && { recovery: current.recovery }),
+          };
           requireContract(
             current.decision === before.decision &&
               same(current.options, before.options) &&
-              (current.origin === undefined || same(current.origin, origin)),
+              same(current.recovery, before.recovery) &&
+              origin.runId === runId,
             conflict,
           );
           const receipt =
             current.recorded ??
             (record ? append(current.names, { ...current.state, origin }, 'record') : null);
-          return { ...origin, receipt, revoked: current.state.receipt !== null };
+          return {
+            decision: origin.decision,
+            runId,
+            ...(origin.recovery && { recovery: recoverySummary(origin.recovery) }),
+            receipt,
+            revoked: current.state.receipt !== null,
+          };
         };
         return record ? assigning(finish) : finish();
       } catch (cause) {
@@ -590,15 +654,17 @@ export function hostStartAdmission(settings: {
               assignment.workflowType,
               assignment.options,
             );
-            return await verify(open, startNonce, text(handle.firstExecutionRunId), false);
+            return await verify(open, startNonce, text(handle.firstExecutionRunId), 'inspect');
           } catch (cause) {
             throw new Error(unknown, { cause });
           }
         }),
       inspect: (startNonce: string, candidate?: string) =>
-        withTrialClient(sender, files, (open) => verify(open, startNonce, candidate, false)),
+        withTrialClient(sender, files, (open) => verify(open, startNonce, candidate, 'inspect')),
       record: (startNonce: string, candidate?: string) =>
-        withTrialClient(sender, files, (open) => verify(open, startNonce, candidate, true)),
+        withTrialClient(sender, files, (open) => verify(open, startNonce, candidate, 'record')),
+      recover: (startNonce: string, candidate?: string) =>
+        withTrialClient(sender, files, (open) => verify(open, startNonce, candidate, 'recover')),
     };
   }
 
@@ -685,10 +751,18 @@ export function hostStartAdmission(settings: {
   const admission = {
     trial: (sender: TrialSender) => {
       const trial = sdkTrial(sender);
-      return { ...trial, send: (nonce: string) => trial.send(nonce) };
+      return {
+        inspect: trial.inspect,
+        record: trial.record,
+        send: (nonce: string) => trial.send(nonce),
+      };
     },
-    verifiedTrial: (sender: TrialSender, files: PrivateTlsFiles) => {
-      const trial = sdkTrial(sender, parsePrivateTlsFiles(files));
+    verifiedTrial: (
+      sender: TrialSender,
+      files: PrivateTlsFiles,
+      recovery?: PreparedRecoveryAuthority,
+    ) => {
+      const trial = sdkTrial(sender, parsePrivateTlsFiles(files), recovery);
       return {
         ...trial,
         send: (nonce: string, deadline: Date) => trial.send(nonce, () => observe(deadline)),
