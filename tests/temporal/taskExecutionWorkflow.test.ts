@@ -1368,7 +1368,15 @@ describe('active task Workflow interruption and draining', () => {
     } as unknown as Context);
     const create = vi.spyOn(Worker, 'create').mockImplementation(async () => {
       const end = deferred<void>();
-      return { run: () => end.promise, shutdown: () => end.resolve(undefined) } as Worker;
+      let state = 'RUNNING';
+      return {
+        run: () => end.promise,
+        getState: () => state,
+        shutdown: () => {
+          state = 'STOPPED';
+          end.resolve(undefined);
+        },
+      } as Worker;
     });
     const host = await createReaderHost(
         {} as NativeConnection,

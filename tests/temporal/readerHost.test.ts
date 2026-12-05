@@ -28,7 +28,7 @@ import {
 } from 'node:fs';
 import * as files from '../../src/adapters/artifacts/files.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { NativeConnection, WorkerOptions } from '@temporalio/worker';
+import type { NativeConnection, Worker, WorkerOptions } from '@temporalio/worker';
 import type {
   ControlledReaderActivities,
   ReaderControlActivities,
@@ -78,12 +78,34 @@ vi.mock('@temporalio/activity', () => ({
   },
 }));
 vi.mock('@temporalio/worker', () => ({ Worker: { create: sdk.create } }));
-function fakeWorker() {
-  let stop!: () => void;
-  const ended = new Promise<void>((resolve) => {
-    stop = resolve;
+function deferred() {
+  let resolve!: () => void, reject!: (error: Error) => void;
+  const promise = new Promise<void>((done, fail) => {
+    resolve = done;
+    reject = fail;
   });
-  return { run: vi.fn(() => ended), shutdown: vi.fn(() => stop()), stop };
+  return { promise, resolve, reject };
+}
+function fakeWorker() {
+  const ended = deferred();
+  let state: ReturnType<Worker['getState']> = 'INITIALIZED';
+  const stop = () => {
+    state = 'STOPPED';
+    ended.resolve();
+  };
+  return {
+    run: vi.fn(() => {
+      state = 'RUNNING';
+      return ended.promise;
+    }),
+    getState: vi.fn(() => state),
+    shutdown: vi.fn(stop),
+    fail(error: Error) {
+      state = 'FAILED';
+      ended.reject(error);
+    },
+    stop,
+  };
 }
 beforeEach(() => {
   vi.resetAllMocks();
@@ -1314,6 +1336,151 @@ describe('shared reader host', () => {
     ).rejects.toThrow('reader-stop-unknown');
     expect(existsSync(join(g.root, 'host-owner'))).toBe(true);
   });
+  it.each(['reader', 'finalizer'])(
+    'joins all runs after %s failure and preserves the first error',
+    async (side) => {
+      const reader = fakeWorker(),
+        control = fakeWorker(),
+        finalizer = fakeWorker();
+      sdk.create.mockResolvedValueOnce(control).mockResolvedValueOnce(reader);
+      const { host, root } = await fixture();
+      const owner = join(root, 'host-owner'),
+        original = readFileSync(owner);
+      const failed = side === 'reader' ? reader : finalizer;
+      const late = side === 'reader' ? finalizer : reader;
+      const primary = new Error(side);
+      const stopping = deferred();
+      control.shutdown.mockImplementation(() => {
+        control.stop();
+        throw Error('shutdown');
+      });
+      late.shutdown.mockImplementation(stopping.resolve);
+      const closed = vi.fn();
+      const result = host
+        .runUntil(async () => {
+          failed.fail(primary);
+          return new Promise(() => {});
+        }, finalizer)
+        .finally(closed);
+      const checked = expect(result).rejects.toMatchObject({
+        cause: primary,
+        errors: [primary, expect.objectContaining({ message: 'shutdown' })],
+      });
+      await stopping.promise;
+      expect(failed.shutdown).not.toHaveBeenCalled();
+      expect(control.shutdown).toHaveBeenCalledOnce();
+      expect(closed).not.toHaveBeenCalled();
+      expect(readFileSync(owner)).toEqual(original);
+      late.stop();
+      await checked;
+      expect(closed).toHaveBeenCalledOnce();
+      expect(readFileSync(owner)).toEqual(original);
+    },
+  );
+  it('keeps the callback failure and a rejected native cleanup even after STOPPED', async () => {
+    const { host, root } = await fixture(),
+      finalizer = fakeWorker();
+    const primary = Error('callback'),
+      native = Error('native cleanup');
+    finalizer.shutdown.mockImplementation(() => {
+      finalizer.getState.mockReturnValue('STOPPED');
+      finalizer.fail(native);
+    });
+    await expect(
+      host.runUntil(() => {
+        throw primary;
+      }, finalizer),
+    ).rejects.toMatchObject({ cause: primary, errors: [primary, native] });
+    expect(existsSync(join(root, 'host-owner'))).toBe(true);
+  });
+  it('joins a draining finalizer before releasing ownership and returning the callback value', async () => {
+    const { host, root } = await fixture(),
+      finalizer = fakeWorker();
+    const owner = join(root, 'host-owner');
+    const draining = deferred();
+    finalizer.getState.mockImplementationOnce(() => {
+      draining.resolve();
+      return 'DRAINING';
+    });
+    const result = host.runUntil(async () => 42, finalizer);
+    await draining.promise;
+    expect(existsSync(owner)).toBe(true);
+    expect(finalizer.shutdown).not.toHaveBeenCalled();
+    finalizer.stop();
+    expect(await result).toBe(42);
+    expect(existsSync(owner)).toBe(false);
+    await expect(host.runUntil(async () => {})).rejects.toThrow('reader-host-already-started');
+  });
+  it.each(['start', 'shutdown', 'run', 'state'])(
+    'retains ownership on %s failure even during cleanup',
+    async (mode) => {
+      const first = fakeWorker(),
+        second = fakeWorker();
+      sdk.create.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+      const { host, root } = await fixture();
+      const callback = vi.fn(async () => {});
+      if (mode === 'start')
+        second.run.mockImplementation(() => {
+          throw Error('start');
+        });
+      if (mode === 'shutdown')
+        first.shutdown.mockImplementation(() => {
+          first.stop();
+          throw Error('shutdown');
+        });
+      if (mode === 'run') first.shutdown.mockImplementation(() => first.fail(Error('run')));
+      if (mode === 'state') first.getState.mockReturnValueOnce('RUNNING').mockReturnValue('FAILED');
+      await expect(host.runUntil(callback)).rejects.toThrow(
+        mode === 'state' ? 'reader-host-stop-unconfirmed' : mode,
+      );
+      expect(first.shutdown).toHaveBeenCalledOnce();
+      if (mode === 'start') expect(callback).not.toHaveBeenCalled();
+      else expect(second.shutdown).toHaveBeenCalledOnce();
+      expect(existsSync(join(root, 'host-owner'))).toBe(true);
+    },
+  );
+  it('keeps a foreign owner and reports both construction and rollback failures', async () => {
+    const f = controlFixture(),
+      root = join(f.root, 'host'),
+      owner = join(root, 'host-owner');
+    const primary = Error('construction');
+    sdk.create.mockImplementationOnce(async () => {
+      writeFileSync(owner, 'foreign');
+      throw primary;
+    });
+    await expect(
+      createReaderHost(
+        connection,
+        'q',
+        'w',
+        [{ registration: f.registration, rpc: f.rpc, authority: f.authority }],
+        f.profile,
+        root,
+        1,
+      ),
+    ).rejects.toMatchObject({
+      cause: primary,
+      errors: [primary, expect.objectContaining({ message: 'reader-host-owner-changed' })],
+    });
+    expect(readFileSync(owner, 'utf8')).toBe('foreign');
+  });
+  it('releases ownership after partial worker construction', async () => {
+    const f = controlFixture(),
+      root = join(f.root, 'host');
+    sdk.create.mockResolvedValueOnce(fakeWorker()).mockRejectedValueOnce(Error('partial'));
+    await expect(
+      createReaderHost(
+        connection,
+        'q',
+        'w',
+        [{ registration: f.registration, rpc: f.rpc, authority: f.authority }],
+        f.profile,
+        root,
+        1,
+      ),
+    ).rejects.toThrow('partial');
+    expect(existsSync(join(root, 'host-owner'))).toBe(false);
+  });
   it('releases on worker construction failure, propagates unexpected stop, and preserves a changed owner', async () => {
     const f = controlFixture(),
       root = join(f.root, 'host');
@@ -1331,7 +1498,7 @@ describe('shared reader host', () => {
     ).rejects.toThrow('connection');
     expect(existsSync(join(root, 'host-owner'))).toBe(false);
     const worker = fakeWorker();
-    sdk.create.mockResolvedValue(worker);
+    sdk.create.mockResolvedValueOnce(worker);
     const host = await createReaderHost(
       connection,
       'q',

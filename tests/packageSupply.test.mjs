@@ -806,8 +806,10 @@ if (process.argv[2] === '--version') {
   writeFileSync(
     hook,
     `
-    import { readFileSync } from 'node:fs';
+    import { existsSync, readFileSync } from 'node:fs';
     import { Worker, Runtime, NativeConnection } from '@temporalio/worker';
+    const fail = process.env.FAIL_FINALIZER === 'yes';
+    let joined = 0;
     Runtime.install = () => {};
     NativeConnection.connect = async (options) => {
       const {deepStrictEqual} = await import('node:assert');
@@ -817,16 +819,41 @@ if (process.argv[2] === '--version') {
           clientCertPair:{crt:Buffer.from('secret-cert'),key:Buffer.from('secret-key')}};
       }
       deepStrictEqual(options, expected);
-      return {close() {}};
+      return {close() {
+        deepStrictEqual(joined, workers.length);
+        deepStrictEqual(existsSync('state/host-owner'), fail);
+        if (fail) throw Error('close-after-join');
+      }};
     };
     const workers = [];
     Worker.create = async ({identity, taskQueue, workflowsPath, activities}) => {
       workers.push({identity, taskQueue, workflows: !!workflowsPath, activities: !!activities});
-      const {promise, resolve} = Promise.withResolvers();
-      return {run: () => promise, shutdown: resolve, runUntil() {
-        const owner = JSON.parse(readFileSync('state/host-owner'));
-        console.log(JSON.stringify({owner, workers}));
-      }};
+      const {promise, resolve, reject} = Promise.withResolvers();
+      let state = 'INITIALIZED';
+      return {
+        getState: () => state,
+        run() {
+          state = 'RUNNING';
+          if (taskQueue === 'archive') {
+            const owner = JSON.parse(readFileSync('state/host-owner'));
+            console.log(JSON.stringify({owner, workers}));
+            if (fail) {
+              state = 'FAILED';
+              reject(Error('finalizer-failed'));
+            } else process.emit('SIGTERM');
+          }
+          return promise.finally(() => { joined++; });
+        },
+        shutdown() {
+          if (state !== 'RUNNING') throw Error('already stopped');
+          state = 'STOPPING';
+          setImmediate(() => {
+            if (!existsSync('state/host-owner')) return reject(Error('early release'));
+            state = 'STOPPED';
+            resolve();
+          });
+        }
+      };
     };
   `,
   );
@@ -862,6 +889,14 @@ if (process.argv[2] === '--version') {
   }
   assert.equal(actual.length, expected.pollers.length);
   assert.deepEqual(new Set(actual), new Set(expected.pollers));
+  const failed = spawnSync(process.execPath, ['--import', hook, worker, '--run', temporary], {
+    cwd: temporary,
+    env: { ...process.env, FAIL_FINALIZER: 'yes' },
+    encoding: 'utf8',
+  });
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /Error: finalizer-failed/u);
+  assert.match(failed.stderr, /Error: close-after-join/u);
   save(file, registration);
   for (const clientVersion of ['0.169.1', '0.171.0-alpha.13.1']) {
     save(join(temporary, 'worker.json'), {

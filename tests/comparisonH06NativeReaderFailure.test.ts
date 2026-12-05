@@ -386,7 +386,15 @@ it('observes the actual derived preflight, review input and host-published Reade
     const ended = new Promise<void>((resolve) => {
       stop = resolve;
     });
-    return { run: () => ended, shutdown: () => stop() };
+    let state = 'RUNNING';
+    return {
+      run: () => ended,
+      getState: () => state,
+      shutdown: () => {
+        state = 'STOPPED';
+        stop();
+      },
+    };
   });
   rmSync(f.admissionPath);
   const host = await createReaderHost(

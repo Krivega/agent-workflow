@@ -79,12 +79,15 @@ replace(Worker, 'create', async (options) => {
   const ended = new Promise((resolve) => {
     stop = resolve;
   });
+  let state = 'RUNNING';
   return {
+    getState: () => state,
     run() {
       counters.capturedWorkerRuns++;
       return ended;
     },
     shutdown() {
+      state = 'STOPPED';
       counters.capturedWorkerShutdowns++;
       stop();
     },

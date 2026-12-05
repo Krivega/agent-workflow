@@ -878,38 +878,82 @@ export async function createReaderHost(
       );
     }
   } catch (failure) {
-    if (continued === null) release();
-    else continued.restoreFormer();
+    // Worker.create alone cannot poll. Restore the previous ownership without
+    // starting any partially constructed Worker just to release its SDK resources.
+    try {
+      if (continued === null) release();
+      else continued.restoreFormer();
+    } catch (rollback) {
+      throw new AggregateError([failure, rollback], 'reader-host-setup-rollback-failed', {
+        cause: failure,
+      });
+    }
     throw failure;
   }
+  let started = false;
   return {
     identity,
     taskAdmissionsDirectory,
-    async runUntil<T>(run: () => Promise<T>): Promise<T> {
-      const runs = workers.map((worker) => worker.run());
-      const stopped = Promise.all(runs).then(() => {
-        throw new Error('reader-host-stopped');
-      });
+    async runUntil<T>(
+      run: () => Promise<T>,
+      finalizer?: Pick<Worker, 'run' | 'shutdown' | 'getState'>,
+    ): Promise<T> {
+      requireContract(!started, 'reader-host-already-started');
+      started = true;
+      const group = finalizer === undefined ? workers : [...workers, finalizer];
+      const runs: Promise<void>[] = [];
+      let result: { value: T } | { failure: unknown };
       try {
-        return await Promise.race([run(), stopped]);
-      } finally {
-        closing = true;
-        let confirmed = false;
+        for (const worker of group) runs.push(worker.run());
+        const stopped = Promise.race(runs).then(() => {
+          throw new Error('reader-host-stopped');
+        });
+        result = { value: await Promise.race([(async () => run())(), stopped]) };
+      } catch (failure) {
+        result = { failure };
+      }
+      closing = true;
+      const settled = Promise.allSettled(runs);
+      const errors: unknown[] = [];
+      try {
+        await Promise.allSettled(admissions);
+        for (const entry of registrations.values()) await entry.tasks?.stopAll();
+        for (const entry of registrations.values()) await entry.audits?.stopAll();
+        for (const { input, permit, controls } of admitted.values()) {
+          const revision = await controls.freezeReader(input, permit);
+          await controls.stopReader(input, permit, revision);
+        }
+      } catch (failure) {
+        errors.push(failure);
+      }
+      for (const worker of group.slice(0, runs.length)) {
         try {
-          await Promise.allSettled(admissions);
-          for (const entry of registrations.values()) await entry.tasks?.stopAll();
-          for (const entry of registrations.values()) await entry.audits?.stopAll();
-          for (const { input, permit, controls } of admitted.values()) {
-            const revision = await controls.freezeReader(input, permit);
-            await controls.stopReader(input, permit, revision);
-          }
-          confirmed = true;
-        } finally {
-          for (const worker of workers) worker.shutdown();
-          await Promise.allSettled(runs);
-          if (confirmed) release();
+          if (worker.getState() === 'RUNNING') worker.shutdown();
+        } catch (failure) {
+          errors.push(failure);
         }
       }
+      // STOPPED precedes native finalization and connection release in the SDK.
+      for (const outcome of await settled) {
+        if (outcome.status === 'rejected') errors.push(outcome.reason);
+      }
+      if (errors.length === 0 && runs.length === group.length) {
+        try {
+          requireContract(
+            group.every((worker) => worker.getState() === 'STOPPED'),
+            'reader-host-stop-unconfirmed',
+          );
+          release();
+        } catch (failure) {
+          errors.push(failure);
+        }
+      }
+      const failures = [...new Set('failure' in result ? [result.failure, ...errors] : errors)];
+      if (failures.length > 1)
+        throw new AggregateError(failures, 'reader-host-multiple-failures', { cause: failures[0] });
+      if ('failure' in result) throw result.failure;
+      if (failures.length > 0) throw failures[0];
+      return result.value;
     },
   };
 }

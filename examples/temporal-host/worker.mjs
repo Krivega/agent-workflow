@@ -541,6 +541,7 @@ if (instance) {
     );
     const readers = [];
     const grantReaders = [];
+    const failures = [];
     try {
       const projects = [];
       for (const { registration, threadId, retainedStartApproval, grantOptions } of entries) {
@@ -631,14 +632,20 @@ if (instance) {
               route.namespace,
               host.identity,
             );
-      await host.runUntil(async () => {
-        if (finalizer === undefined) await stopped;
-        else await finalizer.runUntil(() => stopped);
-      });
+      await host.runUntil(() => stopped, finalizer);
+    } catch (failure) {
+      failures.push(failure);
     } finally {
-      for (const rpc of readers) rpc.close();
-      await Promise.all(grantReaders.map((reader) => reader.close()));
-      await connection.close();
+      for (const resource of [...readers, ...grantReaders, connection]) {
+        try {
+          await resource.close();
+        } catch (failure) {
+          failures.push(failure);
+        }
+      }
     }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1)
+      throw new AggregateError(failures, 'Worker host and cleanup failed', { cause: failures[0] });
   }
 }

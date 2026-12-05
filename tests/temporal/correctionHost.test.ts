@@ -23,7 +23,15 @@ function fakeWorker() {
   const ended = new Promise<void>((done) => {
     stop = done;
   });
-  return { run: () => ended, shutdown: () => stop() };
+  let state = 'RUNNING';
+  return {
+    run: () => ended,
+    getState: () => state,
+    shutdown: () => {
+      state = 'STOPPED';
+      stop();
+    },
+  };
 }
 beforeEach(() => {
   vi.resetAllMocks();
