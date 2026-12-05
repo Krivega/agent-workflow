@@ -116,14 +116,22 @@ function parseBackendBinding(value: unknown): BackendBinding {
   };
 }
 
-export function taskBackendHome(workspace: string): string {
+export function taskBackendHome(workspace: string, monotonicDeadlineMs?: number): string {
   const root = realpathSync(workspace);
-  const common = backendGit(root, ['rev-parse', '--git-common-dir']).trim();
+  const common = backendGit(root, ['rev-parse', '--git-common-dir'], monotonicDeadlineMs).trim();
   return join(realpathSync(resolve(root, common)), 'agent-workflow');
 }
 
-function backendGit(root: string, args: string[]) {
+function backendGit(root: string, args: string[], monotonicDeadlineMs?: number) {
+  const timeout =
+    monotonicDeadlineMs === undefined
+      ? undefined
+      : Math.floor(monotonicDeadlineMs - performance.now());
+  // A zero timeout disables the limit. A stopped Git cannot handle SIGTERM.
+  if (timeout !== undefined)
+    requireContract(Number.isSafeInteger(timeout) && timeout > 0, 'backend-git-deadline');
   return execFileSync('git', args, {
+    ...(timeout === undefined ? {} : { timeout, killSignal: 'SIGKILL' as const }),
     cwd: root,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],

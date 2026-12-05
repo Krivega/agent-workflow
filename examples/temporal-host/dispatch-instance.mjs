@@ -55,6 +55,7 @@ function observation(bytes, expected, local) {
 
 export function dispatchInstanceInputs(root, privatePath, expected) {
   const end = performance.now() + 120000;
+  const backendHome = (workspace) => taskBackendHome(workspace, end);
   const fail = () => {
     console.error('dispatch-instance-unverified');
     process.exit(1);
@@ -91,6 +92,7 @@ export function dispatchInstanceInputs(root, privatePath, expected) {
   }
   return {
     json,
+    backendHome,
     async check(local, entries) {
       function directoryId(path) {
         assert.equal(realpathSync(path), path);
@@ -104,8 +106,8 @@ export function dispatchInstanceInputs(root, privatePath, expected) {
           if (retainedStartApproval === undefined) return { primary };
           const { workspace } = retainedStartApproval;
           const retained = directoryId(workspace);
-          const backend = taskBackendHome(workspaceRoot);
-          assert.equal(taskBackendHome(workspace), backend);
+          const backend = backendHome(workspaceRoot);
+          assert.equal(backendHome(workspace), backend);
           return { primary, retained, commonGit: directoryId(dirname(backend)) };
         });
       }

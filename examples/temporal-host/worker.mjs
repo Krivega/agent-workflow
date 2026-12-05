@@ -230,7 +230,8 @@ const entries = config.projects.map(
           isAbsolute(workspace) &&
           realpathSync(workspace) === workspace,
       );
-      assert.equal(taskBackendHome(workspace), taskBackendHome(registration.workspaceRoot));
+      const backendHome = instance?.backendHome ?? taskBackendHome;
+      assert.equal(backendHome(workspace), backendHome(registration.workspaceRoot));
       const binding = parseTaskStartPrincipal(principal);
       assert.equal(binding.threadId, threadId);
       assert.equal(binding.owner, registration.owner);

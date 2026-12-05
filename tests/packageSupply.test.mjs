@@ -411,7 +411,16 @@ function checkDispatchInstance(root, host, worker, configuration, save) {
     import { appendFileSync, cpSync, renameSync, writeFileSync } from 'node:fs';
     import { Connection } from '@temporalio/client';
     const timer = globalThis.setTimeout;
-    globalThis.setTimeout = (fn,ms,...args) => timer(fn,ms===2000?0:ms===120000 && process.env.FAIL==='hang'?250:ms,...args);
+    function stallGit() {
+      // Leave one second on the command's original monotonic clock.
+      const now=performance.now.bind(performance);
+      Object.defineProperty(performance,'now',{value:()=>now()+119000});
+      process.env.PATH=process.env.STALL_BIN+':'+process.env.PATH;
+    }
+    globalThis.setTimeout = (fn,ms,...args) => {
+      if(ms===120000 && process.env.STALL_AT==='initial') stallGit();
+      return timer(fn,ms===2000?0:ms===120000 && process.env.FAIL==='hang'?250:ms,...args);
+    };
     Connection.lazy = ({address,tls}) => {
       writeFileSync(${JSON.stringify(closed)},'opened');
       assert.equal(address,'127.0.0.1:7233');
@@ -425,6 +434,7 @@ function checkDispatchInstance(root, host, worker, configuration, save) {
         }},
         close: async () => {
           writeFileSync(${JSON.stringify(closed)},'closed');
+          if(process.env.STALL_AT==='recheck') stallGit();
           if(process.env.CHANGE) appendFileSync(process.env.CHANGE,' ');
           if(process.env.REPLACE_DIRECTORY) {
             const path=process.env.REPLACE_DIRECTORY;
@@ -596,6 +606,34 @@ function checkDispatchInstance(root, host, worker, configuration, save) {
   };
   save(settings, parsed);
   assert.equal(current().status, 0);
+  const bin = join(host, 'stall-bin');
+  mkdirSync(bin);
+  const marker = join(bin, 'state');
+  writeFileSync(
+    join(bin, 'git'),
+    `#!${process.execPath}
+    const fs=require('node:fs');
+    process.on('SIGTERM',()=>{});
+    fs.writeFileSync(${JSON.stringify(marker)},String(process.pid));
+    setTimeout(()=>{
+      fs.writeFileSync(${JSON.stringify(marker)},'survived');
+      console.error('private-git-error');
+      process.exit(1);
+    },2000);
+  `,
+    { mode: 0o700 },
+  );
+  const stalled = ['initial', 'recheck'].map((STALL_AT) => {
+    rmSync(marker, { force: true });
+    failed(current({ STALL_AT, STALL_BIN: bin }));
+    if (STALL_AT === 'initial') assert.throws(() => readFileSync(closed), { code: 'ENOENT' });
+    else assert.equal(readFileSync(closed, 'utf8'), 'closed');
+    return readFileSync(marker, 'utf8');
+  });
+  for (const pid of stalled) {
+    assert.match(pid, /^[1-9][0-9]*$/u);
+    assert.throws(() => process.kill(Number(pid), 0), { code: 'ESRCH' });
+  }
   for (const directory of [retained, primary, join(primary, '.git')]) {
     failed(current({ REPLACE_DIRECTORY: directory }));
     assert.equal(readFileSync(closed, 'utf8'), 'closed');

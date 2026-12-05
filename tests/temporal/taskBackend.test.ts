@@ -577,6 +577,17 @@ describe('immutable task backend assignment', () => {
     });
     expect(reserveTaskBackend(f.root, f.row, { card: f.card })).toEqual(f.row);
   });
+  it('bounds Git discovery by the remaining monotonic deadline and refuses an expired budget', () => {
+    const f = fixture();
+    expect(taskBackendHome(f.root, performance.now() + 5000)).toBe(f.home);
+    const options = vi.mocked(child.execFileSync).mock.calls.at(-1)?.[2];
+    expect(options?.killSignal).toBe('SIGKILL');
+    expect(options?.timeout).toBeGreaterThan(0);
+    expect(options?.timeout).toBeLessThanOrEqual(5000);
+    const calls = vi.mocked(child.execFileSync).mock.calls.length;
+    expect(() => taskBackendHome(f.root, performance.now())).toThrow('backend-git-deadline');
+    expect(child.execFileSync).toHaveBeenCalledTimes(calls);
+  });
   it('rejects inherited Git redirection and does not hide discovery failures', () => {
     const f = fixture(),
       other = fixture();
