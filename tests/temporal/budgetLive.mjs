@@ -25,6 +25,7 @@ import { readerKey } from '../../dist/policy/readerControl.js';
 
 const workflowsPath = fileURLToPath(new URL('./budgetLiveWorkflow.mjs', import.meta.url));
 const mismatch = 'Error: task-budget-run-mismatch';
+const wrongRoute = 'Error: task-execution-route-mismatch';
 const exhausted = 'Error: reader-model-budget-exhausted';
 
 export async function exerciseBudget({
@@ -39,7 +40,23 @@ export async function exerciseBudget({
 }) {
   const root = join(evidence, 'host'),
     directory = join(root, 'turn-credits'),
-    taskQueue = 'budget-live';
+    taskQueue = 'budget-live',
+    reviewQueue = 'budget-review';
+  // Only queue registration is exercised. No dispatch endpoint or TLS files are used.
+  const routedProject = {
+    ...project,
+    registration: {
+      ...project.registration,
+      taskDispatch: {
+        url: 'https://localhost/',
+        ca: '/unused',
+        cert: '/unused',
+        key: '/unused',
+        serverFingerprint: 'a'.repeat(64),
+        roleQueues: { ReviewWorkflow: reviewQueue },
+      },
+    },
+  };
   const runs = {},
     inputs = new Map(),
     replayed = [],
@@ -57,8 +74,11 @@ export async function exerciseBudget({
       },
     };
   }
+  function gateFor(managed) {
+    return taskGateBinding(managed, source, profile, artifactRoot, 'unused').directory;
+  }
   function stopped(managed) {
-    const gate = taskGateBinding(managed, source, profile, artifactRoot, 'unused').directory;
+    const gate = gateFor(managed);
     const ref = JSON.parse(readFileSync(join(gate, 'stopped.json'), 'utf8'));
     const receipt = read(ref);
     assert.equal(receipt.kind, 'task-not-started');
@@ -75,7 +95,7 @@ export async function exerciseBudget({
       environment.nativeConnection,
       taskQueue,
       workflowsPath,
-      [project],
+      [routedProject],
       profile,
       root,
       limit,
@@ -85,11 +105,11 @@ export async function exerciseBudget({
     );
     assert.equal(existsSync(join(root, 'host-owner')), false);
   }
-  async function start(workflowId, rounds, managed = input) {
+  async function start(workflowId, rounds, managed = input, controlQueue) {
     const handle = await environment.client.workflow.start('BudgetProbe', {
       workflowId,
       taskQueue,
-      args: [managed, rounds],
+      args: controlQueue ? [managed, rounds, controlQueue] : [managed, rounds],
       workflowExecutionTimeout: '3 minutes',
     });
     inputs.set(workflowId, managed);
@@ -120,11 +140,16 @@ export async function exerciseBudget({
       const task = event.activityTaskScheduledEventAttributes;
       if (task) {
         scheduled.set(String(event.eventId), task.activityType.name);
-        if (task.activityType.name === 'prepareTaskExecution')
+        if (task.activityType.name === 'prepareTaskExecution') {
+          assert.equal(
+            task.taskQueue.name,
+            (handle.workflowId === 'role' ? reviewQueue : taskQueue) + '.control',
+          );
           assert.deepEqual(
             JSON.parse(Buffer.from(task.input.payloads[0].data).toString()),
             inputs.get(handle.workflowId),
           );
+        }
       }
       const result =
         event.activityTaskCompletedEventAttributes ?? event.activityTaskFailedEventAttributes;
@@ -178,9 +203,44 @@ export async function exerciseBudget({
     ['legacy', 2],
   ]) {
     await host(3, async () => {
-      const old = await start(taskId, [round(taskId + '-load')], task(taskId));
+      const managed = task(taskId);
+      const admissionPath = join(gateFor(managed), 'execution-admission.json');
+      if (retained) {
+        // Leave STOP to the positive control so it can use this exact input and gate.
+        exact(retained, 3, 1);
+        assert.throws(() => readFileSync(admissionPath), { code: 'ENOENT' });
+        const role = await start('role', null, managed, reviewQueue + '.control');
+        try {
+          await assert.rejects(
+            role.result(),
+            (error) => error.cause?.cause?.message === wrongRoute,
+          );
+        } finally {
+          // Retain the primary events even if a regression changes the returned error.
+          await history(role, [['prepareTaskExecution', wrongRoute]], retained);
+        }
+        assert.throws(() => readFileSync(admissionPath), { code: 'ENOENT' });
+        const after = captureTaskBudget(directory, store, null);
+        assert.deepEqual(after, retained);
+        exact(after, 3, 1);
+        save('role-refusal.json', {
+          admissionPath,
+          admission: null,
+          before: retained,
+          after,
+          simulatedStarts: starts(),
+        });
+      }
+      const old = await start(taskId, [round(taskId + '-load')], managed);
       const result = await old.result();
-      if (retained) assert.deepEqual(result.receipts[0].before, retained);
+      if (retained) {
+        assert.notEqual(runs.role, runs.legacy);
+        assert.deepEqual(result.receipts[0].before, retained);
+        const admission = JSON.parse(readFileSync(admissionPath, 'utf8'));
+        assert.deepEqual(admission, result.receipts[0].admission);
+        assert.equal(read(admission).kind, 'task-execution-admission');
+        assert.deepEqual(read(admission).input, managed);
+      }
       exact(result.final, 3, used);
       assert.equal(read(result.stop).confirmed, true);
       await history(old, [...success, 'stopLocalTask']);

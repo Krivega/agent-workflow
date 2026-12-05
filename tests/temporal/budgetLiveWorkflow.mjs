@@ -8,12 +8,12 @@ import {
   workflowInfo,
 } from '@temporalio/workflow';
 
-export async function BudgetProbe(input, rounds) {
+export async function BudgetProbe(input, rounds, controlQueue) {
   const options = { startToCloseTimeout: '1 minute', retry: { maximumAttempts: 1 } };
   const models = proxyActivities(options);
   const controls = proxyActivities({
     ...options,
-    taskQueue: workflowInfo().taskQueue + '.control',
+    taskQueue: controlQueue ?? workflowInfo().taskQueue + '.control',
   });
   const receipts = [];
   let releases = 0;
@@ -28,7 +28,7 @@ export async function BudgetProbe(input, rounds) {
     const session = await models.createReader(reader, prepared, epoch);
     return models.loadReader(reader, prepared, session, epoch);
   }
-  // Probe the identical input without issuing STOP against the waiting task.
+  // Probe the identical input without issuing STOP against the other Run.
   if (rounds === null) return controls.prepareTaskExecution(input);
   if (!rounds.length) {
     try {
