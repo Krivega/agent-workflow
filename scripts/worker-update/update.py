@@ -155,11 +155,24 @@ def snapshot(path):
     return (info.st_dev, info.st_ino, info.st_ctime_ns, digest)
 
 
+def tls_files(configuration):
+    if 'temporalTls' not in configuration:
+        return []
+    files = configuration['temporalTls']
+    require(isinstance(files, dict) and set(files) == {'ca', 'cert', 'key'}
+            and all(isinstance(path, str) and Path(path).is_absolute() for path in files.values()),
+            'Invalid Temporal TLS paths')
+    return [Path(path) for path in files.values()]
+
+
 def inputs(host, plist, package, args):
     settings = host / 'worker.json'
     paths = [plist, args.lockfile, package / 'yarn.lock', settings, args.receipt]
     fixed = {path: snapshot(path) for path in paths}
-    for project in parse(settings.read_bytes())['projects']:
+    configuration = parse(settings.read_bytes())
+    for path in tls_files(configuration):
+        fixed[path] = snapshot(path)
+    for project in configuration['projects']:
         file = Path(project['file'])
         fixed[file] = snapshot(file)
     return fixed
@@ -270,7 +283,9 @@ def update(args, scratch):
 
     def temporal(root, configuration, current=None, observer_root=None, retry=False):
         route, exact = configuration
-        command = [node, TOOLS / 'verify-temporal.mjs', root, json.dumps(route), args.receipt, args.artifacts]
+        settings_file = host / 'worker.json'
+        command = [node, TOOLS / 'verify-temporal.mjs', root, json.dumps(route), args.receipt,
+                   args.artifacts, settings_file, fixed[settings_file][-1]]
         if current is not None:
             command.append(json.dumps(current[1]))
             if exact:
@@ -308,6 +323,10 @@ def update(args, scratch):
     subprocess.run([node, stage / relative, '--check-writer', host], check=True)
     protected = [host / 'state', host / 'worker.json', args.receipt, args.artifacts]
     configuration = parse((host / 'worker.json').read_bytes())
+    tls = tls_files(configuration)
+    # macOS may resolve differently cased names to the same package directory.
+    require(not any(parent.samefile(package) for path in tls for parent in path.resolve().parents),
+            'Protected Temporal TLS data inside installation')
     protected.extend(Path(configuration[key]) for key in ('codexHome', 'codexBinary'))
     for project in configuration['projects']:
         file = Path(project['file'])
@@ -319,7 +338,7 @@ def update(args, scratch):
     stable(original, previous)
     temporal(package, source, previous, source_observer)
     stable(original, previous)
-    if any(source[0][k] != target[0][k] for k in ('address', 'namespace')):
+    if tls or any(source[0][k] != target[0][k] for k in ('address', 'namespace')):
         temporal(stage, target)
     tunnel = job_pid('com.krivega.agent-workflow.tnas-tunnel')
     subprocess.run([sys.executable, '-I', TOOLS / 'verify-local.py', 'processes', host, str(old), str(tunnel)], check=True)

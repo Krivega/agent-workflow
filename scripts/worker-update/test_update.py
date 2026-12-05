@@ -122,6 +122,45 @@ class WorkerUpdateTest(unittest.TestCase):
             self.result = update.update(self.args, Path(scratch))
         return commands
 
+    def tls(self, directory=None):
+        files = {name: str((directory or self.host) / name) for name in ('ca', 'cert', 'key')}
+        for path in files.values():
+            Path(path).write_text('private-material')
+        settings = self.host / 'worker.json'
+        settings.write_text(json.dumps(dict(json.loads(settings.read_bytes()), temporalTls=files)))
+        return files
+
+    def test_tls_every_observation_including_retry_and_unchanged(self):
+        self.tls()
+        self.candidate(True, content='same-route')
+        def retry(*argv):
+            if len(self.events) == 4:
+                raise update.subprocess.CalledProcessError(1, argv)
+        self.hook = retry
+        self.switch()
+        self.switch()
+        self.assertEqual(len(self.events), 6)
+        settings = self.host / 'worker.json'
+        for argv in self.events:
+            self.assertEqual(argv[6:8], [settings, hashlib.sha256(settings.read_bytes()).hexdigest()])
+            self.assertNotIn('private-material', str(argv))
+
+    def test_tls_changes_stop_switch(self):
+        for name, file in self.tls().items():
+            with self.subTest(name=name):
+                self.hook = lambda *argv: Path(file).write_bytes(Path(file).read_bytes())
+                with self.assertRaisesRegex(ValueError, 'changed'):
+                    self.switch()
+                self.assertEqual(self.worker.read_text(), 'old')
+                self.assertTrue(self.owner.exists())
+
+    def test_tls_inside_package_is_protected(self):
+        files = self.tls(self.package)
+        with self.assertRaisesRegex(ValueError, 'Protected'):
+            self.switch()
+        self.assertTrue(Path(files['key']).exists())
+        self.assertFalse(self.events)
+
     def test_exact_replacement_only(self):
         self.candidate(True)
         self.args.apply = False

@@ -269,8 +269,15 @@ function checkUpdateObservation(root, temporary, configuration, owner, identity)
     const identity = ${JSON.stringify(identity)};
     const pairs = [...configuration.pollers];
     const mode = process.env.OBSERVE_CASE;
-    const Connection = { connect({address}) {
-      assert.equal(address, configuration.address);
+    const Connection = { connect(options) {
+      console.error('connect-attempt');
+      const expected = {address:configuration.address,connectTimeout:5000};
+      if (mode.startsWith('tls')) {
+        expected.tls = {serverRootCACertificate:Buffer.from('secret-ca'),
+          clientCertPair:{crt:Buffer.from('secret-cert'),key:Buffer.from('secret-key')}};
+      }
+      assert.deepEqual(options, expected);
+      if (mode === 'tls-error') throw Error('secret-key');
       return {
         withDeadline: (_, fn) => fn(),
         healthService: { check: () => ({status:1}) },
@@ -305,7 +312,31 @@ function checkUpdateObservation(root, temporary, configuration, owner, identity)
     require.cache[require.resolve('@temporalio/client')] = {loaded:true,exports:{Client,Connection}};
   `,
   );
-  for (const mode of ['ok', 'partial', 'history', 'close']) {
+  const settings = join(temporary, 'update-worker.json');
+  const temporalTls = Object.fromEntries(
+    ['ca', 'cert', 'key'].map((name) => {
+      const path = join(temporary, 'update-' + name);
+      writeFileSync(path, 'secret-' + name, { mode: 0o600 });
+      return [name, path];
+    }),
+  );
+  for (const mode of [
+    'ok',
+    'partial',
+    'history',
+    'close',
+    'tls',
+    'tls-error',
+    'tls-public',
+    'tls-old',
+    'tls-changed',
+  ]) {
+    const config = JSON.stringify(mode.startsWith('tls') ? { temporalTls } : {});
+    writeFileSync(settings, mode === 'tls-changed' ? '{}' : config, { mode: 0o600 });
+    chmodSync(temporalTls.key, mode === 'tls-public' ? 0o644 : 0o600);
+    const worker = join(root, 'examples/temporal-host/worker.mjs');
+    const original = readFileSync(worker);
+    if (mode === 'tls-old') writeFileSync(worker, 'legacy');
     const checked = spawnSync(
       process.execPath,
       [
@@ -316,13 +347,19 @@ function checkUpdateObservation(root, temporary, configuration, owner, identity)
         JSON.stringify(configuration),
         receipt,
         temporary,
+        settings,
+        sha(config),
         JSON.stringify(owner),
         root,
       ],
       { encoding: 'utf8', env: { ...process.env, OBSERVE_CASE: mode } },
     );
+    if (mode === 'tls-old') writeFileSync(worker, original);
     assert.ifError(checked.error);
-    if (mode === 'ok') {
+    const blocked = ['tls-old', 'tls-public', 'tls-changed'].includes(mode);
+    assert.equal(checked.stderr.match(/connect-attempt/gu)?.length ?? 0, blocked ? 0 : 1);
+    assert.doesNotMatch(checked.stdout + checked.stderr, /secret-/u);
+    if (mode === 'ok' || mode === 'tls') {
       assert.equal(checked.status, 0, checked.stderr);
       assert.deepEqual(JSON.parse(checked.stdout.trim().split('\n').at(-1)), {
         identity,
@@ -332,7 +369,12 @@ function checkUpdateObservation(root, temporary, configuration, owner, identity)
       assert.equal(checked.status, 1);
       assert.match(
         checked.stderr,
-        { partial: /missing-poller/u, history: /AssertionError/u, close: /close refused/u }[mode],
+        {
+          partial: /missing-poller/u,
+          history: /AssertionError/u,
+          close: /close refused/u,
+          'tls-changed': /Worker settings changed/u,
+        }[mode] ?? /Temporal TLS/u,
       );
       assert.doesNotMatch(checked.stdout, /"others"/u);
     }
