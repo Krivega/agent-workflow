@@ -9,6 +9,7 @@ import {
   readFileSync,
   realpathSync,
   rmdirSync,
+  writeFileSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import process from 'node:process';
@@ -254,18 +255,18 @@ if (offline) {
   const manifest = controlRef(object(request.budget).manifest);
   const balance = offline.verify(entry.registration, request.budget, maxTurnStarts);
   const exhausted = balance.remaining === 0;
-  console.log(
-    JSON.stringify({
-      newRunBudget: exhausted ? 'exhausted' : 'compatible',
-      ...route,
-      projectId,
-      hostId,
-      owner,
-      generation,
-      manifest,
-      ...balance,
-    }),
-  );
+  const receipt = JSON.stringify({
+    newRunBudget: exhausted ? 'exhausted' : 'compatible',
+    ...route,
+    projectId,
+    hostId,
+    owner,
+    generation,
+    manifest,
+    ...balance,
+  });
+  // A budget status requires a complete write. Console methods can swallow output errors.
+  writeFileSync(1, Buffer.from(receipt + '\n'));
   process.exitCode = exhausted ? 2 : 0;
 } else if (action === '--plist') {
   const plist = {

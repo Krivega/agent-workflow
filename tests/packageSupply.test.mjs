@@ -3,6 +3,8 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
+  openSync,
   lstatSync,
   renameSync,
   cpSync,
@@ -75,6 +77,21 @@ async function checkNewRunBudget(root, temporary, worker, settings, config, save
         return [name, stat.ino, stat.ctimeNs, stat.isFile() ? readFileSync(path) : null];
       });
   }
+  function blockedOutput() {
+    const before = snapshot();
+    const readOnly = openSync(request, 'r');
+    try {
+      const result = spawnSync(process.execPath, [worker, '--check-new-run-budget', host], {
+        encoding: 'utf8',
+        stdio: ['ignore', readOnly, 'pipe'],
+      });
+      assert.ifError(result.error);
+      assert.deepEqual(snapshot(), before);
+      return [result.status, result.stderr.trim()];
+    } finally {
+      closeSync(readOnly);
+    }
+  }
   function check(status = 1, expected) {
     const before = snapshot();
     const result = spawnSync(process.execPath, [worker, '--check-new-run-budget', host], {
@@ -100,6 +117,7 @@ async function checkNewRunBudget(root, temporary, worker, settings, config, save
   save(request, input);
   const output = { address, namespace, taskQueue, projectId, hostId, owner, generation, ...budget };
   check(0, { ...output, newRunBudget: 'compatible', remaining: 1 });
+  const blockedCompatible = blockedOutput();
   const other = join(host, 'other.json');
   save(other, {
     ...settings,
@@ -188,6 +206,13 @@ async function checkNewRunBudget(root, temporary, worker, settings, config, save
   const full = captureTaskBudget(ledger, store, budget.manifest);
   save(request, { projectId, budget: full });
   check(2, { ...output, ...full, newRunBudget: 'exhausted', remaining: 0 });
+  assert.deepEqual(
+    [blockedCompatible, blockedOutput()],
+    [
+      [1, 'new-run-budget-unverified'],
+      [1, 'new-run-budget-unverified'],
+    ],
+  );
   extendTaskBudget(ledger, store, full, 2, 'run');
   const { limit, used, manifest } = captureTaskBudget(ledger, store, full.manifest);
   save(workerFile, { ...configured, maxTurnStarts: 2 });
