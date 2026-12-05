@@ -17,6 +17,8 @@ import {
   inspectTaskBudget,
   extendTaskBudget,
   verifyTaskBudget,
+  verifyTaskBudgetForNewRun,
+  inspectTaskBudgetForNewRun,
 } from '../../src/worker/taskBudget.js';
 import * as files from '../../src/adapters/artifacts/files.js';
 
@@ -51,6 +53,13 @@ function snapshot(directory: string): unknown[] {
     });
 }
 describe('readonly model budget verification', () => {
+  it('holds a pending capture before trying to read a retained manifest', () => {
+    const f = fixture(),
+      read = vi.spyOn(f.store, 'read');
+    mkdirSync(join(f.directory, 'lock'));
+    expect(f.capture).toThrow('task-budget-operation-pending');
+    expect(read).not.toHaveBeenCalled();
+  });
   it('inspects a zero-credit ledger without creating a budget-zero artifact or any file', () => {
     const f = controlFixture(),
       directory = join(f.root, 'zero-credits');
@@ -205,6 +214,108 @@ describe('readonly model budget verification', () => {
       expect(publish).not.toHaveBeenCalled();
     },
   );
+});
+describe('first budget observation of a new v1 Run on a stopped host', () => {
+  it('preserves real charges, retries and exhaustion without writing on inspection', () => {
+    const f = fixture(),
+      before = snapshot(f.root),
+      publish = vi.spyOn(f.store, 'publish');
+    const read = vi.spyOn(f.store, 'read');
+    const result = { limit: 3, used: 1, remaining: 2 };
+    expect(verifyTaskBudgetForNewRun(f.directory, f.store, f.before, 3)).toEqual(result);
+    expect(read).toHaveBeenCalledExactlyOnceWith(f.before.manifest);
+    expect(inspectTaskBudgetForNewRun(f.directory, 3)).toEqual(result);
+    expect(publish).not.toHaveBeenCalled();
+    expect(snapshot(f.root)).toEqual(before);
+    const charge = readerBudget(f.directory, 3);
+    charge(...f.one);
+    charge(files.digest('second'), files.digest('b'));
+    charge(files.digest('third'), files.digest('c'));
+    expect(() => charge(files.digest('fourth'), files.digest('d'))).toThrow(
+      'reader-model-budget-exhausted',
+    );
+    expect(() => verifyTaskBudgetForNewRun(f.directory, f.store, f.before, 3)).toThrow(
+      'task-budget-current-mismatch',
+    );
+    expect(verifyTaskBudgetForNewRun(f.directory, f.store, f.capture(), 3)).toEqual({
+      limit: 3,
+      used: 3,
+      remaining: 0,
+    });
+  });
+  it('refuses even a stripped grant while the original Run can verify its summary and continue', () => {
+    const f = fixture();
+    extendTaskBudget(f.directory, f.store, f.before, 5, 'original');
+    const current = f.capture(),
+      summary = { limit: current.limit, used: current.used, manifest: current.manifest };
+    const before = snapshot(f.root);
+    for (const receipt of [current, summary]) {
+      expect(() => verifyTaskBudgetForNewRun(f.directory, f.store, receipt, 5)).toThrow(
+        'task-budget-new-run-extension',
+      );
+    }
+    expect(() => inspectTaskBudgetForNewRun(f.directory, 5)).toThrow(
+      'task-budget-new-run-extension',
+    );
+    expect(snapshot(f.root)).toEqual(before);
+    expect(verifyTaskBudget(f.directory, f.store, summary).limit).toBe(5);
+    const resumed = readerBudget(f.directory, 5);
+    resumed(...f.one);
+    resumed(files.digest('next'), files.digest('request'));
+    expect(captureTaskBudget(f.directory, f.store, summary.manifest)).toMatchObject({
+      limit: 5,
+      used: 2,
+      extendedFrom: { ...f.before.manifest, runId: 'original' },
+    });
+  });
+  it('refuses an invented grant, a different configured limit and an unrelated manifest', () => {
+    const f = fixture();
+    const fake = { ...f.before, extendedFrom: { ...f.before.manifest, runId: 'other' } };
+    expect(() => verifyTaskBudgetForNewRun(f.directory, f.store, fake, 3)).toThrow(
+      'task-budget-new-run-extension',
+    );
+    expect(() => verifyTaskBudgetForNewRun(f.directory, f.store, f.before, 4)).toThrow(
+      'task-budget-new-run-limit',
+    );
+    expect(() =>
+      verifyTaskBudgetForNewRun(f.directory, f.store, { ...f.before, manifest: f.proof }, 3),
+    ).toThrow();
+  });
+  it('rejects noncanonical limit bytes even with an exact manifest', () => {
+    const f = fixture();
+    writeFileSync(join(f.directory, 'limit'), '{"limit":3,"schemaVersion":1}');
+    const exact = captureTaskBudget(f.directory, f.store, null);
+    expect(() => verifyTaskBudgetForNewRun(f.directory, f.store, exact, 3)).toThrow(
+      'task-budget-new-run-limit',
+    );
+    expect(() => readerBudget(f.directory, 3)).toThrow('reader-model-budget-conflict');
+  });
+  it('does not initialize a missing ledger or accept pending or discontinuous usage', () => {
+    const f = fixture(),
+      before = snapshot(f.root);
+    expect(() => verifyTaskBudgetForNewRun(join(f.root, 'absent'), f.store, f.before, 3)).toThrow();
+    expect(snapshot(f.root)).toEqual(before);
+    mkdirSync(join(f.directory, 'lock'));
+    expect(() => inspectTaskBudgetForNewRun(f.directory, 3)).toThrow(
+      'task-budget-operation-pending',
+    );
+    rmdirSync(join(f.directory, 'lock'));
+    renameSync(join(f.directory, '0.credit'), join(f.directory, '1.credit'));
+    expect(() => inspectTaskBudgetForNewRun(f.directory, 3)).toThrow('task-budget-prefix-unknown');
+  });
+  it('binds the root before the first ledger read even without a retained manifest', () => {
+    const f = fixture(),
+      read = files.readPrivateFile;
+    vi.spyOn(files, 'readPrivateFile').mockImplementationOnce((path) => {
+      const bytes = read(path);
+      renameSync(f.directory, f.directory + '-old');
+      mkdirSync(f.directory);
+      for (const name of ['limit', '0.credit'])
+        writeFileSync(join(f.directory, name), readFileSync(join(f.directory + '-old', name)));
+      return bytes;
+    });
+    expect(() => inspectTaskBudgetForNewRun(f.directory, 3)).toThrow('task-budget-root-unknown');
+  });
 });
 describe('primary model budget prefix across Workflow rollover', () => {
   it('retains already reserved unknown expense and only grows the same immutable prefix', () => {

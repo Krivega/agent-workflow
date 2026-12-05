@@ -5,10 +5,14 @@ import { requireContract } from '../../contracts/project.js';
 
 import { budgetExtensions } from './budgetExtension.js';
 
+export function readerLimitBytes(limit: number) {
+  return Buffer.from(JSON.stringify({ schemaVersion: 1, limit }));
+}
+
 export function readerBudget(directory: string, limit: number) {
   requireContract(Number.isSafeInteger(limit) && limit >= 0, 'reader-model-budget-invalid');
   const root = privateDirectory(directory);
-  const bytes = Buffer.from(JSON.stringify({ schemaVersion: 1, limit }));
+  const bytes = readerLimitBytes(limit);
   const extension = budgetExtensions(root).at(-1);
   if (extension === undefined) {
     try {

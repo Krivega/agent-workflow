@@ -1250,6 +1250,31 @@ describe('active task Workflow interruption and draining', () => {
     expect(await run).toMatchObject({ status: 'cancelled' });
     expect(sdk.interruptTaskExecution).toHaveBeenCalledTimes(2);
   });
+  it.each(['clean', 'run', 'other'])(
+    'checks the grant on the very first budget observation: %s',
+    async (owner) => {
+      const f = fixture(),
+        summary = { limit: 9, used: 2, manifest: f.proof };
+      sdk.captureTaskExecutionBudget.mockResolvedValue(
+        owner === 'clean' ? summary : { ...summary, extendedFrom: { ...f.proof, runId: owner } },
+      );
+      const run = ManagedTaskWorkflow(f.input);
+      if (owner === 'other') {
+        await until(() => f.status().waiting);
+        expect(sdk.executeChild).not.toHaveBeenCalled();
+        await f.control(f.executionCommand('cancel', 0));
+        expect(await run).toMatchObject({
+          budget: null,
+          budgetFailure: 'Error: task-budget-rewound',
+        });
+      } else {
+        const result = await run;
+        expect(result.status).toBe('done');
+        expect(result.budget).toEqual(summary);
+      }
+      expect(sdk.captureTaskExecutionBudget.mock.calls[0]?.[1]).toBeNull();
+    },
+  );
   it.each(['bound', 'wrong-run', 'wrong-manifest', 'wrong-size', 'no-grant', 'rewound'])(
     'accepts a budget increase only for the retained receipt and Run ID: %s',
     async (mode) => {

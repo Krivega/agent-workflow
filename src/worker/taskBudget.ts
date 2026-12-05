@@ -5,6 +5,7 @@ import type { ArtifactRef } from '../contracts/preparation.js';
 import type { TaskExecutionBudget } from '../contracts/taskExecution.js';
 import { exactFields, identifier, object, requireContract } from '../contracts/project.js';
 import type { artifactStore } from '../adapters/artifacts/files.js';
+import { readerLimitBytes } from '../adapters/codex/readerBudget.js';
 import { budgetExtensions } from '../adapters/codex/budgetExtension.js';
 import { digest, publishFile, readPrivateFile } from '../adapters/artifacts/files.js';
 
@@ -24,17 +25,21 @@ export function inspectTaskBudget(
   store: ReturnType<typeof artifactStore>,
   previous: ArtifactRef | null,
 ): TaskBudgetRecord {
-  return ledgerImage(directory, store, previous, false).record;
+  return ledgerImage(directory, retainedPrefix(store, previous), false).record;
+}
+
+function retainedPrefix(store: ReturnType<typeof artifactStore>, ref: ArtifactRef | null) {
+  return ref === null ? null : { ref, read: () => store.read(ref) };
 }
 
 function ledgerImage(
   directory: string,
-  store: ReturnType<typeof artifactStore>,
-  previous: ArtifactRef | null,
+  previous: { ref: ArtifactRef; read: () => Buffer } | null,
   locked: boolean,
 ) {
+  const stat = lstatSync(directory);
   requireContract(
-    realpathSync(directory) === directory && lstatSync(directory).isDirectory(),
+    realpathSync(directory) === directory && stat.isDirectory(),
     'task-budget-root-unknown',
   );
   requireContract(locked || !existsSync(join(directory, 'lock')), 'task-budget-operation-pending');
@@ -83,25 +88,24 @@ function ledgerImage(
       new Set(credits.map((c) => c.key)).size === credits.length,
     'task-budget-prefix-unknown',
   );
-  const stat = lstatSync(directory),
-    record: TaskBudgetRecord = {
-      schemaVersion: 1,
-      kind: 'task-model-budget',
-      directory,
-      binding: { dev: String(stat.dev), ino: String(stat.ino) },
-      limit: effective,
-      limitRef: { sha256: digest(effectiveBytes), bytes: effectiveBytes.length },
-      credits,
-    };
+  const record: TaskBudgetRecord = {
+    schemaVersion: 1,
+    kind: 'task-model-budget',
+    directory,
+    binding: { dev: String(stat.dev), ino: String(stat.ino) },
+    limit: effective,
+    limitRef: { sha256: digest(effectiveBytes), bytes: effectiveBytes.length },
+    credits,
+  };
   if (previous !== null) {
-    const before = object(JSON.parse(store.read(previous).toString()));
+    const before = object(JSON.parse(previous.read().toString()));
     requireContract(
       before.schemaVersion === 1 &&
         before.kind === record.kind &&
         before.directory === directory &&
         same(before.binding, record.binding) &&
         ((before.limit === record.limit && same(before.limitRef, record.limitRef)) ||
-          same(previous, extension?.previous)) &&
+          same(previous.ref, extension?.previous)) &&
         Array.isArray(before.credits) &&
         before.credits.length <= credits.length &&
         same(before.credits, credits.slice(0, before.credits.length)),
@@ -122,12 +126,12 @@ function ledgerImage(
       'task-budget-inventory-changed',
     );
   }
+  const end = lstatSync(directory);
   requireContract(
-    String(lstatSync(directory).dev) === record.binding.dev &&
-      String(lstatSync(directory).ino) === record.binding.ino,
+    realpathSync(directory) === directory && end.dev === stat.dev && end.ino === stat.ino,
     'task-budget-root-unknown',
   );
-  return { record, chain };
+  return { record, chain, limitBytes };
 }
 
 /** The immutable expected image must match the entire current ledger, including its bytes. */
@@ -136,15 +140,56 @@ export function verifyTaskBudget(
   store: ReturnType<typeof artifactStore>,
   expected: TaskExecutionBudget,
 ): TaskBudgetRecord {
+  return verifiedImage(directory, store, expected).record;
+}
+
+function verifiedImage(
+  directory: string,
+  store: ReturnType<typeof artifactStore>,
+  expected: TaskExecutionBudget,
+) {
   const expectedBytes = store.read(expected.manifest),
-    record = inspectTaskBudget(directory, store, expected.manifest);
+    image = ledgerImage(directory, { ref: expected.manifest, read: () => expectedBytes }, false),
+    { record } = image;
   requireContract(
     record.limit === expected.limit &&
       record.credits.length === expected.used &&
       expectedBytes.equals(Buffer.from(JSON.stringify(record))),
     'task-budget-current-mismatch',
   );
-  return record;
+  return image;
+}
+
+function newRunBalance(
+  { record, chain, limitBytes }: ReturnType<typeof ledgerImage>,
+  maxTurnStarts: number,
+) {
+  requireContract(chain.length === 0, 'task-budget-new-run-extension');
+  requireContract(
+    record.limit === maxTurnStarts && limitBytes.equals(readerLimitBytes(maxTurnStarts)),
+    'task-budget-new-run-limit',
+  );
+  const used = record.credits.length;
+  return { limit: record.limit, used, remaining: record.limit - used };
+}
+
+/** Stopped host only. The caller must independently retain the exact receipt.
+ * Compatibility with a fresh v1 Run does not authorize a start or guarantee enough credits. */
+export function verifyTaskBudgetForNewRun(
+  directory: string,
+  store: ReturnType<typeof artifactStore>,
+  expected: TaskExecutionBudget,
+  maxTurnStarts: number,
+) {
+  requireContract(expected.extendedFrom === undefined, 'task-budget-new-run-extension');
+  exactFields(object(expected), ['limit', 'used', 'manifest']);
+  exactFields(object(expected.manifest), ['sha256', 'bytes']);
+  return newRunBalance(verifiedImage(directory, store, expected), maxTurnStarts);
+}
+
+/** Local compatibility only. Cannot establish continuity for a host transition. */
+export function inspectTaskBudgetForNewRun(directory: string, maxTurnStarts: number) {
+  return newRunBalance(ledgerImage(directory, null, false), maxTurnStarts);
 }
 
 export function captureTaskBudget(
@@ -152,7 +197,7 @@ export function captureTaskBudget(
   store: ReturnType<typeof artifactStore>,
   previous: ArtifactRef | null,
 ): TaskExecutionBudget {
-  const { record, chain } = ledgerImage(directory, store, previous, false);
+  const { record, chain } = ledgerImage(directory, retainedPrefix(store, previous), false);
   const extension = chain.at(-1);
   return {
     ...(extension ? { extendedFrom: { ...extension.previous, runId: extension.runId } } : {}),
@@ -186,7 +231,7 @@ export function extendTaskBudget(
         previous.credits.length === expected.used,
       'task-budget-current-mismatch',
     );
-    const { record: current, chain } = ledgerImage(directory, store, null, true);
+    const { record: current, chain } = ledgerImage(directory, null, true);
     const existing = chain.find((entry) => same(entry.previous, expected.manifest));
     if (existing) {
       requireContract(
