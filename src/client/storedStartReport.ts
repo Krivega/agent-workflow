@@ -8,7 +8,7 @@ import {
   taskBackendHome,
 } from '../adapters/project/taskBackend.js';
 import {
-  evidenceVersion,
+  hasPreparedOwner,
   preparedOwner,
   readStoredHistory,
   reservedDispatch,
@@ -155,7 +155,7 @@ export function storedStartReport(workspace: string, projectId: string, taskId: 
   requireContract(
     consistent &&
       reportConsistent &&
-      preparation?.version === evidenceVersion &&
+      hasPreparedOwner(preparation) &&
       preparation.policy.policy.home === home &&
       binding.workspace === workspace &&
       binding.target.projectId === projectId &&

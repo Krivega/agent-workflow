@@ -36,6 +36,8 @@ import {
 } from '../adapters/project/taskBackend.js';
 import {
   evidenceVersion,
+  verifiedEvidenceVersion,
+  hasPreparedOwner,
   preparedOwner,
   excludeLegacy,
   readPreparedHistory,
@@ -47,6 +49,7 @@ import {
   type State,
   type PreparedAssignment,
   type PreparedReservation,
+  type VerifiedInstance,
 } from '../client/preparedTaskJournal.js';
 import {
   checkReportParent,
@@ -64,6 +67,7 @@ import {
   type TrialSender,
 } from './taskDispatchStart.js';
 import { checkRegisteredTasks } from './hostTaskRegistration.js';
+import { checkDispatchInstance, type DispatchInstanceState } from './dispatchInstance.js';
 import {
   hasHostPreparation,
   hostPreparationDirectory,
@@ -99,8 +103,7 @@ export function hostJournal(directory: string) {
     const name = names.length + '-' + digest(bytes);
     // Publish the exclusion before advancing the sender. A torn advance
     // cannot restore the preceding permission, even if the sender rolls back.
-    if (state.preparation?.version === evidenceVersion && prohibiting)
-      publishFile(stop, Buffer.from(name));
+    if (hasPreparedOwner(state.preparation) && prohibiting) publishFile(stop, Buffer.from(name));
     pin(name);
     publishFile(join(directory, name), bytes);
     publishFile(next, Buffer.from(name));
@@ -121,6 +124,10 @@ export function hostJournal(directory: string) {
  * trusted sender, never from a transport request. authorize must synchronously
  * verify current policy, source, exact input and consent for this preparation
  * under admission-lock, or fail. The returned ref pins that checked admission.
+ * For every new operational preparation the trusted host must explicitly use
+ * registerVerifiedPreparation and provide currentInstance. It holds external
+ * exclusion continuously through dispatch and completion or safe handoff.
+ * Missing settings never select a fallback for an enrolled preparation.
  */
 export function hostStartAdmission(settings: {
   directory: string;
@@ -128,11 +135,13 @@ export function hostStartAdmission(settings: {
   transcript: string;
   scope: StartScope;
   preparation?: HostPreparation;
+  currentInstance?(): DispatchInstanceState;
   authorize(binding: Binding, current: Journal): ArtifactRef;
   // Only a host that can establish comparable clocks may convert source time.
   sourceTimeMs?(created: number): number;
 }) {
-  const { source, transcript, authorize, sourceTimeMs, preparation } = settings;
+  const { source, transcript, authorize, sourceTimeMs, preparation, currentInstance } = settings;
+  const version = currentInstance ? verifiedEvidenceVersion : evidenceVersion;
   const { target, preparationId, consentId, summaryRevision, summary } = settings.scope;
   const binding = {
     target: parseTaskHumanTarget(target),
@@ -175,7 +184,7 @@ export function hostStartAdmission(settings: {
   const ownerOf = (evidence: Evidence) => preparedOwner(directory, evidence);
   function checkOwner(names: string[], state: State) {
     const evidence = state.preparation;
-    if (evidence?.version === evidenceVersion) {
+    if (hasPreparedOwner(evidence)) {
       const home = taskBackendHome(binding.workspace);
       requireContract(home === evidence.policy.policy.home, unknown);
       checkPreparedTask(home, ownerOf(evidence), names);
@@ -196,7 +205,7 @@ export function hostStartAdmission(settings: {
       names,
       state,
       (name) => {
-        if (evidence?.version !== evidenceVersion) return;
+        if (!hasPreparedOwner(evidence)) return;
         if (starting) checkStartReport(directory, state);
         const pin = () =>
           pinPreparedTask(evidence.policy.policy.home, ownerOf(evidence), name, names.length === 0);
@@ -213,7 +222,7 @@ export function hostStartAdmission(settings: {
       },
       prohibiting,
     );
-    if (evidence?.version === evidenceVersion && !prohibiting) {
+    if (hasPreparedOwner(evidence) && !prohibiting) {
       // Pin the initial exclusion first. Even a failed summary write must
       // leave a revocable preparation and prevent fallback to another sender.
       if (typeof action === 'object') retainStartSummary(directory, action.summary);
@@ -232,13 +241,16 @@ export function hostStartAdmission(settings: {
     const entry = journal.read();
     const { state } = entry;
     requireContract(same(state.binding, binding) && state.transcript === transcript, conflict);
-    if (!accepting && state.receipt === null) checkOwner(entry.names, state);
+    if (!accepting && state.receipt === null) {
+      requireContract(entry.consistent, unknown);
+      checkOwner(entry.names, state);
+    }
     return entry;
   }
   // A surviving positive decision is evidence. Absence on just one side
   // cannot prove a negative, even for a previously issued receipt.
   function uncertain(entry: ReturnType<typeof load>) {
-    if (entry.detached) return true;
+    if (entry.detached || !entry.consistent) return true;
     try {
       checkOwner(entry.names, entry.state);
       return false;
@@ -248,16 +260,15 @@ export function hostStartAdmission(settings: {
   }
   function reported(entry: ReturnType<typeof load>, repair: boolean) {
     const evidence = entry.state.preparation;
-    const independentHold =
-      evidence?.version === evidenceVersion
-        ? independentTaskHold(
-            evidence.policy.policy.home,
-            ownerOf(evidence),
-            entry.names.at(-1)!,
-            entry.detached,
-            repair,
-          )
-        : null;
+    const independentHold = hasPreparedOwner(evidence)
+      ? independentTaskHold(
+          evidence.policy.policy.home,
+          ownerOf(evidence),
+          entry.names.at(-1)!,
+          entry.detached,
+          repair,
+        )
+      : null;
     const disputed = independentHold === false || uncertain(entry);
     const { state } = entry;
     const receipt = state.receipt!;
@@ -287,13 +298,13 @@ export function hostStartAdmission(settings: {
   function supported(state: State) {
     return preparation === undefined
       ? state.preparation === undefined
-      : state.preparation?.version === evidenceVersion;
+      : state.preparation?.version === version;
   }
-  function evidence(checked: Checked): Evidence {
+  function evidence(checked: Checked, retainedVersion: number): Evidence {
     const policy = checked.currentPolicy();
     checkRegisteredTasks(root, policy);
     excludeLegacy(policy.policy.home, root, binding);
-    return { version: evidenceVersion, policy, origin: checked.origin };
+    return { version: retainedVersion, policy, origin: checked.origin };
   }
   function inspect(previous?: Evidence, purpose: 'start' | 'retained' = 'start') {
     if (preparation === undefined) return;
@@ -312,24 +323,38 @@ export function hostStartAdmission(settings: {
   }
   // Remember every successfully observed extension, including on idempotent
   // operations. A later loss cannot be mistaken for the original policy.
-  function refresh(purpose: 'start' | 'retained' = 'start') {
+  function refresh(purpose: 'start' | 'retained' = 'start', enrolling = false) {
     const entry = load();
     const { names, state } = entry;
-    requireContract(supported(state), conflict);
+    // Retained previews include the withdrawal instructions. Preserve their
+    // version even when the host has lost the ability to verify a new start.
+    requireContract(
+      supported(state) ||
+        (!enrolling && preparation !== undefined && hasPreparedOwner(state.preparation)),
+      conflict,
+    );
     const checked = inspect(state.preparation, state.mayHaveSent ? 'retained' : purpose);
     if (checked === undefined) return;
     requireContract(state.receipt === null, revoked);
-    const next = evidence(checked);
+    const next = evidence(checked, state.preparation!.version);
     if (!same(state.preparation, next)) {
       checkRetainedReport(directory, entry);
       append(names, { ...state, preparation: next });
     } else checkRetainedReport(directory, checkedHead(names));
     return checked.preview;
   }
-  function check(entry: ReturnType<typeof load>) {
+  type Verify = Awaited<ReturnType<typeof checkDispatchInstance>>;
+  function observe(deadline: Date) {
+    requireContract(preparation && currentInstance, conflict);
+    return checkDispatchInstance({ directory: root, current: currentInstance }, deadline);
+  }
+  function check(entry: ReturnType<typeof load>, verify?: Verify) {
     const { state } = entry;
     requireContract(state.receipt === null, revoked);
-    requireContract(supported(state), conflict);
+    requireContract(
+      supported(state) && (verify !== undefined) === (currentInstance !== undefined),
+      conflict,
+    );
     requireContract(!state.mayHaveSent, unknown);
     requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');
     const observed = current(state);
@@ -348,7 +373,7 @@ export function hostStartAdmission(settings: {
         state.reservation === null || same(state.reservation.dispatch, dispatch),
         conflict,
       );
-      state.preparation = evidence(checked);
+      state.preparation = evidence(checked, version);
     }
     requireContract(same(current(state).snapshot, snapshot), unknown);
     requireContract(
@@ -356,23 +381,46 @@ export function hostStartAdmission(settings: {
       conflict,
     );
     if (checked !== undefined) checkRetainedReport(directory, entry);
-    return { admission, dispatch, preview: checked?.preview };
+    let instance: PreparedReservation['instance'];
+    if (verify) {
+      const { registration, ...route } = dispatch!.route;
+      const { configuration, progress, ...pinned } = verify(root, {
+        registration,
+        route,
+        threadId: binding.threadId,
+      });
+      const { configurationSha256, registrationsSha256 } = configuration;
+      const fixed = Object.freeze({
+        ...pinned,
+        ...route,
+        configurationSha256,
+        registrationsSha256,
+      });
+      requireContract(
+        state.reservation === null || same(state.reservation.instance?.binding, fixed),
+        conflict,
+      );
+      instance = { binding: fixed, progress };
+    }
+    return { admission, dispatch, preview: checked?.preview, instance };
   }
   // Both the historical callback and the isolated SDK sender must win this
   // same decision. No recovery path can obtain the right to send it again.
   function decide<T extends PreparedAssignment | undefined>(
     startNonce: string,
     assign: (reservation: PreparedReservation, head: string) => T,
+    verify?: Verify,
   ) {
     return deciding(() => {
       const entry = load();
       const { names, state } = entry;
-      const checked = check(entry);
+      const checked = check(entry, verify);
       requireContract(state.reservation?.startNonce === startNonce, conflict);
       const assignment = assign(state.reservation, names.at(-1)!);
       append(names, {
         ...state,
         mayHaveSent: true,
+        ...(checked.instance && { dispatchProgress: checked.instance.progress }),
         ...(assignment === undefined ? {} : { assignment }),
       });
       return { ...checked, assignment };
@@ -384,8 +432,7 @@ export function hostStartAdmission(settings: {
       const entry = load();
       const { state, decision, names, recorded } = entry;
       requireContract(
-        entry.consistent &&
-          !uncertain(entry) &&
+        !uncertain(entry) &&
           state.mayHaveSent &&
           decision !== undefined &&
           state.reservation?.startNonce === startNonce &&
@@ -465,79 +512,101 @@ export function hostStartAdmission(settings: {
     };
   }
 
+  // Only the host enrolling a known new preparation may initialize storage.
+  function register() {
+    return enrolling((checkLock) => {
+      if (journal.exists()) refresh('start', true);
+      else {
+        requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');
+        const checked = inspect();
+        const observed = source.read(transcript);
+        const initial = checked === undefined ? undefined : evidence(checked, version);
+        if (initial !== undefined) {
+          checkReportParent(directory);
+          checkPreparedStorage(initial.policy.policy.home, ownerOf(initial));
+        }
+        requireUnpreparedTask(
+          taskBackendHome(binding.workspace),
+          target.projectId,
+          target.taskId,
+          checked === undefined
+            ? undefined
+            : { cardName: basename(checked.policy.scope.binding.card), origin: checked.origin },
+        );
+        checkLock();
+        beginPreparationInventory(taskBackendHome(binding.workspace));
+        checkLock();
+        mkdirSync(directory, { mode: 0o700 });
+        syncDirectory(root);
+        append(
+          [],
+          {
+            ...(initial === undefined
+              ? {}
+              : { preparation: initial, report: { version: 1, messages: null } }),
+            binding,
+            transcript,
+            identity: observed.identity,
+            prefix: stamp(observed.bytes),
+            reservation: null,
+            mayHaveSent: false,
+            receipt: null,
+          },
+          checked === undefined ? 'start' : { summary: checked.summaryBytes },
+        );
+      }
+      return { ...preview };
+    });
+  }
+  function reserve(verify?: Verify) {
+    return deciding(() => {
+      const entry = load();
+      const { names, state } = entry;
+      const previous = state.preparation;
+      const { admission, dispatch, preview, instance } = check(entry, verify);
+      if (state.reservation !== null) {
+        if (!same(previous, state.preparation)) append(names, state);
+        else {
+          const current = checkedHead(names);
+          if (preview !== undefined) checkRetainedReport(directory, current);
+        }
+        return state.reservation.startNonce;
+      }
+      if (preview !== undefined) state.report = retainStartMessages(directory, preview);
+      const startNonce = randomBytes(32).toString('hex');
+      append(names, {
+        ...state,
+        reservation: { startNonce, admission, dispatch, ...(instance && { instance }) },
+      });
+      return startNonce;
+    });
+  }
+  function callbackOnly(reservation: PreparedReservation) {
+    requireContract(
+      reservation.dispatch === undefined || !trialQueue(reservation.dispatch.route.taskQueue),
+      'task-dispatch-trial-required',
+    );
+
+    return undefined;
+  }
   const admission = {
     trial,
-    // Only the host enrolling a known new preparation may initialize storage.
-    // All resumed operations, including showing the preview, require the record.
     registerPreparation() {
-      return enrolling((checkLock) => {
-        if (journal.exists()) refresh();
-        else {
-          requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');
-          const checked = inspect();
-          const observed = source.read(transcript);
-          const initial = checked === undefined ? undefined : evidence(checked);
-          if (initial !== undefined) {
-            checkReportParent(directory);
-            checkPreparedStorage(initial.policy.policy.home, ownerOf(initial));
-          }
-          requireUnpreparedTask(
-            taskBackendHome(binding.workspace),
-            target.projectId,
-            target.taskId,
-            checked === undefined
-              ? undefined
-              : { cardName: basename(checked.policy.scope.binding.card), origin: checked.origin },
-          );
-          checkLock();
-          beginPreparationInventory(taskBackendHome(binding.workspace));
-          checkLock();
-          mkdirSync(directory, { mode: 0o700 });
-          syncDirectory(root);
-          append(
-            [],
-            {
-              ...(initial === undefined
-                ? {}
-                : { preparation: initial, report: { version: 1, messages: null } }),
-              binding,
-              transcript,
-              identity: observed.identity,
-              prefix: stamp(observed.bytes),
-              reservation: null,
-              mayHaveSent: false,
-              receipt: null,
-            },
-            checked === undefined ? 'start' : { summary: checked.summaryBytes },
-          );
-        }
-        return { ...preview };
-      });
+      requireContract(currentInstance === undefined, conflict);
+      return register();
+    },
+    registerVerifiedPreparation() {
+      requireContract(preparation && currentInstance, conflict);
+      return register();
     },
     preview() {
       return deciding(() => {
         return { ...preview, ...refresh() };
       });
     },
-    reserve() {
-      return deciding(() => {
-        const entry = load();
-        const { names, state } = entry;
-        const previous = state.preparation;
-        const { admission, dispatch, preview } = check(entry);
-        if (state.reservation !== null) {
-          if (!same(previous, state.preparation)) append(names, state);
-          else {
-            const current = checkedHead(names);
-            if (preview !== undefined) checkRetainedReport(directory, current);
-          }
-          return state.reservation.startNonce;
-        }
-        if (preview !== undefined) state.report = retainStartMessages(directory, preview);
-        const startNonce = randomBytes(32).toString('hex');
-        append(names, { ...state, reservation: { startNonce, admission, dispatch } });
-        return startNonce;
-      });
+    reserve: () => reserve(),
+    async reserveVerified(deadline: Date) {
+      return reserve(await observe(deadline));
     },
     send<T>(
       startNonce: string,
@@ -547,24 +616,39 @@ export function hostStartAdmission(settings: {
         dispatch?: ReturnType<typeof check>['dispatch'],
       ) => T,
     ) {
-      const { admission, dispatch } = decide(startNonce, (reservation) => {
-        requireContract(
-          reservation.dispatch === undefined || !trialQueue(reservation.dispatch.route.taskQueue),
-          'task-dispatch-trial-required',
-        );
-        return undefined;
-      });
+      const { admission, dispatch } = decide(startNonce, callbackOnly);
+
       // Only this caller crossed the durable boundary. Never await transport under the lock.
       return dispatch === undefined
         ? send(startNonce, admission)
         : send(startNonce, admission, dispatch);
+    },
+    // The trusted transport must use the pinned route and certificates.
+    // Once the decision is durable a lost response requires reconciliation.
+    async sendVerified<T>(
+      startNonce: string,
+      deadline: Date,
+      send: (
+        nonce: string,
+        admission: ArtifactRef,
+        dispatch: NonNullable<PreparedReservation['dispatch']>,
+        instance: VerifiedInstance,
+      ) => T,
+    ) {
+      const { admission, dispatch, instance } = decide(
+        startNonce,
+        callbackOnly,
+        await observe(deadline),
+      );
+      return send(startNonce, admission, dispatch!, instance!.binding);
     },
     beginEffect<T>(startNonce: string, begin: () => T) {
       return deciding(() => {
         const entry = load();
         const { state } = entry;
         requireContract(
-          supported(state) &&
+          currentInstance === undefined &&
+            supported(state) &&
             state.receipt === null &&
             state.assignment === undefined &&
             state.mayHaveSent &&
@@ -609,7 +693,7 @@ export function hostStartAdmission(settings: {
           mayHaveSent: state.mayHaveSent,
         };
         const evidence = state.preparation;
-        if (evidence?.version === evidenceVersion && uncertain(entry)) {
+        if (hasPreparedOwner(evidence) && uncertain(entry)) {
           // Do not fork the owner's chain from a possibly rolled-back head.
           // This independent receipt can only prohibit. Keep the original
           // measurement bound to it even if a later restore recovers a nonce.
@@ -686,10 +770,9 @@ export function hostStartAdmission(settings: {
             };
           }
           const unsupported = !supported(state);
-          const obsolete =
-            state.preparation !== undefined && state.preparation.version !== evidenceVersion;
+          const obsolete = state.preparation !== undefined && !hasPreparedOwner(state.preparation);
           let missingReport = false;
-          if (state.preparation?.version === evidenceVersion) {
+          if (hasPreparedOwner(state.preparation)) {
             try {
               checkRetainedReport(directory, entry);
             } catch {

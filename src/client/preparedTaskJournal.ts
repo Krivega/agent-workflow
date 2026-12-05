@@ -21,9 +21,24 @@ import type { parsePreparedTaskRegistration } from './preparedTaskRegistration.j
 
 type Source = ReturnType<typeof nativeTaskSource>;
 type Journal = ReturnType<Source['read']>;
+export type VerifiedInstance = Readonly<{
+  hostId: string;
+  generation: number;
+  receiptSha256: string;
+  observationSha256: string;
+  configurationSha256: string;
+  registrationsSha256: string;
+  address: string;
+  namespace: string;
+  taskQueue: string;
+  caSha256: string;
+  certSha256: string;
+}>;
+type PollProgress = { firstNs: string[]; lastNs: string[] };
 export type PreparedReservation = {
   startNonce: string;
   admission: ArtifactRef;
+  instance?: { binding: VerifiedInstance; progress: PollProgress };
   dispatch?:
     | (ReturnType<typeof preparedTaskInput> & {
         route: ReturnType<typeof parsePreparedTaskRegistration>;
@@ -48,11 +63,19 @@ export type Receipt = {
 // Previous snapshots lacked the assignment owner's durable exclusion. They
 // still identify a prohibition, but cannot be promoted to a send permission.
 export const evidenceVersion = 3;
+export const verifiedEvidenceVersion = 4;
 export type Evidence = {
   policy: ReturnType<typeof scopedTaskPolicy>;
   origin: string;
   version: number;
 };
+// Both versions have independent owner pins and durable withdrawal. Only the
+// original version can use the isolated trial assignment and its Run reader.
+export function hasPreparedOwner(
+  evidence: Evidence | undefined,
+): evidence is Evidence & { version: typeof evidenceVersion | typeof verifiedEvidenceVersion } {
+  return evidence?.version === evidenceVersion || evidence?.version === verifiedEvidenceVersion;
+}
 export type StartReport = {
   version: 1;
   messages: null | { publication: ArtifactRef; consent: ArtifactRef };
@@ -82,6 +105,7 @@ export type State = {
   assignment?: PreparedAssignment;
   origin?: { decision: string; runId: string };
   mayHaveSent: boolean;
+  dispatchProgress?: PollProgress;
   receipt: Receipt | null;
 };
 const unknown = 'task-dispatch-origin-unknown';
@@ -231,6 +255,18 @@ function inspectHistory(directory: string, durable: boolean) {
       const snapshot = object(JSON.parse(bytes.toString()) as unknown);
       requireContract(snapshot.previous === (names[index - 1] ?? null), unknown);
       const current = snapshot.state as State;
+      // A refresh may extend policy, but cannot opt an existing preparation
+      // into or out of mandatory instance verification.
+      if (
+        (latest && latest.preparation?.version !== current.preparation?.version) ||
+        (current.preparation?.version === verifiedEvidenceVersion &&
+          ((current.reservation !== null && !current.reservation.instance) ||
+            current.mayHaveSent !== (current.dispatchProgress !== undefined) ||
+            (latest?.mayHaveSent && !same(latest.dispatchProgress, current.dispatchProgress))))
+      ) {
+        consistent = false;
+        reportConsistent = false;
+      }
       // Evidence may extend a recorded start exactly once. Keep Run recovery
       // and withdrawal independent of missing or conflicting report material.
       const prior = latest?.events;
@@ -298,7 +334,7 @@ function inspectHistory(directory: string, durable: boolean) {
     // Each verified name commits to the exact predecessor, including its hash.
     const state = latest!;
     requireContract(!present(next), unknown);
-    if (state.preparation?.version === evidenceVersion)
+    if (hasPreparedOwner(state.preparation))
       requireContract(
         state.receipt === null ? !present(stop) : readPrivateFile(stop).toString() === stopped,
         unknown,

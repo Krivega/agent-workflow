@@ -124,6 +124,13 @@ import { selectPreparedTaskOrigin } from '../../src/client/preparedTaskOrigin.js
 import { readPreparedLocalTask } from '../../src/client/localTaskRead.js';
 import * as dispatchClient from '../../src/client/taskDispatch.js';
 import { registerHostTask } from '../../src/worker/hostTaskRegistration.js';
+import {
+  pinDispatchInstance,
+  type DispatchInstanceState,
+} from '../../src/worker/dispatchInstance.js';
+import { registrationsSha256 } from '../../src/worker/hostIdentity.js';
+import { hostQueues } from '../../src/worker/hostQueues.js';
+import * as polling from '../../src/worker/observePollers.js';
 import { capturePreparedRun } from '../../src/worker/capturePreparedRun.js';
 import { readPreparedRetention } from '../../src/client/preparedRunEvidence.js';
 import * as reports from '../../src/worker/hostStartReport.js';
@@ -4067,6 +4074,301 @@ describe('host preparation', () => {
       write,
     };
   }
+
+  async function verifiedFixture(template: boolean, taskQueue = 'main', threadId?: string) {
+    const route = { address: '127.0.0.1:7233', namespace: 'default', taskQueue };
+    const t = await setup(template, 0, route);
+    const { directory } = t.base;
+    const { registration } = t.inspect().dispatch.route;
+    const entries = [{ route, registration, threadId: threadId ?? t.f.threadId }];
+    const configuration = {
+      schemaVersion: 1,
+      ...route,
+      pollers: hostQueues(taskQueue, entries).pollers,
+      registrationsSha256: registrationsSha256(entries),
+      configurationSha256: digest('settings'),
+    };
+    const owner = { pid: 1, id: 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa' };
+    const observation =
+      JSON.stringify({
+        kind: 'worker-update-observation',
+        schemaVersion: 1,
+        archiveSha256: digest('archive'),
+        lockfileSha256: digest('lock'),
+        configuration,
+        owner,
+        identity: polling.pollerIdentity(configuration, owner),
+        others: [],
+      }) + '\n';
+    artifactFiles.privateDirectory(directory);
+    writeFileSync(join(directory, 'dispatch-instance.json'), observation, { mode: 0o600 });
+    const temporalTls = {
+      ca: join(directory, 'ca'),
+      cert: join(directory, 'cert'),
+      key: join(directory, 'key'),
+    };
+    for (const [name, path] of Object.entries(temporalTls))
+      writeFileSync(path, name, { mode: 0o600 });
+    const state: DispatchInstanceState = {
+      hostId: registration.hostId,
+      policyOwner: 'owner',
+      operators: ['operator'],
+      protection: 'epoch',
+      generation: 1,
+      previous: null,
+      receiptSha256: null,
+      observationSha256: digest(observation),
+      temporalTls,
+      entries,
+    };
+    const current = vi.fn(() => state);
+    const deadline = () => new Date(Date.now() + 30000);
+    const host = {
+      directory,
+      current,
+      authenticatedActor: () => 'operator',
+      confirm: (_: DispatchInstanceState, hash: string) => {
+        state.receiptSha256 = hash;
+      },
+    };
+    transport.lazy.mockImplementation((options: unknown) => ({ options, close: transport.close }));
+    let count = 0;
+    const progress = vi.spyOn(polling, 'observePollerProgress').mockImplementation(async () => {
+      expect(existsSync(join(directory, 'admission-lock'))).toBe(false);
+      return {
+        firstNs: configuration.pollers.map(() => String(++count)),
+        lastNs: configuration.pollers.map(() => String(++count)),
+      };
+    });
+    const pin = () => pinDispatchInstance(host, deadline());
+    await pin();
+    const openVerified = () =>
+      hostStartAdmission({ ...t.base, preparation: t.preparation, currentInstance: current });
+    const read = () => readPreparedHistory(historyDirectory(directory));
+    const reserve = () => openVerified().reserveVerified(deadline());
+    return { ...t, openVerified, read, reserve, deadline, current, state, pin, progress };
+  }
+
+  it.each([false, true])(
+    'requires the verified Worker at reservation and dispatch (template %s)',
+    async (template) => {
+      const t = await verifiedFixture(template);
+      const { revoke } = t.openVerified().registerVerifiedPreparation();
+      t.openVerified().registerVerifiedPreparation();
+      await t.approve();
+      expect(t.read().state.preparation?.version).toBe(4);
+      expect(() => t.open().registerPreparation()).toThrow();
+      expect(() => t.open().reserve()).toThrow();
+      expect(() => t.openVerified().reserve()).toThrow();
+      const nonce = await t.reserve();
+      const reserved = t.read().state.reservation!.instance!;
+      expect(reserved.binding.receiptSha256).toBe(t.state.receiptSha256);
+      expect(await t.reserve()).toBe(nonce);
+      expect(t.read().state.reservation!.instance).toEqual(reserved);
+      const send = vi.fn(() => undefined);
+      expect(() => t.open().send(nonce, send)).toThrow();
+      expect(() => t.openVerified().send(nonce, send)).toThrow();
+      await expect(t.open().sendVerified(nonce, t.deadline(), send)).rejects.toThrow();
+      expect(send).not.toHaveBeenCalled();
+      const result = await t
+        .openVerified()
+        .sendVerified(nonce, t.deadline(), (id, admission, dispatch, binding) => {
+          expect(id).toBe(nonce);
+          expect(dispatch.input.startAdmission).toEqual(admission);
+          expect(binding).toEqual(reserved.binding);
+          expect(Object.isFrozen(binding)).toBe(true);
+          expect(t.read().state.mayHaveSent).toBe(true);
+          expect(existsSync(join(t.base.directory, 'admission-lock'))).toBe(false);
+          return 'sent';
+        });
+      expect(result).toBe('sent');
+      expect(t.progress).toHaveBeenCalledTimes(4);
+      const sent = t.read().state;
+      expect(sent.reservation!.instance).toEqual(reserved);
+      expect(sent.dispatchProgress!.firstNs).not.toEqual(reserved.progress.firstNs);
+      await expect(t.openVerified().sendVerified(nonce, t.deadline(), send)).rejects.toThrow();
+      expect(() => t.openVerified().beginEffect(nonce, send)).toThrow();
+      expect(() => t.open().beginEffect(nonce, send)).toThrow();
+      expect(send).not.toHaveBeenCalled();
+      t.state.operators = [];
+      expect(t.open().preview().revoke).toBe(revoke);
+      const receipt = t.open().accept(t.f.agree(revoke, 'withdraw'));
+      expect(receipt).toMatchObject({ mayHaveSent: true, independentHold: true });
+      expect(t.open().status(null).receipt).toEqual(receipt);
+      expect(
+        reports.readHostStartReport(t.f.workspace, t.a.projectId, t.a.taskId).messages?.publication,
+      ).toBe(t.preview.publicationText);
+    },
+  );
+
+  it('never infers a verified Worker enrollment or upgrades an earlier reservation', async () => {
+    const t = await verifiedFixture(false);
+    expect(() => t.open().registerVerifiedPreparation()).toThrow();
+    expect(() => t.openVerified().registerPreparation()).toThrow();
+    expect(() =>
+      hostStartAdmission({ ...t.base, currentInstance: t.current }).registerVerifiedPreparation(),
+    ).toThrow();
+    expect(readdirSync(t.base.directory).some((name) => name.endsWith('.head'))).toBe(false);
+    t.open().registerPreparation();
+    await t.approve();
+    const nonce = t.open().reserve();
+    expect(() => t.openVerified().registerVerifiedPreparation()).toThrow();
+    await expect(t.reserve()).rejects.toThrow();
+    const send = vi.fn();
+    await expect(t.openVerified().sendVerified(nonce, t.deadline(), send)).rejects.toThrow();
+    expect(send).not.toHaveBeenCalled();
+    expect(t.read().state.preparation?.version).toBe(3);
+    expect(t.open().reserve()).toBe(nonce);
+  });
+
+  it('keeps the verified Worker reservation closed after a new pin or loss of protection', async () => {
+    const t = await verifiedFixture(false);
+    t.openVerified().registerVerifiedPreparation();
+    await t.approve();
+    const nonce = await t.reserve();
+    const before = t.read();
+    const send = vi.fn();
+    const dispatch = () => t.openVerified().sendVerified(nonce, t.deadline(), send);
+    t.current.mockImplementationOnce(() => {
+      throw new Error('protection lost');
+    });
+    await expect(dispatch()).rejects.toThrow('protection lost');
+    t.state.operators = [];
+    await expect(t.reserve()).rejects.toThrow('dispatch-instance-denied');
+    t.state.operators = ['operator'];
+    t.state.previous = t.state.receiptSha256;
+    t.state.receiptSha256 = null;
+    t.state.generation++;
+    t.state.protection = 'renewed';
+    await t.pin();
+    await expect(t.reserve()).rejects.toThrow();
+    await expect(dispatch()).rejects.toThrow();
+    expect(t.read()).toEqual(before);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the verified Worker under admission lock and keeps a failed decision unsent', async () => {
+    const t = await verifiedFixture(true);
+    t.openVerified().registerVerifiedPreparation();
+    await t.approve();
+    const nonce = await t.reserve();
+    const send = vi.fn();
+    const before = t.read();
+    t.authorize.mockImplementationOnce(() => {
+      expect(existsSync(join(t.base.directory, 'admission-lock'))).toBe(true);
+      t.state.operators = [];
+      return t.f.input.startAdmission;
+    });
+    await expect(t.openVerified().sendVerified(nonce, t.deadline(), send)).rejects.toThrow(
+      'dispatch-instance-denied',
+    );
+    expect(t.read()).toEqual(before);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('accepts withdrawal while the verified Worker observation is pending', async () => {
+    const t = await verifiedFixture(false);
+    const { revoke } = t.openVerified().registerVerifiedPreparation();
+    await t.approve();
+    const nonce = await t.reserve();
+    const send = vi.fn();
+    const observed = t.read().state.reservation!.instance!.progress;
+    let resume!: () => void;
+    t.progress.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resume = () => resolve(observed);
+      }),
+    );
+    const dispatch = t.openVerified().sendVerified(nonce, t.deadline(), send);
+    expect(t.progress).toHaveBeenCalledTimes(3);
+    const receipt = t.open().accept(t.f.agree(revoke, 'withdraw'));
+    expect(receipt).toMatchObject({ mayHaveSent: false, independentHold: true });
+    resume();
+    await expect(dispatch).rejects.toThrow(/revoked/);
+    expect(t.read().state.mayHaveSent).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('rejects a verified Worker pinned to another source thread', async () => {
+    const t = await verifiedFixture(false, 'main', 'other');
+    t.openVerified().registerVerifiedPreparation();
+    await t.approve();
+    await expect(t.reserve()).rejects.toThrow('dispatch-instance-unverified');
+    expect(t.read().state.reservation).toBeNull();
+  });
+
+  it.each(['progress', 'missing', 'rollback', 'reservation', 'downgrade'] as const)(
+    'rejects damaged verified Worker history without losing withdrawal (%s)',
+    async (damage) => {
+      const t = await verifiedFixture(false);
+      const { revoke } = t.openVerified().registerVerifiedPreparation();
+      await t.approve();
+      const nonce = await t.reserve();
+      const reserved = t.read().state;
+      await expect(
+        t.openVerified().sendVerified(nonce, t.deadline(), () => {
+          throw new Error('lost');
+        }),
+      ).rejects.toThrow('lost');
+      const sent = t.read().state;
+      const { hostJournal } = await import('../../src/worker/hostStartAdmission.js');
+      const directory = historyDirectory(t.base.directory);
+      const owner = preparedOwner(directory, sent.preparation!);
+      const send = vi.fn(() => undefined);
+      await expect(t.openVerified().sendVerified(nonce, t.deadline(), send)).rejects.toThrow(
+        'task-dispatch-origin-unknown',
+      );
+      const missing = { ...reserved.reservation! };
+      delete missing.instance;
+      const next = {
+        progress: { ...sent, dispatchProgress: { firstNs: [], lastNs: [] } },
+        missing: { ...reserved, mayHaveSent: true },
+        rollback: reserved,
+        reservation: { ...sent, reservation: missing },
+        downgrade: { ...sent, preparation: { ...sent.preparation!, version: 3 } },
+      }[damage];
+      hostJournal(directory).append(
+        t.read().names,
+        next,
+        (name) => pinPreparedTask(t.f.home, owner, name, false),
+        false,
+      );
+      expect(t.read().reportConsistent).toBe(false);
+      expect(t.open().status(null).unknown).toBe(true);
+      expect(() => t.open().send(nonce, send)).toThrow();
+      expect(send).not.toHaveBeenCalled();
+      expect(t.open().accept(t.f.agree(revoke, 'withdraw'))).toMatchObject({
+        independentHold: true,
+        mayHaveSent: next.mayHaveSent || null,
+      });
+    },
+  );
+
+  it('rejects a verified Worker on the isolated trial queue through both send paths', async () => {
+    const t = await verifiedFixture(false, trialQueue());
+    t.openVerified().registerVerifiedPreparation();
+    await t.approve();
+    const nonce = await t.reserve();
+    const send = vi.fn();
+    const sender = {
+      route: t.state.entries[0]!.route,
+      client: {} as Client,
+      fingerprint: 'a'.repeat(64),
+      checkQueues: send,
+      authorize: send,
+    };
+    await expect(t.openVerified().sendVerified(nonce, t.deadline(), send)).rejects.toThrow(
+      'task-dispatch-trial-required',
+    );
+    await expect(t.openVerified().trial(sender).send(nonce)).rejects.toThrow(
+      'task-dispatch-origin-conflict',
+    );
+    await expect(t.open().trial(sender).send(nonce)).rejects.toThrow(
+      'task-dispatch-origin-conflict',
+    );
+    expect(send).not.toHaveBeenCalled();
+    expect(t.read().state.mayHaveSent).toBe(false);
+  });
 
   it.each([false, true])(
     'retains report texts across restart and withdrawal (template %s)',
