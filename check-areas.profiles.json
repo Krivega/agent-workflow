@@ -758,7 +758,7 @@
       "command": "node --test tests/temporal/budgetHost.test.mjs",
       "config": null,
       "files": ["tests/temporal/budgetHost.test.mjs"],
-      "resources": ["tests/temporal/budgetHost.mjs"],
+      "resources": ["tests/temporal/budgetHost.mjs", "tests/temporal/budgetOwner.mjs"],
       "env": [],
       "output": ["stdout TAP"],
       "limits": "Exercises shutdown ordering and error propagation with a simulated host. Live SDK checks require the separate budget-live run.",

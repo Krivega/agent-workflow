@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { setImmediate } from 'node:timers/promises';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
+import { bindBudgetOwner } from './budgetOwner.mjs';
 import { runBudgetHost } from './budgetHost.mjs';
 
 test('a failed Reader joins the delayed observation and preserves both failures', async () => {
@@ -112,4 +116,71 @@ test('a callback failure already reported by host cleanup appears once', async (
     ),
     (error) => error === combined,
   );
+});
+
+function ownerFixture(t) {
+  const root = mkdtempSync(join(tmpdir(), 'budget-owner-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, 'host-owner');
+  const bytes = '{"pid":42}';
+  writeFileSync(path, bytes, { mode: 0o600 });
+  return { path, bytes, binding: bindBudgetOwner(path) };
+}
+
+test('a temporary substitution during an intermediate poll invalidates even the restored original', async (t) => {
+  const { path, bytes, binding } = ownerFixture(t);
+  const first = {};
+  await binding.describeTaskQueue(first, async () => ({ pollers: [] }));
+  assert.deepEqual(first.ownerBefore, binding.ownerFile);
+  assert.deepEqual(first.ownerAfter, binding.ownerFile);
+  // Some filesystems assign one ctime to all writes within a clock tick.
+  const deadline = Date.now() + 3000;
+  for (;;) {
+    writeFileSync(path + '.clock', '');
+    if (statSync(path + '.clock', { bigint: true }).ctimeNs > BigInt(binding.ownerFile.ctimeNs))
+      break;
+    assert(Date.now() < deadline, 'filesystem ctime did not advance');
+    await delay(10);
+  }
+  const next = {};
+  await assert.rejects(
+    binding.describeTaskQueue(next, async () => {
+      renameSync(path, path + '.original');
+      writeFileSync(path, bytes, { mode: 0o600 });
+      renameSync(path + '.original', path);
+      return { pollers: [] };
+    }),
+    /budget-owner-changed/u,
+  );
+  assert.deepEqual(next.pollers, []);
+  assert.equal(next.ownerBefore.ino, next.ownerAfter.ino);
+  assert.equal(next.ownerBefore.sha256, next.ownerAfter.sha256);
+  assert.notEqual(next.ownerBefore.ctimeNs, next.ownerAfter.ctimeNs);
+});
+
+test('another inode with identical bytes fails before the RPC', async (t) => {
+  const { path, bytes, binding } = ownerFixture(t);
+  renameSync(path, path + '.original');
+  writeFileSync(path, bytes, { mode: 0o600 });
+  const sample = {};
+  await assert.rejects(binding.describeTaskQueue(sample, assert.fail), /budget-owner-changed/u);
+  assert.notEqual(sample.ownerBefore.ino, binding.ownerFile.ino);
+});
+
+test('a missing-poller failure cannot hide changed bytes with the same parsed owner', async (t) => {
+  const { path, bytes, binding } = ownerFixture(t);
+  const failure = new Error('missing-poller budget-live Workflow');
+  const sample = {};
+  await assert.rejects(
+    binding.describeTaskQueue(sample, async () => {
+      writeFileSync(path, bytes + '\n');
+      throw failure;
+    }),
+    (error) =>
+      error instanceof AggregateError &&
+      error.message === 'budget-owner-check-failed' &&
+      error.errors[0] === failure &&
+      error.errors[1].message === 'budget-owner-changed',
+  );
+  assert.notEqual(sample.ownerBefore.sha256, sample.ownerAfter.sha256);
 });

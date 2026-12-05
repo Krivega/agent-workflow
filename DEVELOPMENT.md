@@ -72,7 +72,13 @@ STOP. Запись хоста при остановке сама по себе �
 проверить без сервера командой `node --test tests/temporal/budgetHost.test.mjs`.
 
 - В `pollers-1.json` … `pollers-5.json` проверьте `verified`, равенство `owner`
-  и `ownerAfter`, общий PID и разные UUID. В `samples` сохранены запросы и записи
+  и `ownerAfter`, общий PID и разные UUID. Декодируйте `ownerBase64` в исходные байты
+  файла, сверьте их SHA-256 с `ownerFile.sha256` и разобранный JSON с `owner`.
+  Для каждого запроса в `samples` обе отметки `ownerBefore` и `ownerAfter` должны
+  совпадать с `ownerFile` и итоговой `ownerFileAfter` по SHA-256 и строковым
+  `dev`, `ino`, `ctimeNs`. Испытание также сравнивает сами байты до и после каждого
+  запроса. При расхождении сохранённый ответ нельзя засчитывать даже для ожидаемого
+  отказа `missing-poller`. В `samples` сохранены запросы и записи
   сервера с identity, секундами и наносекундами. Тип 1 означает Workflow, 2 означает
   Activity. Сверьте восемь пар из `configuration.pollers`, включая обе очереди
   управления и отдельный Worker финализации. В `refusals` для каждой пары должны

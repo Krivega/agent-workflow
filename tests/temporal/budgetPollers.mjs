@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { bindBudgetOwner } from './budgetOwner.mjs';
 import { join } from 'node:path';
 import process from 'node:process';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -31,27 +31,31 @@ export function budgetPollers(connection, address, taskQueue, pollers, registrat
     return {
       configuration,
       async check(identity) {
-        const readOwner = () => JSON.parse(readFileSync(join(root, 'host-owner'), 'utf8'));
-        const owner = readOwner();
+        const binding = bindBudgetOwner(join(root, 'host-owner'));
+        const { owner, ownerFile, ownerBase64 } = binding;
         assert.equal(owner.pid, process.pid);
         assert(!owners.has(owner.id));
         assert.equal(identity, pollerIdentity(configuration, owner));
         owners.set(owner.id, identity);
         const name = 'pollers-' + owners.size + '.json';
-        const evidence = { inputs, configuration, owner, identity, samples: [], refusals: [] };
+        const evidence = {
+          inputs,
+          configuration,
+          owner,
+          ownerFile,
+          ownerBase64,
+          identity,
+          samples: [],
+          refusals: [],
+        };
         const deadline = new Date(Date.now() + 119000);
         const service = {
           async describeTaskQueue(request) {
-            const result = await connection.workflowService.describeTaskQueue(request);
-            evidence.samples.push({
-              request,
-              pollers: (result.pollers ?? []).map(({ identity: actual, lastAccessTime }) => ({
-                identity: actual,
-                seconds: lastAccessTime?.seconds?.toString(),
-                nanos: lastAccessTime?.nanos,
-              })),
-            });
-            return result;
+            const sample = { request };
+            evidence.samples.push(sample);
+            return binding.describeTaskQueue(sample, () =>
+              connection.workflowService.describeTaskQueue(request),
+            );
           },
         };
         const observe = (config, expected, strict = false) =>
@@ -110,7 +114,7 @@ export function budgetPollers(connection, address, taskQueue, pollers, registrat
               owner,
               deadline,
             );
-          evidence.ownerAfter = readOwner();
+          evidence.ownerAfter = binding.finish(evidence);
           assert.deepEqual(evidence.ownerAfter, owner);
           evidence.verified = true;
         } finally {
