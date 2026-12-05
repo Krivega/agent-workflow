@@ -3,8 +3,10 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
-const [activePackage, settings, evidence, artifacts, rawPid] = process.argv.slice(2);
+const [activePackage, settings, evidence, artifacts, ownerJson, observerPackage] =
+  process.argv.slice(2);
 const { Client, Connection } = createRequire(join(activePackage, 'package.json'))(
   '@temporalio/client',
 );
@@ -14,6 +16,7 @@ const { address, namespace, taskQueue } = registration;
 const connection = await Connection.connect({ address, connectTimeout: 5000 });
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
+let observation;
 try {
   await connection.withDeadline(Date.now() + 10000, async () => {
     const client = new Client({ connection, namespace });
@@ -42,7 +45,22 @@ try {
     );
     assert.equal(running.length, 0, 'The namespace has active workflows');
 
-    if (rawPid) {
+    if (ownerJson && observerPackage) {
+      const owner = JSON.parse(ownerJson);
+      const load = (root, name) =>
+        import(pathToFileURL(join(root, 'dist/worker', name + '.js')).href);
+      const { observePollers } = await load(observerPackage, 'observePollers');
+      const { hostIdentity } = await load(activePackage, 'hostIdentity');
+      observation = await observePollers(connection.workflowService, registration, owner);
+      assert.equal(
+        observation.identity,
+        hostIdentity(owner.pid, owner.id, registration.configurationSha256),
+      );
+      assert(Array.isArray(observation.others));
+    } else if (ownerJson) {
+      assert.equal(registration.schemaVersion, undefined);
+      const rawPid = String(JSON.parse(ownerJson).pid);
+      console.log('Legacy verification only: PID prefix on primary and control queues.');
       for (const [name, type, label] of [
         [taskQueue, 1, 'Workflow'],
         [taskQueue, 2, 'Activity'],
@@ -88,3 +106,4 @@ try {
 } finally {
   await connection.close();
 }
+if (observation) console.log(JSON.stringify(observation));

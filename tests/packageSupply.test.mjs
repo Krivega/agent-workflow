@@ -244,6 +244,101 @@ async function checkNewRunBudget(root, temporary, worker, settings, config, save
   check();
 }
 
+function checkUpdateObservation(root, temporary, configuration, owner, identity) {
+  const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+  const artifact = Buffer.from('completed');
+  const result = { status: 'done', result: { sha256: sha(artifact), bytes: artifact.length } };
+  const receipt = join(temporary, 'update-receipt.json');
+  writeFileSync(join(temporary, result.result.sha256), artifact);
+  writeFileSync(
+    receipt,
+    JSON.stringify({
+      workflowId: 'task',
+      runId: 'run',
+      result,
+      artifactSHA256: sha(artifact),
+      responseSHA256: sha(JSON.stringify(result)),
+    }),
+  );
+  const hook = join(root, 'observe-update.cjs');
+  writeFileSync(
+    hook,
+    `
+    const assert = require('node:assert/strict');
+    const configuration = ${JSON.stringify(configuration)};
+    const identity = ${JSON.stringify(identity)};
+    const pairs = [...configuration.pollers];
+    const mode = process.env.OBSERVE_CASE;
+    const Connection = { connect({address}) {
+      assert.equal(address, configuration.address);
+      return {
+        withDeadline: (_, fn) => fn(),
+        healthService: { check: () => ({status:1}) },
+        workflowService: {
+          getSystemInfo: () => ({}),
+          describeNamespace: ({namespace}) => ({namespaceInfo:{name:namespace}}),
+          describeTaskQueue(request) {
+            const {taskQueue:name,type} = pairs.shift();
+            assert.deepEqual(request,{namespace:configuration.namespace,taskQueue:{name,kind:1},taskQueueType:type==='Workflow'?1:2});
+            return {pollers:[{identity:identity+'-old'}, ...(!pairs.length && mode==='partial'?[]:[{identity}])]};
+          },
+        },
+        close() { if(mode==='close') throw Error('close refused'); },
+      };
+    }};
+    class Client {
+      constructor({namespace}) {
+        assert.equal(namespace,configuration.namespace);
+        this.workflow = {
+          list: () => [],
+          getHandle(workflowId,runId) {
+            assert.deepEqual([workflowId,runId],['task','run']);
+            assert.equal(pairs.length,0);
+            return {
+              describe:()=>({runId,status:{name:'COMPLETED'}}),
+              result:()=>mode==='history'?{}:${JSON.stringify(result)},
+            };
+          },
+        };
+      }
+    }
+    require.cache[require.resolve('@temporalio/client')] = {loaded:true,exports:{Client,Connection}};
+  `,
+  );
+  for (const mode of ['ok', 'partial', 'history', 'close']) {
+    const checked = spawnSync(
+      process.execPath,
+      [
+        '--require',
+        hook,
+        join(repository, 'scripts/worker-update/verify-temporal.mjs'),
+        root,
+        JSON.stringify(configuration),
+        receipt,
+        temporary,
+        JSON.stringify(owner),
+        root,
+      ],
+      { encoding: 'utf8', env: { ...process.env, OBSERVE_CASE: mode } },
+    );
+    assert.ifError(checked.error);
+    if (mode === 'ok') {
+      assert.equal(checked.status, 0, checked.stderr);
+      assert.deepEqual(JSON.parse(checked.stdout.trim().split('\n').at(-1)), {
+        identity,
+        others: configuration.pollers.map((pair) => ({ ...pair, identities: [identity + '-old'] })),
+      });
+    } else {
+      assert.equal(checked.status, 1);
+      assert.match(
+        checked.stderr,
+        { partial: /missing-poller/u, history: /AssertionError/u, close: /close refused/u }[mode],
+      );
+      assert.doesNotMatch(checked.stdout, /"others"/u);
+    }
+  }
+}
+
 async function checkPackagedWorker(root, temporary, run) {
   const worker = join(root, 'examples/temporal-host/worker.mjs');
   const route = { address: '127.0.0.1:7233', namespace: 'host-test', taskQueue: 'tasks' };
@@ -469,6 +564,7 @@ if (process.argv[2] === '--version') {
   );
   const identity =
     observed.owner.pid + '@aw-' + observed.owner.id + '-' + expected.configurationSha256;
+  checkUpdateObservation(root, temporary, expected, observed.owner, identity);
   const actual = [];
   for (const options of observed.workers) {
     assert.equal(options.identity, identity);

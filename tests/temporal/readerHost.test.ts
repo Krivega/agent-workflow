@@ -1,3 +1,4 @@
+import { observePollers, observePollerTimes } from '../../src/worker/observePollers.js';
 import type { TaskTemplateRouteActivities } from '../../src/contracts/taskTemplates.js';
 import { CancelledFailure, CompleteAsyncError } from '@temporalio/common';
 import type { TaskProgressAuditActivities } from '../../src/contracts/progressAudit.js';
@@ -1357,5 +1358,132 @@ describe('shared reader host', () => {
         writeFileSync(join(root, 'host-owner'), 'foreign');
       }),
     ).rejects.toThrow('reader-host-owner-changed');
+  });
+});
+
+describe('Temporal poller observation', () => {
+  const owner = { pid: 123, id: '12345678-1234-4234-8234-123456789abc' };
+  const configuration = {
+    schemaVersion: 1,
+    address: 'server',
+    namespace: 'target',
+    taskQueue: 'main',
+    registrationsSha256: 'b'.repeat(64),
+    configurationSha256: 'a'.repeat(64),
+    pollers: [
+      { taskQueue: 'main', type: 'Workflow' },
+      { taskQueue: 'main', type: 'Activity' },
+      { taskQueue: 'main.control', type: 'Activity' },
+      { taskQueue: 'final', type: 'Workflow' },
+      { taskQueue: 'final', type: 'Activity' },
+    ],
+  };
+  const identity = '123@aw-' + owner.id + '-' + configuration.configurationSha256;
+  const exact = { pollers: [{ identity }] };
+
+  it('observes every ordered pair on the selected namespace and reports retained identities separately', async () => {
+    const describeTaskQueue = vi
+      .fn()
+      .mockResolvedValue(exact)
+      .mockResolvedValueOnce({ pollers: [{ identity: 'old' }, { identity }, { identity: 'old' }] });
+    expect(await observePollers({ describeTaskQueue }, configuration, owner)).toEqual({
+      identity,
+      others: [{ taskQueue: 'main', type: 'Workflow', identities: ['old'] }],
+    });
+    expect(describeTaskQueue.mock.calls).toEqual(
+      configuration.pollers.map(({ taskQueue: name, type }) => [
+        {
+          namespace: 'target',
+          taskQueue: { name, kind: 1 },
+          taskQueueType: type === 'Workflow' ? 1 : 2,
+        },
+      ]),
+    );
+    expect(await observePollers({ describeTaskQueue }, configuration, owner, true)).toEqual({
+      identity,
+      others: [],
+    });
+    describeTaskQueue.mockResolvedValueOnce({ pollers: [{ identity }, { identity: 'old' }] });
+    await expect(observePollers({ describeTaskQueue }, configuration, owner, true)).rejects.toThrow(
+      'unexpected-poller',
+    );
+  });
+
+  it('rejects missing, malformed, stale and similar identities even on just the last pair', async () => {
+    for (const last of [
+      {},
+      { pollers: [] },
+      { pollers: [{}] },
+      { pollers: [{ identity }, { identity: '' }] },
+      ...[
+        '123@',
+        identity + 'x',
+        identity.replace('12345678', '12345679'),
+        identity.slice(0, -1) + 'b',
+      ].map((value) => ({ pollers: [{ identity: value }] })),
+    ]) {
+      const describeTaskQueue = vi
+        .fn()
+        .mockResolvedValueOnce(exact)
+        .mockResolvedValueOnce(exact)
+        .mockResolvedValueOnce(exact)
+        .mockResolvedValueOnce(exact)
+        .mockResolvedValueOnce(last);
+      await expect(observePollers({ describeTaskQueue }, configuration, owner)).rejects.toThrow();
+    }
+  });
+  it('fails closed on invalid inputs and service errors', async () => {
+    const service = { describeTaskQueue: vi.fn().mockRejectedValue(new Error('offline')) };
+    for (const change of [
+      { schemaVersion: 2 },
+      { address: '' },
+      { namespace: '' },
+      { taskQueue: '' },
+      { registrationsSha256: 'bad' },
+      { configurationSha256: undefined },
+      { pollers: [] },
+      { pollers: [{ taskQueue: '', type: 'Activity' }] },
+      { pollers: [{ taskQueue: 'main', type: 'Unknown' }] },
+      { pollers: [...configuration.pollers, ...configuration.pollers] },
+    ]) {
+      await expect(
+        observePollers(service, { ...configuration, ...change } as typeof configuration, owner),
+      ).rejects.toThrow();
+    }
+    for (const change of [{ pid: 0 }, { pid: 1.5 }, { id: 'bad' }])
+      await expect(
+        observePollers(service, configuration, { ...owner, ...change }),
+      ).rejects.toThrow();
+    expect(service.describeTaskQueue).not.toHaveBeenCalled();
+    await expect(observePollers(service, configuration, owner)).rejects.toThrow('offline');
+  });
+
+  it('returns exact nanoseconds for one unambiguous expected poller per pair', async () => {
+    const describeTaskQueue = vi.fn();
+    const record = {
+      identity,
+      lastAccessTime: { seconds: { toString: () => '1796000000' }, nanos: 123 },
+    };
+    describeTaskQueue.mockResolvedValue({ pollers: [record] });
+    expect(await observePollerTimes({ describeTaskQueue }, configuration, owner)).toEqual(
+      configuration.pollers.map(() => 1796000000000000123n),
+    );
+    for (const pollers of [
+      [record, record],
+      [record, { identity: 'other' }],
+      [{ identity }],
+      ...[
+        {},
+        { seconds: 'x', nanos: 0 },
+        { seconds: '1', nanos: -1 },
+        { seconds: '1', nanos: 1e9 },
+        { seconds: '1', nanos: 0.1 },
+      ].map((lastAccessTime) => [{ identity, lastAccessTime }]),
+    ]) {
+      describeTaskQueue.mockResolvedValueOnce({ pollers });
+      await expect(
+        observePollerTimes({ describeTaskQueue }, configuration, owner),
+      ).rejects.toThrow();
+    }
   });
 });
