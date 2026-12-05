@@ -6439,6 +6439,82 @@ describe('host preparation', () => {
     expect(readdirSync(dir)).toEqual(before);
   });
 
+  it('keeps ambiguous restored intent names pending without matching another receipt by case', async () => {
+    const t = await setup(false);
+    const root = t.base.directory;
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    const stem = digest('restored');
+    const intent = stem + '.INTENT.JSON';
+    writeFileSync(join(root, intent), '{}');
+    writeFileSync(join(root, stem + '.run.json'), '{}');
+    expect(quiesceTaskDispatch(root)).toEqual({ status: 'unknown', pending: [intent] });
+    renameSync(join(root, intent), join(root, stem + '.intent.json'));
+    expect(quiesceTaskDispatch(root)).toEqual({ status: 'quiesced', pending: [] });
+    unlinkSync(join(root, stem + '.run.json'));
+    expect(quiesceTaskDispatch(root).status).toBe('unknown');
+  });
+
+  it('requires the independent inventory before creating a preparation on read-only common Git', async () => {
+    const t = await setup(false);
+    const common = dirname(t.f.home);
+    const mode = lstatSync(common).mode;
+    const gate = t.open();
+    try {
+      chmodSync(common, 0o555);
+      expect(() => gate.registerPreparation()).toThrow(/EACCES/);
+      expect(readdirSync(t.base.directory)).toEqual([]);
+      chmodSync(common, mode);
+      mkdirSync(join(common, 'agent-workflow-preparations'), { mode: 0o700 });
+      chmodSync(common, 0o555);
+      expect(gate.registerPreparation().revoke).toMatch(/^Отзываю запуск /u);
+    } finally {
+      chmodSync(common, mode);
+    }
+  });
+
+  it('registers under a read-only common Git directory and refuses an unsafe policy lock parent', async () => {
+    const t = await setup(false);
+    const { register } = registration(t);
+    const home = t.f.home;
+    const common = dirname(home);
+    const mode = lstatSync(common).mode;
+    chmodSync(common, 0o555);
+    try {
+      expect(register().after).toBe(digest(readFileSync(t.file)));
+    } finally {
+      chmodSync(common, mode);
+    }
+    const saved = lstatSync(home).mode;
+    chmodSync(home, 0o777);
+    expect(register).toThrow('backend-parent-unsafe');
+    chmodSync(home, saved);
+    renameSync(home, home + '-outside');
+    symlinkSync(home + '-outside', home);
+    expect(register).toThrow('backend-parent-unsafe');
+    expect(existsSync(join(home, '.policy-lock'))).toBe(false);
+  });
+
+  it('rejects a replaced home before staging and preserves the replacement lock', async () => {
+    const t = await setup(false);
+    const { host, request } = registration(t);
+    const home = t.f.home;
+    const bytes = readFileSync(t.file);
+    let replaced = false;
+    const current = () => {
+      if (!replaced) {
+        renameSync(home, home + '-original');
+        cpSync(home + '-original', home, { recursive: true });
+        replaced = true;
+      }
+      return host.current();
+    };
+    expect(() => registerHostTask({ ...host, current }, request)).toThrow('backend-root-changed');
+    expect(readFileSync(t.file)).toEqual(bytes);
+    expect(existsSync(join(home, 'backend-registrations'))).toBe(false);
+    expect(existsSync(join(home, '.policy-lock'))).toBe(true);
+    expect(existsSync(join(home + '-original', '.policy-lock'))).toBe(true);
+  });
+
   it('retains an interrupted first enrollment before sender publication and permits the exact retry', async () => {
     const t = await setup(false);
     const { host, request } = registration(t);

@@ -23,6 +23,10 @@ export function withAdmissionLock<T>(root: string, run: () => T) {
   }
 }
 
-export function withPolicyAdmissionLock<T>(root: string, workspace: string, run: () => T) {
+export function withPolicyAdmissionLock<T>(
+  root: string,
+  workspace: string,
+  run: (check: () => void) => T,
+) {
   return withAdmissionLock(root, () => withTaskPolicyLock(workspace, run));
 }

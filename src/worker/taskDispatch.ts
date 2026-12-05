@@ -216,7 +216,7 @@ function transitionReceipt(path: string) {
 
 export function reopenTaskDispatch(directory: string, workspace: string, expected: unknown) {
   const root = privateDirectory(directory);
-  return withPolicyAdmissionLock(root, workspace, () => {
+  return withPolicyAdmissionLock(root, workspace, (checkLock) => {
     const policy = taskBackendPolicy(workspace);
     requireContract(
       policy?.bindings !== undefined &&
@@ -248,6 +248,7 @@ export function reopenTaskDispatch(directory: string, workspace: string, expecte
     );
     const marker = join(root, 'quiesced');
     requireContract(existsSync(marker), 'task-dispatch-not-quiesced');
+    checkLock();
     renameSync(marker, join(root, 'opened-' + randomBytes(16).toString('hex')));
     syncDirectory(root);
     return wanted;
@@ -256,17 +257,20 @@ export function reopenTaskDispatch(directory: string, workspace: string, expecte
 
 function pendingDispatches(root: string) {
   const files = new Set(readdirSync(root));
-  return [...files].filter(
-    (path) =>
-      // The legacy transition cannot account for prepared tasks, even with a
-      // Run receipt. A surviving side file also forbids claiming a clean host.
-      path.startsWith('start-v2-') ||
-      path.startsWith('registration-') ||
-      path.startsWith('.pending-') ||
-      (path.endsWith('.intent.json') &&
-        !files.has(path.replace(/\.intent\.json$/u, '.run.json')) &&
-        mayHaveSent(readDispatchIntent(join(root, path)))),
-  );
+  return [...files].filter((path) => {
+    const name = path.toLowerCase();
+    // Restored case variants can alias the original files. Never pair an
+    // ambiguous intent with a receipt by folding two possibly distinct names.
+    return (
+      name.startsWith('start-v2-') ||
+      name.startsWith('registration-') ||
+      name.startsWith('.pending-') ||
+      (name.endsWith('.intent.json') &&
+        (name !== path ||
+          (!files.has(path.replace(/\.intent\.json$/u, '.run.json')) &&
+            mayHaveSent(readDispatchIntent(join(root, path))))))
+    );
+  });
 }
 
 export function changeTaskDispatchPolicy(settings: {
@@ -281,7 +285,7 @@ export function changeTaskDispatchPolicy(settings: {
   upgrade?: Buffer;
 }) {
   const root = privateDirectory(settings.dispatchDirectory);
-  return withPolicyAdmissionLock(root, settings.workspace, () => {
+  return withPolicyAdmissionLock(root, settings.workspace, (checkLock) => {
     requireContract(
       existsSync(join(root, 'quiesced')) && pendingDispatches(root).length === 0,
       'task-dispatch-policy-transition-unknown',
@@ -359,6 +363,7 @@ export function changeTaskDispatchPolicy(settings: {
           'task-dispatch-policy-transition-unknown',
         );
         requireLegacyTransition(candidate);
+        checkLock();
         publishExact(snapshot, current);
         publishExact(
           snapshot + '.transition',
@@ -389,9 +394,11 @@ export function changeTaskDispatchPolicy(settings: {
         former.pid,
         owner.pid,
       );
+      checkLock();
       publishExact(join(root, 'readers-' + digest(readers)), readers);
       const pending = join(policy.home, '.backend-policy-' + randomBytes(16).toString('hex'));
       publishFile(pending, next, mode);
+      checkLock();
       renameSync(pending, path);
       syncDirectory(policy.home);
       return stamp(next);

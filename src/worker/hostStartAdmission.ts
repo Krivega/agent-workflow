@@ -164,9 +164,9 @@ export function hostStartAdmission(settings: {
   function assigning<T>(run: () => T) {
     return locked(() => assignment(run));
   }
-  function enrolling<T>(run: () => T) {
-    return withPolicyAdmissionLock(root, binding.workspace, () =>
-      preparation === undefined ? run() : assignment(run),
+  function enrolling<T>(run: (check: () => void) => T) {
+    return withPolicyAdmissionLock(root, binding.workspace, (check) =>
+      preparation === undefined ? run(check) : assignment(() => run(check)),
     );
   }
   function deciding<T>(run: () => T) {
@@ -463,7 +463,7 @@ export function hostStartAdmission(settings: {
     // Only the host enrolling a known new preparation may initialize storage.
     // All resumed operations, including showing the preview, require the record.
     registerPreparation() {
-      return enrolling(() => {
+      return enrolling((checkLock) => {
         if (journal.exists()) refresh();
         else {
           requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');
@@ -482,7 +482,9 @@ export function hostStartAdmission(settings: {
               ? undefined
               : { cardName: basename(checked.policy.scope.binding.card), origin: checked.origin },
           );
+          checkLock();
           beginPreparationInventory(taskBackendHome(binding.workspace));
+          checkLock();
           mkdirSync(directory, { mode: 0o700 });
           syncDirectory(root);
           append(

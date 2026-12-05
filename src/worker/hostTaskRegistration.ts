@@ -339,9 +339,10 @@ export function registerHostTask(host: Host, value: Request): Receipt {
   ownedDirectory(directory);
   const guard = taskBackendGuard(workspace, true);
   const settings = { workspace, directory, current: () => host.current() };
-  return withPolicyAdmissionLock(directory, workspace, () => {
+  return withPolicyAdmissionLock(directory, workspace, (checkLock) => {
     const inspect = () => inspectRegistration(settings, request, guard);
     const initial = inspect();
+    checkLock();
     if (!initial.complete) {
       if (!initial.log.pending)
         stage(initial.home, initial.log, initial.receipt, initial.bytes, initial.metadata);
@@ -363,6 +364,7 @@ export function registerHostTask(host: Host, value: Request): Receipt {
       );
       checkReplacement(next, metadata);
       requireContract(readPrivateFile(log.path).equals(log.bytes), unknown);
+      checkLock();
       renameSync(next, log.path);
     }
     const result = inspect();

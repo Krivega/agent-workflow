@@ -229,7 +229,7 @@ export function requireLegacyTransition(policy: TaskBackendPolicy) {
       !present(join(home, 'backend-registrations')) &&
       !readdirSync(home).some((name) =>
         ['.registration-', '.backend-policy-', '.pending-'].some((prefix) =>
-          name.startsWith(prefix),
+          name.toLowerCase().startsWith(prefix),
         ),
       ) &&
       !inventoryEntries(join(home, 'backend-assignments')).some((name) =>
@@ -842,28 +842,50 @@ export function withTaskAssignmentLock<T>(home: string, projectId: string, run: 
   safeParent(home);
   return withBackendLock(
     join(home, '.assignment-lock-' + identifier(projectId).toLowerCase()),
-    run,
+    () => run(),
   );
 }
 
-// Always inside the sender lock, before project assignment or Worker recovery.
-// Linked worktrees and distinct senders must contend even across a home restore.
-export function withTaskPolicyLock<T>(workspace: string, run: () => T) {
-  const common = dirname(taskBackendHome(workspace));
-  return withBackendLock(join(common, 'agent-workflow-policy-lock'), run);
+// All linked worktrees lock the policy home, including writers without write
+// access to the Git directory itself. External restore must fence all writers.
+export function withTaskPolicyLock<T>(workspace: string, run: (check: () => void) => T) {
+  const home = taskBackendHome(workspace);
+  safeParent(home);
+  const stat = lstatSync(home);
+  requireContract(
+    [process.geteuid?.(), 0].includes(stat.uid) &&
+      ((stat.mode & 0o022) === 0 || (stat.mode & 0o1000) !== 0),
+    'backend-parent-unsafe',
+  );
+  return withBackendLock(join(home, '.policy-lock'), (owned) =>
+    run(() => {
+      requireContract(taskBackendHome(workspace) === home, 'backend-git-root-changed');
+      owned();
+    }),
+  );
 }
 
-function withBackendLock<T>(lock: string, run: () => T) {
+function withBackendLock<T>(lock: string, run: (check: () => void) => T) {
+  const parent = dirname(lock);
+  const home = lstatSync(parent, { bigint: true });
   mkdirSync(lock, { mode: 0o700 });
   const identity = lstatSync(lock, { bigint: true });
-  try {
-    return run();
-  } finally {
+  function check() {
+    safeParent(parent);
+    const root = lstatSync(parent, { bigint: true });
     const current = lstatSync(lock, { bigint: true });
     requireContract(
-      current.dev === identity.dev && current.ino === identity.ino,
+      root.dev === home.dev &&
+        root.ino === home.ino &&
+        current.dev === identity.dev &&
+        current.ino === identity.ino,
       'backend-root-changed',
     );
+  }
+  try {
+    return run(check);
+  } finally {
+    check();
     rmdirSync(lock);
   }
 }
