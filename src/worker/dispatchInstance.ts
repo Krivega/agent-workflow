@@ -335,7 +335,7 @@ async function observe(host: Host, deadline: Date, publisher?: Publisher) {
     certSha256,
     progress,
   };
-  return { initial, verify, binding };
+  return { initial, verify, binding, timely };
 }
 
 export async function pinDispatchInstance(host: Publisher, deadline: Date) {
@@ -362,9 +362,9 @@ export async function pinDispatchInstance(host: Publisher, deadline: Date) {
 // Consume once under the sender's admission lock immediately before its
 // decision. A reservation and a send each require their own fresh observation.
 export async function checkDispatchInstance(host: Host, deadline: Date) {
-  const { initial, verify, binding } = await observe(host, deadline);
+  const { initial, verify, binding, timely } = await observe(host, deadline);
   let consumed = false;
-  return (directory: string, entry: Entry) => {
+  const consume = (directory: string, entry: Entry) => {
     requireContract(!consumed, conflict);
     consumed = true;
     const expected = structuredClone(entry);
@@ -376,4 +376,5 @@ export async function checkDispatchInstance(host: Host, deadline: Date) {
     verify();
     return binding;
   };
+  return Object.assign(consume, { timely });
 }

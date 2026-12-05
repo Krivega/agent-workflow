@@ -14,7 +14,8 @@ import {
   type scopedTaskPolicy,
 } from '../adapters/project/taskBackend.js';
 import type { ArtifactRef } from '../contracts/preparation.js';
-import { object, requireContract, text } from '../contracts/project.js';
+import { exactFields, object, requireContract, text } from '../contracts/project.js';
+import { dispatchFingerprint } from '../adapters/project/taskDispatchTransport.js';
 import type { StartScope } from './taskStartRevocation.js';
 import type { preparedTaskInput } from './taskStartPreview.js';
 import type { parsePreparedTaskRegistration } from './preparedTaskRegistration.js';
@@ -70,7 +71,7 @@ export type Evidence = {
   version: number;
 };
 // Both versions have independent owner pins and durable withdrawal. Only the
-// original version can use the isolated trial assignment and its Run reader.
+// original version can use an unencrypted isolated trial channel.
 export function hasPreparedOwner(
   evidence: Evidence | undefined,
 ): evidence is Evidence & { version: typeof evidenceVersion | typeof verifiedEvidenceVersion } {
@@ -141,6 +142,41 @@ export function reservedDispatch(reservation: PreparedReservation) {
   return dispatch;
 }
 
+// Check the stored version separately from the presence of the pin. A missing
+// pin must never select the plaintext trial transport for a verified decision.
+export function assignedInstance(version: number, reservation: PreparedReservation) {
+  if (version === evidenceVersion) {
+    requireContract(reservation.instance === undefined, conflict);
+    return undefined;
+  }
+  requireContract(
+    version === verifiedEvidenceVersion && reservation.instance !== undefined,
+    conflict,
+  );
+  const { binding } = reservation.instance;
+  const hashes = [
+    'receiptSha256',
+    'observationSha256',
+    'configurationSha256',
+    'registrationsSha256',
+    'caSha256',
+    'certSha256',
+  ] as const;
+  exactFields(binding, ['hostId', 'generation', 'address', 'namespace', 'taskQueue', ...hashes]);
+  for (const name of hashes) dispatchFingerprint(binding[name]);
+  const { route } = reservedDispatch(reservation);
+  requireContract(
+    binding.hostId === route.registration.hostId &&
+      Number.isSafeInteger(binding.generation) &&
+      binding.generation > 0 &&
+      binding.address === route.address &&
+      binding.namespace === route.namespace &&
+      binding.taskQueue === route.taskQueue,
+    conflict,
+  );
+  return binding;
+}
+
 export function fixedAssignment(
   sender: { identity: string; fingerprint: string; directory: string },
   scope: StartScope,
@@ -150,11 +186,13 @@ export function fixedAssignment(
   const { admission, startNonce } = reservation;
   const dispatch = reservedDispatch(reservation);
   const { registration: _, ...route } = dispatch.route;
+  const instance = reservation.instance?.binding;
   const input = {
     schemaVersion: 1,
     input: dispatch.input,
     summary: scope.summary,
     reservation: reserved,
+    ...(instance && { instance }),
     ...(dispatch.templateResult === undefined
       ? {}
       : { template: { prepared: dispatch.templateResult, approval: dispatch.consent.signature } }),
@@ -167,7 +205,8 @@ export function fixedAssignment(
     WorkflowIdConflictPolicy.FAIL,
   );
   return {
-    kind: 'prepared-task-assignment/1',
+    kind: instance ? 'prepared-task-assignment/2' : 'prepared-task-assignment/1',
+    ...(instance && { instance }),
     backend: 'temporal',
     sender,
     target: scope.target,

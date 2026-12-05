@@ -12,8 +12,10 @@ import {
 import type { TaskBackendRoute } from '../adapters/project/taskBackend.js';
 import { verifyPreparedRoot } from '../client/preparedTaskOrigin.js';
 import type { StartScope } from '../client/taskStartRevocation.js';
-import type { LocalProjectRegistration } from '../contracts/preparation.js';
+import type { LocalProjectRegistration, PrivateTlsFiles } from '../contracts/preparation.js';
 import { object, requireContract, text } from '../contracts/project.js';
+import { digest } from '../adapters/artifacts/files.js';
+import { temporalClientTls } from '../adapters/project/taskDispatchTransport.js';
 
 export { dispatchOptions };
 
@@ -49,7 +51,8 @@ const conflict = 'task-dispatch-origin-conflict';
 // No credentials, handlers, plugins or mutable options cross into the trial.
 export async function withTrialClient<T>(
   sender: TrialSender,
-  run: (open: () => Client) => Promise<T>,
+  files: PrivateTlsFiles | undefined,
+  run: (open: (assignment: PreparedAssignment) => Client) => Promise<T>,
 ) {
   const { address, namespace, taskQueue } = sender.route;
   requireContract(
@@ -58,10 +61,21 @@ export async function withTrialClient<T>(
   );
   let connection: Connection | undefined;
   let client: Client | undefined;
-  function open() {
+  function open(assignment: PreparedAssignment) {
     if (client !== undefined) return client;
+    const tls = files && temporalClientTls(files);
+    if (tls) {
+      const { instance } = assignment;
+      requireContract(
+        instance !== undefined &&
+          instance.caSha256 === digest(tls.serverRootCACertificate) &&
+          instance.certSha256 === digest(tls.clientCertPair.crt),
+        conflict,
+      );
+    }
     connection = Connection.lazy({
       address,
+      ...(tls && { tls }),
       interceptors: [],
       channelArgs: { 'grpc.enable_retries': 0 },
     });

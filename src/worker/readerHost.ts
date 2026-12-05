@@ -86,7 +86,7 @@ import type {
 
 type HostWorker = Pick<Worker, 'run' | 'shutdown' | 'getState'>;
 
-async function stopWorker(worker: HostWorker, run: Promise<void>) {
+export async function stopWorker(worker: HostWorker, run: Promise<void>) {
   let state = worker.getState();
   if (state === 'INITIALIZED') {
     // A connection plugin can defer SDK polling or reject before it starts.

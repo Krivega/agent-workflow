@@ -42,7 +42,7 @@ import { checkTaskStartAdmission } from '../adapters/project/taskStartAdmission.
 import { verifyCurrentTaskTemplate } from '../client/localTask.js';
 import { parseReviewInput, reviewKey } from '../policy/review.js';
 import type { TaskStartPrincipalAuthority } from '../contracts/taskStartAdmission.js';
-import type { LocalProjectRegistration } from '../contracts/preparation.js';
+import type { LocalProjectRegistration, PrivateTlsFiles } from '../contracts/preparation.js';
 import type { ReaderAuthority } from '../contracts/readerControl.js';
 import {
   bindTaskBackendClient,
@@ -1136,8 +1136,22 @@ export function createTaskDispatchService(settings: {
       });
     },
   );
-  // Local trusted host only. This method is deliberately absent from dispatch()
-  // and grants no additional operation to remote peers.
+  function trialSender(fingerprint: string) {
+    return {
+      client,
+      route,
+      fingerprint: dispatchFingerprint(fingerprint),
+      checkQueues,
+      authorize: (target: Start['target']) =>
+        authorizedProject(
+          fingerprint,
+          { target, route, workflowType: 'LocalTaskWorkflow' },
+          'start',
+        ).registration,
+    };
+  }
+  // Local trusted host only. These methods are deliberately absent from dispatch()
+  // and grant no additional operation to remote peers.
   return Object.assign(server, {
     preparedRevocation(host: Omit<Parameters<typeof hostStartAdmission>[0], 'directory'>) {
       return hostStartAdmission({ ...host, directory: root }).receiveRevocation;
@@ -1146,18 +1160,17 @@ export function createTaskDispatchService(settings: {
       host: Omit<Parameters<typeof hostStartAdmission>[0], 'directory'>,
       fingerprint: string,
     ) {
-      return hostStartAdmission({ ...host, directory: root }).trial({
-        client,
-        route,
-        fingerprint: dispatchFingerprint(fingerprint),
-        checkQueues,
-        authorize: (target) =>
-          authorizedProject(
-            fingerprint,
-            { target, route, workflowType: 'LocalTaskWorkflow' },
-            'start',
-          ).registration,
-      });
+      return hostStartAdmission({ ...host, directory: root }).trial(trialSender(fingerprint));
+    },
+    verifiedTrial(
+      host: Omit<Parameters<typeof hostStartAdmission>[0], 'directory'>,
+      fingerprint: string,
+      temporalTls: PrivateTlsFiles,
+    ) {
+      return hostStartAdmission({ ...host, directory: root }).verifiedTrial(
+        trialSender(fingerprint),
+        temporalTls,
+      );
     },
   });
 }

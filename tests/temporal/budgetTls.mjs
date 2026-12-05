@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,7 +27,7 @@ function certificates(directory) {
     '-addext',
     'basicConstraints=critical,CA:TRUE',
   );
-  for (const role of ['server', 'client']) {
+  function issue(role) {
     openssl(
       'req',
       '-new',
@@ -42,7 +42,7 @@ function certificates(directory) {
     writeFileSync(
       join(directory, 'extensions'),
       'extendedKeyUsage=' +
-        role +
+        (role === 'server' ? 'server' : 'client') +
         'Auth\n' +
         (role === 'server' ? 'subjectAltName=IP:127.0.0.1\n' : ''),
     );
@@ -63,12 +63,16 @@ function certificates(directory) {
       '-out',
       role,
     );
+    const files = parsePrivateTlsFiles({
+      ca: join(directory, 'ca'),
+      cert: join(directory, role),
+      key: join(directory, role + '.key'),
+    });
+    for (const path of Object.values(files)) chmodSync(path, 0o600);
+    return files;
   }
-  return parsePrivateTlsFiles({
-    ca: join(directory, 'ca'),
-    cert: join(directory, 'client'),
-    key: join(directory, 'client.key'),
-  });
+  issue('server');
+  return { files: issue('client'), reader: () => issue('reader') };
 }
 
 // Terminate mutually authenticated HTTP/2 only for this TestWorkflowEnvironment.
@@ -82,7 +86,7 @@ export async function withBudgetTls(target, save, run) {
   }
   let server;
   try {
-    const files = certificates(directory);
+    const { files, reader } = certificates(directory);
     const peers = [];
     server = createServer(
       {
@@ -122,7 +126,7 @@ export async function withBudgetTls(target, save, run) {
     const address = '127.0.0.1:' + server.address().port;
     const connection = Connection.lazy({ address, tls: temporalClientTls(files) });
     try {
-      const result = await run(connection, address);
+      const result = await run(connection, address, files, reader);
       assert(peers.length > 0);
       return result;
     } finally {

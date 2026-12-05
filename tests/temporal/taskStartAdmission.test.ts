@@ -18,7 +18,7 @@ import { revocationPreview } from '../../src/client/taskStartRevocation.js';
 import { requestStartRevocation } from '../../src/client/taskStartRevocationDelivery.js';
 import { inspect as inspectError, promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import type { Server } from 'node:net';
 import { EventEmitter, once } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -59,6 +59,7 @@ import type {
   ArtifactRef,
   LocalProjectRegistration,
   TaskDispatchEndpoint,
+  PrivateTlsFiles,
 } from '../../src/contracts/preparation.js';
 import type {
   TaskStartAdmission,
@@ -117,6 +118,7 @@ import {
 } from '../../src/client/localTask.js';
 import {
   fixedAssignment,
+  assignedInstance,
   preparedOwner,
   readPreparedHistory,
 } from '../../src/client/preparedTaskJournal.js';
@@ -3983,8 +3985,13 @@ describe('host preparation', () => {
     extraCards = 0,
     trial?: { address: string; namespace: string; taskQueue: string },
     endpoint?: LocalProjectRegistration['taskDispatch'],
+    readTls?: PrivateTlsFiles,
   ) {
     const f = await templatedStartFixture(template, true, false, { offline: true });
+    if (readTls) {
+      Object.assign(f.config.registration, { temporalReadTls: readTls });
+      Object.assign(f.ordinaryConfig.registration, { temporalReadTls: readTls });
+    }
     const adapter = await import('../../src/adapters/project/taskTemplates.js');
     vi.spyOn(adapter, 'templateStartPrincipalAuthority').mockReturnValue({ verify: f.verify });
     if (trial !== undefined) {
@@ -4075,9 +4082,15 @@ describe('host preparation', () => {
     };
   }
 
-  async function verifiedFixture(template: boolean, taskQueue = 'main', threadId?: string) {
-    const route = { address: '127.0.0.1:7233', namespace: 'default', taskQueue };
-    const t = await setup(template, 0, route);
+  async function verifiedInputs(
+    template: boolean,
+    route: { address: string; namespace: string; taskQueue: string },
+    threadId?: string,
+    readTls?: PrivateTlsFiles,
+    sendTls?: PrivateTlsFiles,
+  ) {
+    const { taskQueue } = route;
+    const t = await setup(template, 0, route, undefined, readTls);
     const { directory } = t.base;
     const { registration } = t.inspect().dispatch.route;
     const entries = [{ route, registration, threadId: threadId ?? t.f.threadId }];
@@ -4088,7 +4101,7 @@ describe('host preparation', () => {
       registrationsSha256: registrationsSha256(entries),
       configurationSha256: digest('settings'),
     };
-    const owner = { pid: 1, id: 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa' };
+    const owner = { pid: process.pid, id: randomUUID() };
     const observation =
       JSON.stringify({
         kind: 'worker-update-observation',
@@ -4102,13 +4115,14 @@ describe('host preparation', () => {
       }) + '\n';
     artifactFiles.privateDirectory(directory);
     writeFileSync(join(directory, 'dispatch-instance.json'), observation, { mode: 0o600 });
-    const temporalTls = {
+    const temporalTls = sendTls ?? {
       ca: join(directory, 'ca'),
       cert: join(directory, 'cert'),
       key: join(directory, 'key'),
     };
-    for (const [name, path] of Object.entries(temporalTls))
-      writeFileSync(path, name, { mode: 0o600 });
+    if (!sendTls)
+      for (const [name, path] of Object.entries(temporalTls))
+        writeFileSync(path, name, { mode: 0o600 });
     const state: DispatchInstanceState = {
       hostId: registration.hostId,
       policyOwner: 'owner',
@@ -4131,6 +4145,19 @@ describe('host preparation', () => {
         state.receiptSha256 = hash;
       },
     };
+    return { ...t, host, current, state, deadline, configuration, owner };
+  }
+
+  async function verifiedFixture(
+    template: boolean,
+    taskQueue = 'main',
+    threadId?: string,
+    readTls?: PrivateTlsFiles,
+  ) {
+    const route = { address: '127.0.0.1:7233', namespace: 'default', taskQueue };
+    const t = await verifiedInputs(template, route, threadId, readTls);
+    const { host, current, state, deadline, configuration } = t;
+    const { directory } = host;
     transport.lazy.mockImplementation((options: unknown) => ({ options, close: transport.close }));
     let count = 0;
     const progress = vi.spyOn(polling, 'observePollerProgress').mockImplementation(async () => {
@@ -5260,7 +5287,7 @@ describe('host preparation', () => {
     historical?: 'reserved' | 'sent' | 'recorded',
   ) {
     const test = await setup(template, 0, { address, namespace: 'default', taskQueue });
-    const { open, approve, base, preparation, f } = test;
+    const { open, approve, base, preparation } = test;
     const fingerprint = 'a'.repeat(64);
     async function enroll() {
       const { revoke } = open().registerPreparation();
@@ -5271,7 +5298,18 @@ describe('host preparation', () => {
       historical === undefined
         ? await enroll()
         : await writeHistoricalPreparation(test, taskQueue, fingerprint, historical);
-    const registration = template ? f.config.registration : f.ordinaryConfig.registration;
+    const { service, rights, projects } = await trialService(test, template);
+    function reopen(client: Client, actor = fingerprint) {
+      return service(client).preparedTrial({ ...base, preparation }, actor);
+    }
+    return { ...test, taskQueue, revoke, nonce, reopen, rights, projects };
+  }
+
+  async function trialService(t: Awaited<ReturnType<typeof setup>>, template: boolean) {
+    const { base } = t;
+    const taskQueue = t.f.config.taskQueue;
+    const registration = template ? t.f.config.registration : t.f.ordinaryConfig.registration;
+    const fingerprint = 'a'.repeat(64);
     const rights = vi.fn(() => [
       { fingerprint, projectId: 'neutral', start: true, terminate: false },
     ]);
@@ -5279,7 +5317,7 @@ describe('host preparation', () => {
     const projects: { registration: LocalProjectRegistration; authority: typeof base.source }[] = [
       { registration, authority: base.source },
     ];
-    function reopen(client: Client, actor = fingerprint) {
+    function service(client: Client) {
       const real = client instanceof sdk.Client;
       transport.lazy.mockImplementation((options: temporalClient.ConnectionOptions) =>
         real
@@ -5300,15 +5338,270 @@ describe('host preparation', () => {
         root: base.directory,
         projects,
         rights,
-      }).preparedTrial({ ...base, preparation }, actor);
+      });
     }
-    return { ...test, taskQueue, revoke, nonce, reopen, rights, projects };
+    return { service, fingerprint, rights, projects };
   }
 
-  function trialOptions(t: Awaited<ReturnType<typeof trialFixture>>) {
+  async function verifiedTrialFixture(template = false) {
+    const directory = realpathSync(mkdtempSync(join(os.tmpdir(), 'aw-read-tls-')));
+    roots.push(directory);
+    const readTls = {
+      ca: join(directory, 'ca'),
+      cert: join(directory, 'cert'),
+      key: join(directory, 'key'),
+    };
+    for (const [name, path] of Object.entries(readTls))
+      writeFileSync(path, name === 'ca' ? name : 'reader-' + name, { mode: 0o600 });
+    const taskQueue = trialQueue();
+    const t = await verifiedFixture(template, taskQueue, undefined, readTls);
+    const { revoke } = t.openVerified().registerVerifiedPreparation();
+    await t.approve();
+    const nonce = await t.reserve();
+    const { service, fingerprint, rights, projects } = await trialService(t, template);
+    const config = template ? t.f.config : t.f.ordinaryConfig;
+    function reopen(client: Client, actor = fingerprint, files = t.state.temporalTls) {
+      return service(client).verifiedTrial(
+        { ...t.base, preparation: t.preparation, currentInstance: t.current },
+        actor,
+        files,
+      );
+    }
+    return { ...t, taskQueue, revoke, nonce, reopen, config, rights, projects };
+  }
+
+  it.each([false, true])(
+    'sends one pinned TLS trial and reconciles after loss of operator authority (%s)',
+    async (template) => {
+      const t = await verifiedTrialFixture(template);
+      const { client, start, runId } = trialClient(t);
+      const sender = t.reopen(client);
+      const result = await sender.send(t.nonce, t.deadline());
+      const { assignment, reservation } = t.read().state;
+      expect(result.runId).toBe(runId);
+      expect(assignment).toMatchObject({
+        kind: 'prepared-task-assignment/2',
+        instance: reservation!.instance!.binding,
+      });
+      expect(assignment!.options.args[0]).toMatchObject({
+        instance: reservation!.instance!.binding,
+      });
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(transport.lazy).toHaveBeenCalledWith(trialOptions(t).connection);
+      await expect(sender.send(t.nonce, t.deadline())).rejects.toThrow(/unknown/);
+      t.state.operators = [];
+      t.open().accept(t.f.agree(t.revoke, 'withdraw'));
+      const reopened = t.reopen(client);
+      const rights = t.rights();
+      t.rights.mockReturnValue([]);
+      expect(await reopened.inspect(t.nonce)).toMatchObject({
+        runId,
+        revoked: true,
+        receipt: null,
+      });
+      expect(transport.lazy).toHaveBeenLastCalledWith({
+        ...trialOptions(t).connection,
+        tls: dispatchClient.temporalClientTls(t.state.entries[0]!.registration.temporalReadTls!),
+      });
+      await expect(reopened.record(t.nonce)).rejects.toThrow(/unknown/);
+      t.rights.mockReturnValue(rights);
+      const recorded = await reopened.record(t.nonce);
+      expect(recorded).toMatchObject({ runId, revoked: true });
+      expect(recorded.receipt).toEqual(expect.any(String));
+      expect(await reopened.inspect(t.nonce)).toEqual(recorded);
+      expect(start).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('rejects mismatched TLS trial credentials, rights and cross-version evidence before sending', async () => {
+    const t = await verifiedTrialFixture();
+    const { client, start } = trialClient(t);
+    const sender = t.reopen(client);
+    const reservation = t.read().state.reservation!;
+    const binding = reservation.instance!.binding;
+    expect(() => assignedInstance(3, reservation)).toThrow();
+    expect(() => assignedInstance(2, reservation)).toThrow();
+    const missing = { ...reservation };
+    delete missing.instance;
+    expect(() => assignedInstance(4, missing)).toThrow();
+    for (const patch of [
+      { address: '127.0.0.1:1' },
+      { hostId: 'foreign' },
+      { generation: -1 },
+      { generation: 1.5 },
+      { namespace: 'other' },
+      { taskQueue: 'other' },
+      { certSha256: 'wrong' },
+      { extra: 1 },
+    ]) {
+      expect(() =>
+        assignedInstance(4, {
+          ...reservation,
+          instance: { binding: { ...binding, ...patch }, progress: reservation.instance!.progress },
+        }),
+      ).toThrow();
+    }
+    const files = t.state.temporalTls;
+    const reader = t.state.entries[0]!.registration.temporalReadTls!;
+    for (const foreign of [{ ...files, ca: reader.cert }, reader]) {
+      await expect(
+        t.reopen(client, undefined, foreign).send(t.nonce, t.deadline()),
+      ).rejects.toThrow();
+    }
+    const original = readFileSync(files.cert);
+    t.authorize.mockImplementationOnce(() => {
+      writeFileSync(files.cert, 'foreign');
+      return t.f.input.startAdmission;
+    });
+    await expect(sender.send(t.nonce, t.deadline())).rejects.toThrow();
+    writeFileSync(files.cert, original);
+    t.rights.mockReturnValue([]);
+    await expect(sender.send(t.nonce, t.deadline())).rejects.toThrow(/not-authorized/);
+    expect(t.read().state.mayHaveSent).toBe(false);
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    'checks registration after authorization for both send and record (verified %s)',
+    async (verified) => {
+      const t = verified ? await verifiedTrialFixture() : await trialFixture(false);
+      const { client, start } = trialClient(t);
+      const sender = t.reopen(client);
+      const send = () => sender.send(t.nonce, new Date(Date.now() + 30000));
+      const state = () => readPreparedHistory(historyDirectory(t.base.directory)).state;
+      const rights = t.rights();
+      const path = t.a.registration.path;
+      function remove() {
+        renameSync(path, path + '.saved');
+        return rights;
+      }
+      t.rights.mockImplementationOnce(remove);
+      await expect(send()).rejects.toThrow();
+      expect(start).not.toHaveBeenCalled();
+      expect(state().mayHaveSent).toBe(false);
+      renameSync(path + '.saved', path);
+      t.rights.mockReturnValueOnce(rights).mockReturnValueOnce([]);
+      await expect(send()).rejects.toThrow();
+      expect(start).not.toHaveBeenCalled();
+      expect(state().mayHaveSent).toBe(false);
+      await send();
+      t.rights.mockReturnValueOnce(rights).mockImplementationOnce(remove);
+      await expect(sender.record(t.nonce)).rejects.toThrow(/unknown/);
+      expect(state().origin).toBeUndefined();
+      renameSync(path + '.saved', path);
+      const legacy = join(t.base.directory, digest(t.base.scope.target.workflowId) + '.sending');
+      t.rights.mockReturnValueOnce(rights).mockImplementationOnce(() => {
+        writeFileSync(legacy, 'conflicting send');
+        return rights;
+      });
+      await expect(sender.record(t.nonce)).rejects.toThrow(/unknown/);
+      expect(state().origin).toBeUndefined();
+      unlinkSync(legacy);
+      expect((await sender.record(t.nonce)).receipt).toEqual(expect.any(String));
+      expect(start).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([false, true])(
+    'checks policy and card after the last authority callback (verified %s)',
+    async (verified) => {
+      const t = verified ? await verifiedTrialFixture() : await trialFixture(false);
+      const { client, start } = trialClient(t);
+      const sender = t.reopen(client);
+      const rights = t.rights();
+      const path = join(t.f.workspace, t.a.card);
+      const original = readFileSync(path);
+      for (const change of [
+        () => t.write({ ...t.policy, newTasks: 'blocked' }),
+        () => writeFileSync(path, 'changed after preparation'),
+      ]) {
+        let armed = false;
+        if ('current' in t)
+          t.current.mockImplementation(() => {
+            if (armed) change();
+            return t.state;
+          });
+        t.rights.mockReturnValueOnce(rights).mockImplementationOnce(() => {
+          armed = true;
+          if (!('current' in t)) change();
+          return rights;
+        });
+        await expect(sender.send(t.nonce, new Date(Date.now() + 30000))).rejects.toThrow();
+        expect(start).not.toHaveBeenCalled();
+        expect(readPreparedHistory(historyDirectory(t.base.directory)).state.mayHaveSent).toBe(
+          false,
+        );
+        t.write(t.policy);
+        writeFileSync(path, original);
+      }
+    },
+  );
+
+  it('keeps the observation deadline through final preparation checks', async () => {
+    const t = await verifiedTrialFixture();
+    const { client, start } = trialClient(t);
+    const sender = t.reopen(client);
+    vi.useFakeTimers({ toFake: ['performance'] });
+    try {
+      onJournalRead(join(t.f.workspace, t.a.card), () => vi.advanceTimersByTime(31000));
+      await expect(sender.send(t.nonce, t.deadline())).rejects.toThrow();
+      expect(t.read().state.mayHaveSent).toBe(false);
+      expect(start).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('checks the pinned operator after sender authorization before the decision', async () => {
+    const t = await verifiedTrialFixture();
+    const { client, start } = trialClient(t);
+    const sender = t.reopen(client);
+    const rights = t.rights();
+    t.rights.mockImplementationOnce(() => {
+      t.state.operators = [];
+      return rights;
+    });
+    await expect(sender.send(t.nonce, t.deadline())).rejects.toThrow();
+    expect(t.read().state.mayHaveSent).toBe(false);
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('checks the registered reader after sender authorization before the decision', async () => {
+    const t = await verifiedTrialFixture();
+    const { client, start } = trialClient(t);
+    const sender = t.reopen(client);
+    const rights = t.rights();
+    t.rights.mockReturnValueOnce(rights).mockImplementationOnce(() => {
+      unlinkSync(t.state.entries[0]!.registration.temporalReadTls!.cert);
+      return rights;
+    });
+    await expect(sender.send(t.nonce, t.deadline())).rejects.toThrow();
+    expect(t.read().state.mayHaveSent).toBe(false);
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('rejects a change of read credentials during verified reconciliation', async () => {
+    const t = await verifiedTrialFixture();
+    const { client, history } = trialClient(t);
+    const sender = t.reopen(client);
+    await sender.send(t.nonce, t.deadline());
+    const cert = t.state.entries[0]!.registration.temporalReadTls!.cert;
+    const read = history.getMockImplementation()!;
+    history.mockImplementationOnce(async () => {
+      const result = await read();
+      writeFileSync(cert, 'changed');
+      return result;
+    });
+    await expect(sender.record(t.nonce)).rejects.toThrow(/unknown/);
+    expect(t.read().state.origin).toBeUndefined();
+  });
+
+  type TrialFixture = Awaited<ReturnType<typeof trialFixture | typeof verifiedTrialFixture>>;
+  function trialOptions(t: TrialFixture) {
     return {
       connection: {
         address: t.f.config.address,
+        ...('state' in t ? { tls: dispatchClient.temporalClientTls(t.state.temporalTls) } : {}),
         interceptors: [],
         channelArgs: { 'grpc.enable_retries': 0 },
       },
@@ -5345,7 +5638,7 @@ describe('host preparation', () => {
     expect(start).not.toHaveBeenCalled();
   });
 
-  function trialClient(t: Awaited<ReturnType<typeof trialFixture>>) {
+  function trialClient(t: TrialFixture) {
     const workflowId = t.base.scope.target.workflowId;
     const runId = 'original';
     const type = 'PreparedLocalTaskWorkflowV1';
@@ -5487,6 +5780,121 @@ describe('host preparation', () => {
     await expect(sender.record(t.nonce)).resolves.toMatchObject({ runId });
     expect(start).toHaveBeenCalledOnce();
   });
+
+  it.each([false, true])(
+    'reads and captures a revoked verified Run with the reader certificate (template %s)',
+    async (template) => {
+      const t = await verifiedTrialFixture(template);
+      const mock = trialClient(t);
+      const sender = t.reopen(mock.client);
+      await sender.send(t.nonce, t.deadline());
+      const receipt = (await sender.record(t.nonce)).receipt!;
+      const workspace = t.f.workspace;
+      const workflowId = t.base.scope.target.workflowId;
+      const key = [workspace, t.a.projectId, t.a.taskId, receipt] as const;
+      const route = parsePreparedTaskRegistration(t.config, workspace);
+      const files = route.registration.temporalReadTls!;
+      const expected = {
+        status: 'incomplete',
+        runId: mock.runId,
+        receipt,
+        revoked: true,
+        executionStatus: 'RUNNING',
+      };
+      const read = () => readPreparedLocalTask(workspace, t.config, workflowId, 'result', receipt);
+      const unknown = { status: 'unknown', reason: 'task-dispatch-origin-unknown', workflowId };
+      t.state.operators = [];
+      t.open().accept(t.f.agree(t.revoke, 'withdraw'));
+      transport.lazy.mockClear();
+      await expect(read()).resolves.toMatchObject(expected);
+      await expect(
+        readDispatchedLocalTask(workspace, t.config, workflowId, 'status', undefined, receipt),
+      ).resolves.toMatchObject(expected);
+      await expect(
+        selectPreparedTaskOrigin(workspace, route, workflowId, receipt),
+      ).resolves.toMatchObject({ runId: mock.runId, revoked: true });
+      const lines: string[] = [];
+      expect(
+        await runTemporalTaskChat(
+          [
+            'result',
+            '--workflow-id',
+            workflowId,
+            '--start-receipt',
+            receipt,
+            '--temporal-registration',
+            t.a.registration.path,
+          ],
+          workspace,
+          (line) => lines.push(line),
+          (line) => {
+            throw Error(line);
+          },
+        ),
+      ).toBe(1);
+      expect(JSON.parse(lines[0]!)).toMatchObject(expected);
+      await capturePreparedRun(...key);
+      const readerCert = readFileSync(files.cert);
+      expect(readerCert).not.toEqual(readFileSync(t.state.temporalTls.cert));
+      for (const [options] of transport.lazy.mock.calls) {
+        expect(options).toEqual({
+          address: route.address,
+          interceptors: [],
+          channelArgs: { 'grpc.enable_retries': 0 },
+          tls: {
+            serverRootCACertificate: readFileSync(files.ca),
+            clientCertPair: { crt: readerCert, key: readFileSync(files.key) },
+          },
+        });
+      }
+      const captureHead = readFileSync(historyDirectory(t.base.directory) + '.head');
+      const history = mock.history.getMockImplementation()!;
+      const registration = t.a.registration.path;
+      mock.history.mockImplementationOnce(async () => {
+        renameSync(registration, registration + '.saved');
+        return history();
+      });
+      await expect(capturePreparedRun(...key)).rejects.toThrow();
+      transport.lazy.mockClear();
+      await expect(capturePreparedRun(...key)).rejects.toThrow();
+      expect(transport.lazy).not.toHaveBeenCalled();
+      expect(readPreparedRetention(...key, Date.now())).toMatchObject({ status: 'started' });
+      renameSync(registration + '.saved', registration);
+      mock.history.mockImplementationOnce(async () => {
+        writeFileSync(files.cert, 'changed');
+        return history();
+      });
+      await expect(read()).resolves.toEqual(unknown);
+      mock.history.mockImplementationOnce(async () => {
+        writeFileSync(files.cert, readerCert);
+        return history();
+      });
+      await expect(capturePreparedRun(...key)).rejects.toThrow();
+      const [payload] = mock.first.input.payloads;
+      mock.first.input.payloads = [defaultPayloadConverter.toPayload({ foreign: true })];
+      await expect(read()).resolves.toEqual(unknown);
+      await expect(capturePreparedRun(...key)).rejects.toThrow();
+      mock.first.input.payloads = [payload!];
+      const root = readFileSync(files.ca);
+      transport.lazy.mockClear();
+      writeFileSync(files.ca, 'foreign');
+      await expect(read()).resolves.toEqual(unknown);
+      await expect(capturePreparedRun(...key)).rejects.toThrow();
+      writeFileSync(files.ca, root);
+      unlinkSync(files.key);
+      await expect(read()).resolves.toEqual(unknown);
+      await expect(capturePreparedRun(...key)).rejects.toThrow();
+      expect(transport.lazy).not.toHaveBeenCalled();
+      expect(readFileSync(historyDirectory(t.base.directory) + '.head')).toEqual(captureHead);
+      expect(readPreparedRetention(...key, Date.now())).toMatchObject({
+        status: 'started',
+        runId: mock.runId,
+        receipt,
+        retain: true,
+      });
+      expect(mock.start).toHaveBeenCalledOnce();
+    },
+  );
 
   async function primaryFixture() {
     const t = await trialFixture(false);
@@ -7443,6 +7851,255 @@ describe('host preparation', () => {
 
   // Explicit service profile. Ordinary unit runs must never start a server.
   if (process.env.AW_PREPARED_TRIAL_SDK === '1') {
+    it.each([false, true])(
+      'reconciles a lost verified TLS dispatch through the registered read channel (template %s)',
+      async (template) => {
+        const sdk = await actualSdk;
+        const { Worker } = await import('@temporalio/worker');
+        const { stopWorker } = await import('../../src/worker/readerHost.js');
+        const { withBudgetTls } = await import('./budgetTls.mjs');
+        const { initializeDispatchInstanceStore, dispatchInstanceStore } =
+          await import('../../src/worker/dispatchInstanceStore.js');
+        const env = await trialServer();
+        let boundary: Awaited<ReturnType<typeof lostReplyBoundary>> | undefined;
+        try {
+          const wire = await lostReplyBoundary(env.address);
+          boundary = wire;
+          const connect = (options: temporalClient.ConnectionOptions) =>
+            sdk.Connection.lazy(options);
+          transport.lazy.mockImplementation(connect);
+          const peers: Parameters<Parameters<typeof withBudgetTls>[1]>[1]['peers'] = [];
+          await withBudgetTls(
+            wire.address,
+            (_name, report) => {
+              peers.push(...report.peers);
+            },
+            async (connection, address, files, reader) => {
+              const taskQueue = trialQueue();
+              const route = { address, namespace: 'default', taskQueue };
+              const test = await verifiedInputs(template, route, undefined, reader(), files);
+              transport.lazy.mockImplementation(connect);
+              const { directory } = test.base;
+              let actor = test.state.policyOwner;
+              const paths = {
+                directory,
+                store: join(test.f.root, 'instance-store'),
+                witness: join(test.f.root, 'instance-witness'),
+                authority: test.current,
+                authenticatedActor: () => actor,
+              };
+              const genesis = initializeDispatchInstanceStore(paths);
+              const reopenStore = () => dispatchInstanceStore({ ...paths, genesis });
+              actor = test.host.authenticatedActor();
+              const store = reopenStore();
+              store.select(genesis);
+              const identity = polling.pollerIdentity(test.configuration, test.owner);
+              const options = {
+                connection: env.nativeConnection,
+                namespace: route.namespace,
+                identity,
+                activities: { unused: async () => null },
+              };
+              const workers: Awaited<ReturnType<typeof Worker.create>>[] = [];
+              const runs: Promise<void>[] = [];
+              const channel = sdk.Connection.lazy({
+                address,
+                tls: dispatchClient.temporalClientTls(files),
+                interceptors: [],
+                channelArgs: { 'grpc.enable_retries': 0 },
+              });
+              try {
+                for (const queues of [
+                  {
+                    taskQueue,
+                    workflowsPath: fileURLToPath(
+                      new URL('./preparedDispatchWorkflow.mjs', import.meta.url),
+                    ),
+                  },
+                  { taskQueue: taskQueue + '.control' },
+                ]) {
+                  const worker = await Worker.create({ ...options, ...queues });
+                  workers.push(worker);
+                  const run = worker.run();
+                  runs.push(run);
+                  void run.catch(() => undefined);
+                }
+                await vi.waitFor(
+                  async () => {
+                    await connection.withDeadline(Date.now() + 3000, () =>
+                      polling.observePollerTimes(
+                        connection.workflowService,
+                        test.configuration,
+                        test.owner,
+                      ),
+                    );
+                  },
+                  { timeout: 15000, interval: 300 },
+                );
+                const deadline = () => new Date(Date.now() + 115000);
+                const pin = await store.pin(deadline());
+                const enrolled = {
+                  ...test.base,
+                  preparation: test.preparation,
+                  currentInstance: store.current,
+                };
+                const admission = hostStartAdmission(enrolled);
+                const { revoke } = admission.registerVerifiedPreparation();
+                await test.approve();
+                const nonce = await admission.reserveVerified(deadline());
+                const { service, fingerprint, rights } = await trialService(test, template);
+                const sender = () =>
+                  service(
+                    new sdk.Client({
+                      connection: channel,
+                      identity: taskQueue,
+                      namespace: route.namespace,
+                    }),
+                  ).verifiedTrial(
+                    { ...enrolled, currentInstance: reopenStore().current },
+                    fingerprint,
+                    files,
+                  );
+                await expect(sender().send(nonce, deadline())).rejects.toThrow(/unknown/);
+                const decision = readPreparedHistory(historyDirectory(directory)).state;
+                expect(decision.mayHaveSent).toBe(true);
+                expect(decision.assignment?.instance?.receiptSha256).toBe(pin.receiptSha256);
+                expect(wire.discarded).toEqual(['0']);
+                test.state.operators = [];
+                expect(() => reopenStore().current()).toThrow();
+                const withdrawal = test.open().accept(test.f.agree(revoke, 'withdraw'));
+                expect(withdrawal).toMatchObject({ mayHaveSent: true, independentHold: true });
+                await expect(sender().send(nonce, deadline())).rejects.toThrow();
+                const originalRights = rights();
+                rights.mockReturnValue([]);
+                const found = await sender().inspect(nonce);
+                expect(found).toMatchObject({ revoked: true, receipt: null });
+                await expect(sender().record(nonce)).rejects.toThrow(/unknown/);
+                rights.mockReturnValue(originalRights);
+                const recorded = await sender().record(nonce);
+                expect(recorded.runId).toBe(found.runId);
+                expect(await sender().record(nonce)).toEqual(recorded);
+                expect(wire.starts).toHaveLength(1);
+                const { runId } = recorded;
+                const receipt = recorded.receipt!;
+                const t = { ...test, config: template ? test.f.config : test.f.ordinaryConfig };
+                const workflowId = t.base.scope.target.workflowId;
+                const readKey = [t.f.workspace, t.a.projectId, t.a.taskId, receipt] as const;
+                await capturePreparedRun(...readKey);
+                expect(readPreparedRetention(...readKey, Date.now())).toMatchObject({
+                  status: 'started',
+                  runId,
+                  receipt,
+                  retain: true,
+                });
+                for (const read of [readPreparedLocalTask, readDispatchedLocalTask]) {
+                  expect(await read(t.f.workspace, t.config, workflowId, 'status')).toMatchObject({
+                    status: 'incomplete',
+                    runId,
+                    receipt,
+                    revoked: true,
+                    executionStatus: 'RUNNING',
+                  });
+                }
+                await env.client.workflow
+                  .getHandle(workflowId, runId)
+                  .terminate('isolated verified read');
+                await capturePreparedRun(...readKey);
+                expect(readPreparedRetention(...readKey, Date.now())).toMatchObject({
+                  status: 'ended',
+                  runId,
+                  receipt,
+                  retain: true,
+                });
+                expect(
+                  await readPreparedLocalTask(
+                    t.f.workspace,
+                    t.config,
+                    workflowId,
+                    'result',
+                    receipt,
+                  ),
+                ).toMatchObject({
+                  status: 'incomplete',
+                  runId,
+                  receipt,
+                  revoked: true,
+                  executionStatus: 'TERMINATED',
+                });
+
+                const cli = await promisify(execFile)(
+                  process.execPath,
+                  [
+                    fileURLToPath(new URL('../../cli/entry.mjs', import.meta.url)),
+                    'task-chat',
+                    'result',
+                    '--workflow-id',
+                    workflowId,
+                    '--temporal-registration',
+                    t.a.registration.path,
+                    '--start-receipt',
+                    receipt,
+                  ],
+                  {
+                    cwd: t.f.workspace,
+                    timeout: 15000,
+                    env: { ...process.env, CODEX_HOME: t.f.root, CODEX_THREAD_ID: t.f.threadId },
+                  },
+                ).then(
+                  ({ stdout }) => ({ code: 0, stdout }),
+                  ({ code, stdout }: { code: number; stdout: string }) => ({ code, stdout }),
+                );
+                expect(cli.code, cli.stdout).toBe(1);
+                expect(JSON.parse(cli.stdout)).toMatchObject({
+                  status: 'incomplete',
+                  runId,
+                  receipt,
+                  revoked: true,
+                  executionStatus: 'TERMINATED',
+                });
+                console.info(
+                  JSON.stringify({
+                    verifiedDispatch: {
+                      template,
+                      cliExit: cli.code,
+                      runId,
+                      receipt,
+                      starts: wire.starts.length,
+                      discarded: wire.discarded,
+                      withdrawal: withdrawal.independentHold,
+                      pin: pin.receiptSha256,
+                      reserved: decision.reservation!.instance!.progress,
+                      sent: decision.dispatchProgress,
+                    },
+                  }),
+                );
+              } finally {
+                const stops = await Promise.allSettled(
+                  runs.map((run, index) => stopWorker(workers[index]!, run)),
+                );
+                const results = await Promise.allSettled(runs);
+                await channel.close();
+                expect(stops.every((result) => result.status === 'fulfilled')).toBe(true);
+                expect(results.every((result) => result.status === 'fulfilled')).toBe(true);
+                expect(workers.every((worker) => worker.getState() === 'STOPPED')).toBe(true);
+                console.info(JSON.stringify({ stopped: workers.length }));
+              }
+            },
+          );
+          expect(peers.every((peer) => peer.authorized && peer.protocol === 'h2')).toBe(true);
+          expect(new Set(peers.map((peer) => peer.client)).size).toBe(2);
+          console.info(JSON.stringify({ verifiedTlsPeers: peers.length }));
+        } finally {
+          try {
+            await boundary?.close();
+          } finally {
+            await env.teardown();
+          }
+        }
+      },
+      450000,
+    );
+
     it('captures primary events through real termination and reopens offline', async () => {
       const sdk = await actualSdk;
       const env = await trialServer();

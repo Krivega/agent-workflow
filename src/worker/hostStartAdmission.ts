@@ -17,7 +17,10 @@ import {
   revocationPreview,
   type StartScope,
 } from '../client/taskStartRevocation.js';
-import type { ArtifactRef } from '../contracts/preparation.js';
+import type { ArtifactRef, PrivateTlsFiles } from '../contracts/preparation.js';
+import { parsePrivateTlsFiles } from '../adapters/project/taskDispatchTransport.js';
+import { activePreparedRoute } from '../client/preparedTaskOrigin.js';
+import { preparedReadOptions, withPreparedReader } from '../client/preparedRunEvidence.js';
 import { answerRevocation, type RevocationPipes } from '../client/taskStartRevocationDelivery.js';
 import { exactFields, identifier, object, requireContract, text } from '../contracts/project.js';
 import { controlRef } from '../policy/readerControl.js';
@@ -36,6 +39,8 @@ import {
   withTaskAssignmentLock,
 } from '../adapters/project/taskBackend.js';
 import {
+  assignedInstance,
+  fixedAssignment,
   evidenceVersion,
   verifiedEvidenceVersion,
   hasPreparedOwner,
@@ -336,15 +341,13 @@ export function hostStartAdmission(settings: {
     excludeLegacy(policy.policy.home, root, binding);
     return { version: retainedVersion, policy, origin: checked.origin };
   }
-  function inspect(previous?: Evidence, purpose: 'start' | 'retained' = 'start') {
+  function inspect(
+    previous?: Evidence,
+    purpose: 'start' | 'retained' = 'start',
+    input = { value: preparation?.readInput() },
+  ) {
     if (preparation === undefined) return;
-    const checked = inspectHostPreparation(
-      source,
-      transcript,
-      binding,
-      preparation.readInput(),
-      purpose,
-    );
+    const checked = inspectHostPreparation(source, transcript, binding, input.value, purpose);
     requireContract(same(checked.scope.summary, binding.summary), conflict);
     if (previous !== undefined) {
       checkTaskPolicyExtension(previous.policy, checked.policy);
@@ -390,49 +393,65 @@ export function hostStartAdmission(settings: {
     const observed = current(state);
     const snapshot = { ...observed.snapshot };
     const admission = controlRef(authorize(structuredClone(binding), observed));
-    const consent = preparation?.consent();
-    const checked = inspect(state.preparation);
-    let dispatch: NonNullable<State['reservation']>['dispatch'];
-    if (checked !== undefined) {
+    // Resolve the trusted sender and instance before the final policy, card,
+    // consent and transcript checks. Only a first reservation needs a
+    // preliminary inspection to find the route for the instance check.
+    return function finish() {
+      const consent = preparation?.consent();
+      const input = { value: preparation?.readInput() };
+      let selectedRoute: NonNullable<PreparedReservation['dispatch']>['route'] | undefined;
+      let instance: PreparedReservation['instance'];
+      if (verify) {
+        const selected =
+          state.reservation === null
+            ? inspect(state.preparation, 'start', input)!.dispatch
+            : state.reservation.dispatch!;
+        selectedRoute = selected.route;
+        const { registration, ...route } = selectedRoute;
+        const { configuration, progress, ...pinned } = verify(root, {
+          registration,
+          route,
+          threadId: binding.threadId,
+        });
+        const { configurationSha256, registrationsSha256 } = configuration;
+        const fixed = Object.freeze({
+          ...pinned,
+          ...route,
+          configurationSha256,
+          registrationsSha256,
+        });
+        requireContract(
+          state.reservation === null || same(state.reservation.instance?.binding, fixed),
+          conflict,
+        );
+        instance = { binding: fixed, progress };
+      }
+      // Authority providers hold their answers stable through the decision.
+      // Re-read the files under the lock after the last authority callback.
+      const checked = inspect(state.preparation, 'start', input);
+      if (selectedRoute) requireContract(same(selectedRoute, checked!.dispatch.route), conflict);
+      let dispatch: NonNullable<State['reservation']>['dispatch'];
+      if (checked !== undefined) {
+        requireContract(
+          consent !== undefined && same(admission, checked.dispatch.input.startAdmission),
+          conflict,
+        );
+        dispatch = { ...checked.dispatch, consent: checked.verify(consent, state.prefix) };
+        requireContract(
+          state.reservation === null || same(state.reservation.dispatch, dispatch),
+          conflict,
+        );
+        state.preparation = evidence(checked, version);
+      }
       requireContract(
-        consent !== undefined && same(admission, checked.dispatch.input.startAdmission),
+        state.reservation === null || same(state.reservation.admission, admission),
         conflict,
       );
-      dispatch = { ...checked.dispatch, consent: checked.verify(consent, state.prefix) };
-      requireContract(
-        state.reservation === null || same(state.reservation.dispatch, dispatch),
-        conflict,
-      );
-      state.preparation = evidence(checked, version);
-    }
-    requireContract(same(current(state).snapshot, snapshot), unknown);
-    requireContract(
-      state.reservation === null || same(state.reservation.admission, admission),
-      conflict,
-    );
-    if (checked !== undefined) checkRetainedReport(directory, entry);
-    let instance: PreparedReservation['instance'];
-    if (verify) {
-      const { registration, ...route } = dispatch!.route;
-      const { configuration, progress, ...pinned } = verify(root, {
-        registration,
-        route,
-        threadId: binding.threadId,
-      });
-      const { configurationSha256, registrationsSha256 } = configuration;
-      const fixed = Object.freeze({
-        ...pinned,
-        ...route,
-        configurationSha256,
-        registrationsSha256,
-      });
-      requireContract(
-        state.reservation === null || same(state.reservation.instance?.binding, fixed),
-        conflict,
-      );
-      instance = { binding: fixed, progress };
-    }
-    return { admission, dispatch, preview: checked?.preview, instance };
+      if (checked !== undefined) checkRetainedReport(directory, entry);
+      requireContract(same(current(state).snapshot, snapshot), unknown);
+      requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');
+      return { admission, dispatch, preview: checked?.preview, instance };
+    };
   }
   // Both the historical callback and the isolated SDK sender must win this
   // same decision. No recovery path can obtain the right to send it again.
@@ -444,9 +463,14 @@ export function hostStartAdmission(settings: {
     return deciding(() => {
       const entry = load();
       const { names, state } = entry;
-      const checked = check(entry, verify);
+      const finish = check(entry, verify);
       requireContract(state.reservation?.startNonce === startNonce, conflict);
       const assignment = assign(state.reservation, names.at(-1)!);
+      const checked = finish();
+      if (assignment?.instance) {
+        preparedReadOptions({ route: checked.dispatch!.route, instance: assignment.instance });
+      }
+      verify?.timely();
       append(names, {
         ...state,
         mayHaveSent: true,
@@ -457,8 +481,9 @@ export function hostStartAdmission(settings: {
     });
   }
 
-  function trial(sender: TrialSender) {
-    function read(startNonce: string) {
+  function sdkTrial(sender: TrialSender, files?: PrivateTlsFiles) {
+    const trialVersion = files ? verifiedEvidenceVersion : evidenceVersion;
+    function read(startNonce: string, record: boolean) {
       const entry = load();
       const { state, decision, names, recorded } = entry;
       requireContract(
@@ -466,40 +491,63 @@ export function hostStartAdmission(settings: {
           state.mayHaveSent &&
           decision !== undefined &&
           state.reservation?.startNonce === startNonce &&
-          state.preparation?.version === evidenceVersion,
+          state.preparation?.version === trialVersion,
         unknown,
       );
       const { policy, scope } = state.preparation.policy;
-      excludeLegacy(policy.home, root, binding);
-      trustedTaskBackendRegistration(policy, binding.workspace, scope.binding);
       const reserved = names[names.indexOf(decision) - 1]!;
-      const assignment = preparedAssignment(sender, root, binding, state.reservation, reserved);
+      const instance = assignedInstance(trialVersion, state.reservation);
+      let options: ReturnType<typeof preparedReadOptions> | undefined;
+      let assignment: PreparedAssignment;
+      if (instance) {
+        const authorized = record && sender.authorize(binding.target);
+        const route = activePreparedRoute(binding.workspace, state.preparation, state.reservation);
+        const { registration, ...address } = route;
+        requireContract(same(address, sender.route), conflict);
+        if (record) requireContract(same(authorized, registration), conflict);
+        options = preparedReadOptions({ route, instance });
+        assignment = fixedAssignment(
+          { directory: root, identity: route.taskQueue, fingerprint: sender.fingerprint },
+          binding,
+          state.reservation,
+          reserved,
+        );
+      } else {
+        assignment = preparedAssignment(sender, root, binding, state.reservation, reserved);
+        trustedTaskBackendRegistration(policy, binding.workspace, scope.binding);
+      }
+      excludeLegacy(policy.home, root, binding);
       requireContract(
         same(assignment, state.assignment) &&
           (state.origin === undefined || state.origin.decision === decision),
         conflict,
       );
-      return { assignment, decision, recorded, origin: state.origin, names, state };
+      return { assignment, decision, recorded, origin: state.origin, names, state, options };
     }
     async function verify(
-      open: () => TrialSender['client'],
+      open: (assignment: PreparedAssignment) => TrialSender['client'],
       startNonce: string,
       candidate: string | undefined,
       record: boolean,
     ) {
       try {
-        const before = read(startNonce);
-        const runId = await verifyPreparedRun(
-          open(),
-          before.assignment,
-          candidate ?? before.origin?.runId,
-          before.origin !== undefined,
-        );
+        const before = read(startNonce, record);
+        const inspect = (client: TrialSender['client']) =>
+          verifyPreparedRun(
+            client,
+            before.assignment,
+            candidate ?? before.origin?.runId,
+            before.origin !== undefined,
+          );
+        const runId = before.options
+          ? await withPreparedReader(before.assignment, before.options, inspect)
+          : await inspect(open(before.assignment));
         const finish = () => {
-          const current = read(startNonce);
+          const current = read(startNonce, record);
           const origin = { decision: before.decision, runId };
           requireContract(
             current.decision === before.decision &&
+              same(current.options, before.options) &&
               (current.origin === undefined || same(current.origin, origin)),
             conflict,
           );
@@ -514,19 +562,31 @@ export function hostStartAdmission(settings: {
       }
     }
     return {
-      send: (startNonce: string) =>
-        withTrialClient(sender, async (open) => {
-          const { assignment } = decide(startNonce, (reservation, head) => {
-            const fixed = preparedAssignment(sender, root, binding, reservation, head);
-            sender.checkQueues();
-            // Validate the dedicated transport before the durable decision.
-            // A losing caller never even allocates a channel.
-            open();
-            return fixed;
-          });
+      send: (startNonce: string, observeInstance?: () => Promise<Verify>) =>
+        withTrialClient(sender, files, async (open) => {
+          const checked = observeInstance && (await observeInstance());
+          const { assignment } = decide(
+            startNonce,
+            (reservation, head) => {
+              assignedInstance(trialVersion, reservation);
+              const fixed = preparedAssignment(sender, root, binding, reservation, head);
+              sender.checkQueues();
+              // Validate the dedicated transport before the durable decision.
+              // A losing caller never even allocates a channel.
+              open(fixed);
+              // The service may lose its grant while preparing the SDK client.
+              requireContract(
+                same(sender.authorize(binding.target), reservation.dispatch!.route.registration),
+                conflict,
+              );
+              sender.checkQueues();
+              return fixed;
+            },
+            checked,
+          );
           try {
             const handle = await submitDispatch(
-              open(),
+              open(assignment),
               assignment.workflowType,
               assignment.options,
             );
@@ -536,9 +596,9 @@ export function hostStartAdmission(settings: {
           }
         }),
       inspect: (startNonce: string, candidate?: string) =>
-        withTrialClient(sender, (open) => verify(open, startNonce, candidate, false)),
+        withTrialClient(sender, files, (open) => verify(open, startNonce, candidate, false)),
       record: (startNonce: string, candidate?: string) =>
-        withTrialClient(sender, (open) => verify(open, startNonce, candidate, true)),
+        withTrialClient(sender, files, (open) => verify(open, startNonce, candidate, true)),
     };
   }
 
@@ -593,8 +653,10 @@ export function hostStartAdmission(settings: {
       const entry = load();
       const { names, state } = entry;
       const previous = state.preparation;
-      const { admission, dispatch, preview, instance } = check(entry, verify);
+      const finish = check(entry, verify);
+      const { admission, dispatch, preview, instance } = finish();
       if (state.reservation !== null) {
+        verify?.timely();
         if (!same(previous, state.preparation)) append(names, state);
         else {
           const current = checkedHead(names);
@@ -604,6 +666,7 @@ export function hostStartAdmission(settings: {
       }
       if (preview !== undefined) state.report = retainStartMessages(directory, preview);
       const startNonce = randomBytes(32).toString('hex');
+      verify?.timely();
       append(names, {
         ...state,
         reservation: { startNonce, admission, dispatch, ...(instance && { instance }) },
@@ -620,7 +683,17 @@ export function hostStartAdmission(settings: {
     return undefined;
   }
   const admission = {
-    trial,
+    trial: (sender: TrialSender) => {
+      const trial = sdkTrial(sender);
+      return { ...trial, send: (nonce: string) => trial.send(nonce) };
+    },
+    verifiedTrial: (sender: TrialSender, files: PrivateTlsFiles) => {
+      const trial = sdkTrial(sender, parsePrivateTlsFiles(files));
+      return {
+        ...trial,
+        send: (nonce: string, deadline: Date) => trial.send(nonce, () => observe(deadline)),
+      };
+    },
     registerPreparation() {
       requireContract(currentInstance === undefined, conflict);
       return register();
@@ -643,7 +716,7 @@ export function hostStartAdmission(settings: {
       send: (
         nonce: string,
         admission: ArtifactRef,
-        dispatch?: ReturnType<typeof check>['dispatch'],
+        dispatch?: PreparedReservation['dispatch'],
       ) => T,
     ) {
       const { admission, dispatch } = decide(startNonce, callbackOnly);
