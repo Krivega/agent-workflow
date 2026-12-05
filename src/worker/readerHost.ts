@@ -264,7 +264,7 @@ export async function createReaderHost(
                   namespace,
                   budget(_input, previous) {
                     return captureTaskBudget(
-                      budget.directory,
+                      budget,
                       artifactStore(project.registration.artifactRoot),
                       previous,
                     );

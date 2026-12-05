@@ -1,8 +1,30 @@
-import { lstatSync, mkdirSync, rmdirSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fsyncSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+} from 'node:fs';
 import { join } from 'node:path';
-import { digest, privateDirectory, publishFile, readPrivateFile } from '../artifacts/files.js';
+import { isDeepStrictEqual as same } from 'node:util';
+import {
+  digest,
+  privateDirectory,
+  publishFile,
+  readPrivateFile,
+  syncDirectory,
+} from '../artifacts/files.js';
 import { requireContract } from '../../contracts/project.js';
 
+import {
+  creditName,
+  ledgerImage,
+  verifyExtensions,
+  type TaskBudgetRecord,
+} from './budgetLedger.js';
+import { withBudgetLock } from './budgetLock.js';
 import { budgetExtensions } from './budgetExtension.js';
 
 export function readerLimitBytes(limit: number) {
@@ -16,12 +38,21 @@ export function readerBudget(directory: string, limit: number) {
 export function openReaderBudget(directory: string, limit: number) {
   requireContract(Number.isSafeInteger(limit) && limit >= 0, 'reader-model-budget-invalid');
   const root = privateDirectory(directory);
-  const stat = lstatSync(root);
+  const stat = lstatSync(root, { bigint: true });
+  function checkRoot() {
+    const current = lstatSync(root, { bigint: true });
+    requireContract(
+      current.dev === stat.dev &&
+        current.ino === stat.ino &&
+        current.birthtimeNs === stat.birthtimeNs,
+      'task-budget-host-changed',
+    );
+  }
   const bytes = readerLimitBytes(limit);
   const extension = budgetExtensions(root).at(-1);
   if (extension === undefined) {
     try {
-      publishFile(join(root, 'limit'), bytes);
+      if (!existsSync(join(root, 'limit'))) publishFile(join(root, 'limit'), bytes);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
@@ -32,50 +63,84 @@ export function openReaderBudget(directory: string, limit: number) {
   } else {
     requireContract(extension.limit === limit, 'reader-model-budget-conflict');
   }
+
+  const identity = { dev: String(Number(stat.dev)), ino: String(Number(stat.ino)) };
+  const effective = extension?.bytes ?? bytes;
+  const limitRef = { sha256: digest(effective), bytes: effective.length };
+  // Opening also serves STOP. Remember visible immutable files without requiring an idle ledger.
+  const seen = new Map<number, string>();
+  let unreadable: { error: unknown } | undefined;
+  try {
+    for (const name of readdirSync(root).filter((name) => creditName.test(name))) {
+      seen.set(Number.parseInt(name, 10), digest(readPrivateFile(join(root, name))));
+    }
+  } catch (error) {
+    // Do not silently start with a shorter prefix if an opening read failed.
+    unreadable = { error };
+  }
+  function observe(record: TaskBudgetRecord) {
+    if (unreadable) throw unreadable.error;
+    checkRoot();
+    requireContract(
+      same(record.binding, identity) && same(record.limitRef, limitRef),
+      'task-budget-host-changed',
+    );
+    for (const [index, hash] of seen)
+      requireContract(record.credits[index]?.ref.sha256 === hash, 'task-budget-rewound');
+    for (const credit of record.credits) seen.set(credit.index, credit.ref.sha256);
+  }
   const consume = (key: string, hash: string) => {
     requireContract(
       /^[a-f0-9]{64}$/u.test(key) && /^[a-f0-9]{64}$/u.test(hash),
       'reader-model-credit-invalid',
     );
-    const lock = join(root, 'lock');
-    mkdirSync(lock, { mode: 0o700 });
-    try {
-      const current = budgetExtensions(root).at(-1);
-      requireContract(
-        current ? extension?.bytes.equals(current.bytes) : extension === undefined,
-        'task-budget-extension-changed',
-      );
-      for (let index = 0; index < limit; index++) {
-        const path = join(root, `${index}.credit`);
-        const credit = Buffer.from(JSON.stringify({ key, hash }));
-        try {
-          publishFile(path, credit);
-          return;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        }
-        const previous = JSON.parse(readPrivateFile(path).toString('utf8')) as {
-          key: string;
-          hash: string;
-        };
-        if (previous.key === key) {
-          requireContract(previous.hash === hash, 'reader-model-credit-conflict');
-          return;
-        }
+    checkRoot();
+    withBudgetLock(root, (check) => {
+      function inspect(temporary?: string) {
+        const image = ledgerImage(root, null, 'locked', { extension: extension?.bytes, temporary });
+        verifyExtensions(image);
+        observe(image.record);
+        check();
+        return image.record.credits;
       }
-      throw new Error('reader-model-budget-exhausted');
-    } finally {
-      rmdirSync(lock);
-    }
+      const credits = inspect();
+      const previous = credits.find((credit) => credit.key === key);
+      if (previous) {
+        requireContract(previous.hash === hash, 'reader-model-credit-conflict');
+        // The first publication may have failed after link and before the directory was synced.
+        // Restoring the same bytes may also have replaced the file itself.
+        const fd = openSync(
+          join(root, previous.index + '.credit'),
+          constants.O_RDONLY | constants.O_NOFOLLOW,
+        );
+        try {
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+        syncDirectory(root);
+      } else {
+        const index = credits.length;
+        requireContract(index < limit, 'reader-model-budget-exhausted');
+        const credit = Buffer.from(JSON.stringify({ key, hash }));
+        publishFile(join(root, index + '.credit'), credit, 0o600, {
+          checkRoot,
+          beforeLink(temporary) {
+            requireContract(inspect(temporary).length === index, 'task-budget-inventory-changed');
+          },
+          // A failed link can still have published the name. Forget only confirmed absence.
+          linking() {
+            check();
+            seen.set(index, digest(credit));
+          },
+          absent() {
+            check();
+            seen.delete(index);
+          },
+        });
+      }
+      inspect();
+    });
   };
-  const effective = extension?.bytes ?? bytes;
-  return {
-    consume,
-    binding: {
-      directory: root,
-      identity: { dev: String(stat.dev), ino: String(stat.ino) },
-      limit,
-      limitRef: { sha256: digest(effective), bytes: effective.length },
-    },
-  };
+  return { consume, binding: { directory: root, identity, limit, limitRef, observe } };
 }

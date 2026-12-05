@@ -515,6 +515,11 @@ describe('shared reader host', () => {
     const firstBudget = await first.runUntil(async () => {
       readerBudget(join(root, 'turn-credits'), 2)('a'.repeat(64), 'b'.repeat(64));
       const budget = await controls().captureTaskExecutionBudget(input, null);
+      const credit = join(root, 'turn-credits', '0.credit'),
+        bytes = readFileSync(credit);
+      unlinkSync(credit);
+      await expect(controls().prepareTaskExecution(input)).rejects.toThrow('task-budget-rewound');
+      writeFileSync(credit, bytes);
       gate.install();
       return budget;
     });

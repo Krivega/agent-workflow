@@ -8,6 +8,7 @@ import {
   readdirSync,
   lstatSync,
 } from 'node:fs';
+import * as fs from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { controlFixture } from './controlFixture.js';
@@ -24,6 +25,7 @@ import {
 } from '../../src/worker/taskBudget.js';
 import * as files from '../../src/adapters/artifacts/files.js';
 
+vi.mock('node:fs', async (original) => ({ ...(await original<typeof fs>()) }));
 afterEach(() => vi.restoreAllMocks());
 function fixture() {
   const f = controlFixture(),
@@ -406,7 +408,8 @@ describe('running host budget', () => {
         last.previous.limitRef = { sha256: files.digest(bytes), bytes: bytes.length };
       } else last.previous.credits[0]![mode] = files.digest('wrong');
       writeFileSync(next, JSON.stringify(last));
-      const binding = openReaderBudget(f.directory, 6).binding;
+      const { binding, consume } = openReaderBudget(f.directory, 6);
+      expect(() => consume(...f.one)).toThrow('task-budget-extension-prefix');
       expect(() => inspectTaskBudgetForRun(binding, 'run')).toThrow('task-budget-extension-prefix');
     },
   );
@@ -578,4 +581,239 @@ describe('explicit dedicated host budget extension', () => {
     writeFileSync(join(other, 'extension.json'), readFileSync(join(f.directory, 'extension.json')));
     expect(() => readerBudget(other, 4)).toThrow('task-budget-extension-mismatch');
   });
+});
+
+describe('live debit continuity', () => {
+  it.each(['open', 'prepare', 'capture', 'repeat'])(
+    'retains another writer’s prefix at %s',
+    (mode) => {
+      const f = fixture(),
+        next = [files.digest('next'), files.digest('request')] as const;
+      readerBudget(f.directory, 3)(...next);
+      const debit = mode === 'open' ? readerBudget(f.directory, 3) : f.charge;
+      if (mode === 'prepare') inspectTaskBudgetForRun(f.binding, 'run');
+      if (mode === 'capture') captureTaskBudget(f.binding, f.store, null);
+      if (mode === 'repeat') debit(...f.one);
+      const path = join(f.directory, '1.credit'),
+        bytes = readFileSync(path);
+      unlinkSync(path);
+      expect(() => debit(...f.one)).toThrow('task-budget-rewound');
+      expect(() => debit(...next)).toThrow('task-budget-rewound');
+      writeFileSync(path, bytes);
+      debit(...next);
+      expect(f.capture().used).toBe(2);
+    },
+  );
+  it.each(['key', 'hash', 'bytes', 'hole', 'limit', 'directory'])(
+    'refuses changed %s on debit',
+    (mode) => {
+      const f = fixture(),
+        path = join(f.directory, '0.credit');
+      if (mode === 'directory') {
+        renameSync(f.directory, f.directory + '-old');
+        mkdirSync(f.directory);
+        writeFileSync(
+          join(f.directory, 'limit'),
+          readFileSync(join(f.directory + '-old', 'limit')),
+        );
+      } else if (mode === 'limit')
+        writeFileSync(join(f.directory, 'limit'), '{"schemaVersion":1,"limit":4}');
+      else if (mode === 'hole') renameSync(path, join(f.directory, '1.credit'));
+      else if (mode === 'bytes') writeFileSync(path, readFileSync(path, 'utf8') + ' ');
+      else
+        writeFileSync(
+          path,
+          JSON.stringify({ key: f.one[0], hash: f.one[1], [mode]: files.digest('changed') }),
+        );
+      const before = snapshot(f.directory);
+      expect(() => f.charge(files.digest('new'), files.digest('request'))).toThrow();
+      expect(snapshot(f.directory)).toEqual(before);
+      if (mode === 'directory') {
+        renameSync(f.directory, f.directory + '-new');
+        renameSync(f.directory + '-old', f.directory);
+        f.charge(...f.one);
+      }
+    },
+  );
+  it('keeps a replacement lock and refuses publication', () => {
+    const f = fixture(),
+      lock = join(f.directory, 'lock'),
+      publish = files.publishFile;
+    vi.spyOn(files, 'publishFile').mockImplementationOnce((...args) => {
+      rmdirSync(lock);
+      mkdirSync(lock);
+      publish(...args);
+    });
+    expect(() => f.charge(files.digest('new'), files.digest('request'))).toThrow(
+      'task-budget-lock-changed',
+    );
+    expect(readdirSync(f.directory).sort()).toEqual(['0.credit', 'limit', 'lock']);
+    const reopen = readerBudget(f.directory, 3);
+    expect(() => reopen(...f.one)).toThrow('EEXIST');
+  });
+});
+
+describe('debit publication boundaries', () => {
+  it('allows opening for STOP after an unreadable credit but never assumes a shorter prefix', () => {
+    const f = fixture(),
+      path = join(f.directory, '1.credit');
+    mkdirSync(path);
+    const reopen = readerBudget(f.directory, 3);
+    rmdirSync(path);
+    expect(() => reopen(...f.one)).toThrow('unsafe-private-file');
+    expect(f.capture()).toEqual(f.before);
+  });
+  it('rejects a false duplicate even when the first credit matches', () => {
+    const f = fixture();
+    writeFileSync(join(f.directory, '1.credit'), readFileSync(join(f.directory, '0.credit')));
+    expect(() => f.charge(...f.one)).toThrow('task-budget-prefix-unknown');
+  });
+  it('rejects prefix loss while staging a new debit', () => {
+    const f = fixture(),
+      sync = fs.fsyncSync;
+    vi.spyOn(fs, 'fsyncSync').mockImplementationOnce((fd) => {
+      sync(fd);
+      unlinkSync(join(f.directory, '0.credit'));
+    });
+    expect(() => f.charge(files.digest('next'), files.digest('request'))).toThrow(
+      'task-budget-rewound',
+    );
+    expect(readdirSync(f.directory)).toEqual(['limit']);
+  });
+  it('accepts an identical limit published concurrently', () => {
+    const f = controlFixture(),
+      directory = join(f.root, 'credits'),
+      publish = files.publishFile;
+    vi.spyOn(files, 'publishFile').mockImplementationOnce((path, bytes) => {
+      publish(path, bytes);
+      publish(path, bytes);
+    });
+    readerBudget(directory, 1)(files.digest('key'), files.digest('hash'));
+    expect(captureTaskBudget(directory, f.store, null).used).toBe(1);
+  });
+  it('can retry a failure before link without recording a phantom debit', () => {
+    const f = fixture();
+    vi.spyOn(fs, 'linkSync').mockImplementationOnce(() => {
+      throw Error('before-link');
+    });
+    const debit = () => f.charge(files.digest('next'), files.digest('request'));
+    expect(debit).toThrow('before-link');
+    expect(f.capture()).toEqual(f.before);
+    debit();
+    expect(f.capture().used).toBe(2);
+  });
+  it('remembers link before sync, requires the original bytes and retries directory sync', () => {
+    const f = fixture(),
+      syncFile = fs.fsyncSync;
+    vi.spyOn(fs, 'fsyncSync')
+      .mockImplementationOnce(syncFile)
+      .mockImplementationOnce(() => {
+        throw Error('before-sync');
+      });
+    const debit = () => f.charge(files.digest('next'), files.digest('request'));
+    expect(debit).toThrow('before-sync');
+    const path = join(f.directory, '1.credit'),
+      bytes = readFileSync(path);
+    unlinkSync(path);
+    expect(debit).toThrow('task-budget-rewound');
+    writeFileSync(path, bytes);
+    const sync = vi.spyOn(files, 'syncDirectory').mockImplementationOnce(() => {
+      throw Error('sync-failed');
+    });
+    expect(debit).toThrow('sync-failed');
+    debit();
+    expect(sync).toHaveBeenCalledTimes(2);
+    expect(f.capture().used).toBe(2);
+  });
+  it('requires durable credit bytes before confirming a repeat', () => {
+    const f = fixture(),
+      sync = fs.fsyncSync;
+    vi.spyOn(fs, 'fsyncSync').mockImplementation((fd) => {
+      if (fs.fstatSync(fd).isFile()) throw Error('file-sync-failed');
+      sync(fd);
+    });
+    expect(() => f.charge(...f.one)).toThrow('file-sync-failed');
+  });
+  it('rejects loss during retry and can recover after restoring the exact prefix', () => {
+    const f = fixture(),
+      path = join(f.directory, '0.credit'),
+      bytes = readFileSync(path);
+    vi.spyOn(files, 'syncDirectory').mockImplementationOnce(() => unlinkSync(path));
+    expect(() => f.charge(...f.one)).toThrow('task-budget-rewound');
+    writeFileSync(path, bytes);
+    f.charge(...f.one);
+  });
+  it('does not release the replacement directory lock after publication', () => {
+    const f = fixture(),
+      publish = files.publishFile,
+      old = f.directory + '-old';
+    vi.spyOn(files, 'publishFile').mockImplementationOnce((...args) => {
+      publish(...args);
+      renameSync(f.directory, old);
+      mkdirSync(f.directory);
+      mkdirSync(join(f.directory, 'lock'));
+    });
+    const debit = () => f.charge(files.digest('next'), files.digest('request'));
+    expect(debit).toThrow('task-budget-lock-changed');
+    expect(readdirSync(f.directory)).toEqual(['lock']);
+    expect(readdirSync(old).sort()).toEqual(['0.credit', '1.credit', 'limit', 'lock']);
+  });
+});
+
+describe('uncertain link and staging ownership', () => {
+  it('leaves a foreign lock if its parent changed during acquisition', () => {
+    const f = fixture(),
+      mkdir = fs.mkdirSync;
+    const spy = vi.spyOn(fs, 'mkdirSync').mockImplementationOnce((path) => {
+      mkdir(path);
+      renameSync(f.directory, f.directory + '-old');
+      mkdir(f.directory);
+      mkdir(path);
+      return undefined;
+    });
+    expect(() => f.charge(...f.one)).toThrow('task-budget-lock-changed');
+    spy.mockRestore();
+    expect(readdirSync(f.directory)).toEqual(['lock']);
+  });
+  it('keeps an observed debit when link reports an error after publication', () => {
+    const f = fixture(),
+      link = fs.linkSync;
+    vi.spyOn(fs, 'linkSync').mockImplementationOnce((source, target) => {
+      link(source, target);
+      throw Error('link-unknown');
+    });
+    const debit = () => f.charge(files.digest('next'), files.digest('request'));
+    expect(debit).toThrow('link-unknown');
+    const path = join(f.directory, '1.credit'),
+      bytes = readFileSync(path);
+    unlinkSync(path);
+    expect(debit).toThrow('task-budget-rewound');
+    writeFileSync(path, bytes);
+    debit();
+  });
+  it.each(['file', 'root', 'bytes'])(
+    'rejects staged %s substitution and preserves foreign files',
+    (mode) => {
+      const f = fixture(),
+        sync = fs.fsyncSync;
+      let temporary = '';
+      vi.spyOn(fs, 'fsyncSync').mockImplementationOnce((fd) => {
+        sync(fd);
+        temporary = join(
+          f.directory,
+          readdirSync(f.directory).find((name) => name.startsWith('.pending-'))!,
+        );
+        if (mode === 'root') {
+          renameSync(f.directory, f.directory + '-old');
+          mkdirSync(f.directory);
+          mkdirSync(join(f.directory, 'lock'));
+        } else if (mode === 'file') unlinkSync(temporary);
+        writeFileSync(temporary, 'foreign');
+      });
+      expect(() => f.charge(files.digest('next'), files.digest('request'))).toThrow();
+      expect(readdirSync(f.directory)).not.toContain('1.credit');
+      if (mode !== 'bytes') expect(readFileSync(temporary, 'utf8')).toBe('foreign');
+      if (mode === 'root') expect(readdirSync(f.directory)).toContain('lock');
+    },
+  );
 });
