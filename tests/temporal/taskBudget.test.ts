@@ -177,6 +177,47 @@ describe('readonly model budget verification', () => {
       'task-budget-credit-unknown',
     );
   });
+  describe.each(['retained', 'new'])('%s Run exact verification', (mode) => {
+    it.each([
+      ['root', 1, false],
+      ['root', 2, false],
+      ['manifest', 1, false],
+      ['manifest', 2, false],
+      ['root', 1, true],
+    ] as const)(
+      'rejects lost artifact %s during credit pass %i (pending %s)',
+      (loss, pass, pending) => {
+        const f = fixture(),
+          root = join(f.root, 'artifacts'),
+          store = files.artifactStore(root, { existingOnly: true }),
+          read = files.readPrivateFile;
+        let reads = 0;
+        vi.spyOn(files, 'readPrivateFile').mockImplementation((path) => {
+          const bytes = read(path);
+          if (path === join(f.directory, '0.credit') && ++reads === pass) {
+            if (loss === 'root') {
+              renameSync(root, root + '-old');
+              mkdirSync(root);
+            } else unlinkSync(join(root, f.before.manifest.sha256));
+            // A first-pass loss must still fail at prefix verification, before the inventory recheck.
+            if (pending) mkdirSync(join(f.directory, 'lock'));
+          }
+          return bytes;
+        });
+        const verify = () =>
+          mode === 'retained'
+            ? verifyTaskBudget(f.directory, store, f.before)
+            : verifyTaskBudgetForNewRun(f.directory, store, f.before, 3);
+        expect(verify).toThrow(loss === 'root' ? 'artifact-root-changed' : 'ENOENT');
+      },
+    );
+  });
+  it('checks the pinned manifest before a pending ledger during exact verification', () => {
+    const f = fixture();
+    unlinkSync(join(f.root, 'artifacts', f.before.manifest.sha256));
+    mkdirSync(join(f.directory, 'lock'));
+    expect(() => verifyTaskBudget(f.directory, f.store, f.before)).toThrow('ENOENT');
+  });
   it.each(['extra', 'lock', 'limit', 'credit', 'root'])(
     'detects a concurrent %s change without a false readonly verification',
     (mode) => {
@@ -220,10 +261,8 @@ describe('first budget observation of a new v1 Run on a stopped host', () => {
     const f = fixture(),
       before = snapshot(f.root),
       publish = vi.spyOn(f.store, 'publish');
-    const read = vi.spyOn(f.store, 'read');
     const result = { limit: 3, used: 1, remaining: 2 };
     expect(verifyTaskBudgetForNewRun(f.directory, f.store, f.before, 3)).toEqual(result);
-    expect(read).toHaveBeenCalledExactlyOnceWith(f.before.manifest);
     expect(inspectTaskBudgetForNewRun(f.directory, 3)).toEqual(result);
     expect(publish).not.toHaveBeenCalled();
     expect(snapshot(f.root)).toEqual(before);

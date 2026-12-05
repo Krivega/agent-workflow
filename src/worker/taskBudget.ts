@@ -29,12 +29,12 @@ export function inspectTaskBudget(
 }
 
 function retainedPrefix(store: ReturnType<typeof artifactStore>, ref: ArtifactRef | null) {
-  return ref === null ? null : { ref, read: () => store.read(ref) };
+  return ref === null ? null : { ref, store };
 }
 
 function ledgerImage(
   directory: string,
-  previous: { ref: ArtifactRef; read: () => Buffer } | null,
+  previous: ReturnType<typeof retainedPrefix>,
   locked: boolean,
 ) {
   const stat = lstatSync(directory);
@@ -98,7 +98,7 @@ function ledgerImage(
     credits,
   };
   if (previous !== null) {
-    const before = object(JSON.parse(previous.read().toString()));
+    const before = object(JSON.parse(previous.store.read(previous.ref).toString()));
     requireContract(
       before.schemaVersion === 1 &&
         before.kind === record.kind &&
@@ -148,8 +148,9 @@ function verifiedImage(
   store: ReturnType<typeof artifactStore>,
   expected: TaskExecutionBudget,
 ) {
-  const expectedBytes = store.read(expected.manifest),
-    image = ledgerImage(directory, { ref: expected.manifest, read: () => expectedBytes }, false),
+  const manifest = expected.manifest,
+    expectedBytes = store.read(manifest),
+    image = ledgerImage(directory, { ref: manifest, store }, false),
     { record } = image;
   requireContract(
     record.limit === expected.limit &&
@@ -157,6 +158,8 @@ function verifiedImage(
       expectedBytes.equals(Buffer.from(JSON.stringify(record))),
     'task-budget-current-mismatch',
   );
+  // Prefix verification precedes the second credit pass. Recheck the bound store and digest after it.
+  store.read(manifest);
   return image;
 }
 
