@@ -1,6 +1,6 @@
-import { mkdirSync, rmdirSync } from 'node:fs';
+import { lstatSync, mkdirSync, rmdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { privateDirectory, publishFile, readPrivateFile } from '../artifacts/files.js';
+import { digest, privateDirectory, publishFile, readPrivateFile } from '../artifacts/files.js';
 import { requireContract } from '../../contracts/project.js';
 
 import { budgetExtensions } from './budgetExtension.js';
@@ -10,8 +10,13 @@ export function readerLimitBytes(limit: number) {
 }
 
 export function readerBudget(directory: string, limit: number) {
+  return openReaderBudget(directory, limit).consume;
+}
+
+export function openReaderBudget(directory: string, limit: number) {
   requireContract(Number.isSafeInteger(limit) && limit >= 0, 'reader-model-budget-invalid');
   const root = privateDirectory(directory);
+  const stat = lstatSync(root);
   const bytes = readerLimitBytes(limit);
   const extension = budgetExtensions(root).at(-1);
   if (extension === undefined) {
@@ -27,7 +32,7 @@ export function readerBudget(directory: string, limit: number) {
   } else {
     requireContract(extension.limit === limit, 'reader-model-budget-conflict');
   }
-  return (key: string, hash: string) => {
+  const consume = (key: string, hash: string) => {
     requireContract(
       /^[a-f0-9]{64}$/u.test(key) && /^[a-f0-9]{64}$/u.test(hash),
       'reader-model-credit-invalid',
@@ -62,5 +67,15 @@ export function readerBudget(directory: string, limit: number) {
     } finally {
       rmdirSync(lock);
     }
+  };
+  const effective = extension?.bytes ?? bytes;
+  return {
+    consume,
+    binding: {
+      directory: root,
+      identity: { dev: String(stat.dev), ino: String(stat.ino) },
+      limit,
+      limitRef: { sha256: digest(effective), bytes: effective.length },
+    },
   };
 }

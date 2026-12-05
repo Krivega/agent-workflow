@@ -18,7 +18,7 @@ import type { TaskHostAdmission } from '../contracts/taskRecovery.js';
 import { taskHostPermissionOwner } from '../adapters/project/taskPermissionLock.js';
 import { taskAdmissionIdentity, taskAdmissionsRelativePath } from '../policy/taskRecovery.js';
 import { captureRegistration } from '../adapters/project/preparation.js';
-import { captureTaskBudget } from './taskBudget.js';
+import { captureTaskBudget, inspectTaskBudgetForRun, TaskBudgetBusy } from './taskBudget.js';
 import type { TaskStageAuditActivities } from '../contracts/stageAudit.js';
 import { join } from 'node:path';
 import { unlinkSync } from 'node:fs';
@@ -66,7 +66,7 @@ import {
   syncDirectory,
 } from '../adapters/artifacts/files.js';
 import { readerBoundary } from '../adapters/codex/readerBoundary.js';
-import { readerBudget } from '../adapters/codex/readerBudget.js';
+import { openReaderBudget } from '../adapters/codex/readerBudget.js';
 import { readerExecution, supportedReaderClient } from '../policy/readerExecution.js';
 import { readerHeartbeat } from './readerHeartbeat.js';
 import { localTaskActivities } from '../activities/localTask.js';
@@ -171,8 +171,11 @@ export async function createReaderHost(
     }
   >();
   const workers: Worker[] = [];
-  function release() {
+  function assertOwner() {
     requireContract(readPrivateFile(ownerFile).equals(owner), 'reader-host-owner-changed');
+  }
+  function release() {
+    assertOwner();
     unlinkSync(ownerFile);
     syncDirectory(root);
   }
@@ -181,7 +184,10 @@ export async function createReaderHost(
     requireContract(projects.length > 0, 'reader-host-projects-required');
     const admissionsRoot = privateDirectory(join(root, 'admissions'));
     if (taskAdmissionsDirectory !== null) privateDirectory(taskAdmissionsDirectory);
-    const consume = readerBudget(join(root, 'turn-credits'), maxTurnStarts);
+    const { consume, binding: budget } = openReaderBudget(
+      join(root, 'turn-credits'),
+      maxTurnStarts,
+    );
     for (const project of projects) {
       requireContract(
         project.registration.hostId === projects[0]!.registration.hostId &&
@@ -258,7 +264,7 @@ export async function createReaderHost(
                   namespace,
                   budget(_input, previous) {
                     return captureTaskBudget(
-                      join(root, 'turn-credits'),
+                      budget.directory,
                       artifactStore(project.registration.artifactRoot),
                       previous,
                     );
@@ -694,7 +700,25 @@ export async function createReaderHost(
         );
       },
       prepareTaskExecution(input) {
-        return readerHeartbeat(() => task(input).executionControls.prepareTaskExecution(input));
+        return readerHeartbeat(async () => {
+          const context = Context.current();
+          for (let attempt = 0; ; attempt++) {
+            const controls = task(input).executionControls;
+            if (input.schemaVersion !== 11 && input.schemaVersion !== 12)
+              return controls.prepareTaskExecution(input);
+            context.cancellationSignal.throwIfAborted();
+            assertOwner();
+            try {
+              inspectTaskBudgetForRun(budget, context.info.workflowExecution?.runId);
+            } catch (error) {
+              // Only reread a busy ledger. Never retry preparation or remove another writer's lock.
+              if (!(error instanceof TaskBudgetBusy) || attempt === 5) throw error;
+              await context.sleep(10);
+              continue;
+            }
+            return controls.prepareTaskExecution(input);
+          }
+        });
       },
       findTaskExecutionCommand(...args) {
         return readerHeartbeat(() =>

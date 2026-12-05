@@ -1,5 +1,5 @@
 import type { TaskTemplateRouteActivities } from '../../src/contracts/taskTemplates.js';
-import { CompleteAsyncError } from '@temporalio/common';
+import { CancelledFailure, CompleteAsyncError } from '@temporalio/common';
 import type { TaskProgressAuditActivities } from '../../src/contracts/progressAudit.js';
 import type { TaskContinuationControls } from '../../src/contracts/taskContinuation.js';
 import type { TaskExecutionControls } from '../../src/contracts/taskExecution.js';
@@ -12,7 +12,15 @@ import type { TaskPlanningProgressActivities } from '../../src/contracts/taskAud
 import { taskAuditFixture } from './taskAuditFixture.js';
 import { reviewActivities } from '../../src/activities/review.js';
 import { join } from 'node:path';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  renameSync,
+  rmdirSync,
+  readFileSync,
+  writeFileSync,
+  unlinkSync,
+} from 'node:fs';
 import * as files from '../../src/adapters/artifacts/files.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NativeConnection, WorkerOptions } from '@temporalio/worker';
@@ -35,20 +43,26 @@ import type { AuditorActivities, AuditorControls } from '../../src/contracts/aud
 import { auditParentProfile } from '../../src/adapters/codex/nativeAudit.js';
 import { readerBudget } from '../../src/adapters/codex/readerBudget.js';
 import { taskFiles } from '../../src/adapters/project/taskFiles.js';
-import { taskGate } from '../../src/adapters/project/taskGate.js';
+import { captureTaskBudget, extendTaskBudget } from '../../src/worker/taskBudget.js';
+import { taskGate, taskGateBinding } from '../../src/adapters/project/taskGate.js';
 import { object, text } from '../../src/contracts/project.js';
 import { taskAdmissionIdentity } from '../../src/policy/taskRecovery.js';
 import { parseLocalTask } from '../../src/policy/localTask.js';
 import { readerExecution } from '../../src/policy/readerExecution.js';
 
 const sdk = vi.hoisted(() => ({
+  execution: { workflowId: 'fixture', runId: 'run' } as
+    { workflowId: string; runId: string } | undefined,
+  sleep: vi.fn<() => Promise<void>>(),
   create: vi.fn<(_options: WorkerOptions) => Promise<ReturnType<typeof fakeWorker>>>(),
 }));
 vi.mock('@temporalio/activity', () => ({
   Context: {
     current: () => ({
       heartbeat() {},
-      info: { workflowExecution: { workflowId: 'fixture', runId: 'run' }, activityId: 'writer' },
+      sleep: sdk.sleep,
+      cancellationSignal: new AbortController().signal,
+      info: { workflowExecution: sdk.execution, activityId: 'writer' },
     }),
   },
 }));
@@ -62,6 +76,7 @@ function fakeWorker() {
 }
 beforeEach(() => {
   vi.resetAllMocks();
+  sdk.execution = { workflowId: 'fixture', runId: 'run' };
   sdk.create.mockImplementation(async () => fakeWorker());
 });
 const connection = {} as NativeConnection;
@@ -252,6 +267,160 @@ describe('shared reader host', () => {
     } finally {
       publication.mockRestore();
     }
+  });
+  it('checks the live Run before preparation, including a restart, exhaustion and STOP', async () => {
+    const f = substantialTaskFixture(),
+      root = join(f.root, 'managed'),
+      directory = join(root, 'turn-credits'),
+      input: ManagedTaskInput = {
+        ...f.substantialInput,
+        schemaVersion: 11,
+        continuation: { attempt: 0, previous: null },
+      },
+      create = () =>
+        createReaderHost(
+          connection,
+          'q',
+          'w',
+          [
+            {
+              registration: f.registration,
+              rpc: f.rpc,
+              authority: f.authority,
+              localTasks: f.host,
+            },
+          ],
+          f.profile,
+          root,
+          1,
+        ),
+      controls = () =>
+        sdk.create.mock.calls.at(-2)![0].activities as TaskExecutionControls & LocalTaskControls,
+      store = files.artifactStore(f.registration.artifactRoot);
+    readerBudget(directory, 0);
+    const before = captureTaskBudget(directory, store, null);
+    extendTaskBudget(directory, store, before, 1, 'original');
+    const first = await create(),
+      gate = taskGateBinding(
+        input,
+        taskFiles(f.registration.artifactRoot).binding(f.workspace),
+        readerExecution(f.host.profile).profile,
+        f.registration.artifactRoot,
+        'unused',
+      ).directory;
+    await first.runUntil(async () => {
+      const forged = { ...input, runId: 'original' };
+      await expect(controls().prepareTaskExecution(forged)).rejects.toThrow(
+        'task-budget-run-mismatch',
+      );
+      await expect(
+        controls().prepareTaskExecution({ ...input, schemaVersion: 12, startAdmission: f.proof }),
+      ).rejects.toThrow('task-budget-run-mismatch');
+      sdk.execution = undefined;
+      await expect(controls().prepareTaskExecution(input)).rejects.toThrow(
+        'task-budget-run-required',
+      );
+      expect(existsSync(gate)).toBe(false);
+      expect(
+        existsSync(
+          join(first.taskAdmissionsDirectory!, files.digest(taskAdmissionIdentity(input))),
+        ),
+      ).toBe(false);
+    });
+    const second = await create();
+    const retained = await second.runUntil(async () => {
+      sdk.execution = { workflowId: 'fixture', runId: 'run' };
+      await expect(controls().prepareTaskExecution(input)).rejects.toThrow(
+        'task-budget-run-mismatch',
+      );
+      sdk.execution = { workflowId: 'fixture', runId: 'original' };
+      const extension = join(directory, 'extension.json'),
+        bytes = readFileSync(extension);
+      unlinkSync(extension);
+      writeFileSync(join(directory, 'limit'), JSON.stringify({ schemaVersion: 1, limit: 1 }));
+      await expect(controls().prepareTaskExecution(input)).rejects.toThrow(
+        'task-budget-host-changed',
+      );
+      writeFileSync(join(directory, 'limit'), JSON.stringify({ schemaVersion: 1, limit: 0 }));
+      writeFileSync(extension, bytes);
+      const lock = join(directory, 'lock');
+      mkdirSync(lock);
+      sdk.sleep.mockRejectedValueOnce(new CancelledFailure('cancelled'));
+      await expect(controls().prepareTaskExecution(input)).rejects.toBeInstanceOf(CancelledFailure);
+      await expect(controls().prepareTaskExecution(input)).rejects.toThrow(
+        'task-budget-operation-pending',
+      );
+      expect(existsSync(lock)).toBe(true);
+      expect(existsSync(gate)).toBe(false);
+      sdk.sleep.mockImplementationOnce(async () => {
+        rmdirSync(lock);
+        readerBudget(directory, 1)(files.digest('last'), files.digest('request'));
+      });
+      const admitted = await controls().prepareTaskExecution(input);
+      expect(await controls().prepareTaskExecution(input)).toEqual(admitted);
+      expect(await controls().captureTaskExecutionBudget(input, before.manifest)).toMatchObject({
+        used: 1,
+        limit: 1,
+        extendedFrom: { runId: 'original' },
+      });
+      const stopped = await controls().stopLocalTask(input);
+      expect(existsSync(join(gate, 'stopped.json'))).toBe(true);
+      return { admitted, stopped };
+    });
+    const reopened = await create();
+    await reopened.runUntil(async () => {
+      expect(await controls().prepareTaskExecution(input)).toEqual(retained.admitted);
+      expect(await controls().stopLocalTask(input)).toEqual(retained.stopped);
+    });
+    expect(f.state.starts).toBe(0);
+  });
+  it('refuses replacement of the running ledger even at the same limit and rechecks ownership after waiting', async () => {
+    const f = substantialTaskFixture(),
+      root = join(f.root, 'managed'),
+      directory = join(root, 'turn-credits'),
+      input: ManagedTaskInput = {
+        ...f.substantialInput,
+        schemaVersion: 11,
+        continuation: { attempt: 0, previous: null },
+      },
+      host = await createReaderHost(
+        connection,
+        'q',
+        'w',
+        [{ registration: f.registration, rpc: f.rpc, authority: f.authority, localTasks: f.host }],
+        f.profile,
+        root,
+        1,
+      ),
+      controls = sdk.create.mock.calls.at(-2)![0].activities as TaskExecutionControls;
+    await host.runUntil(async () => {
+      renameSync(directory, directory + '-old');
+      readerBudget(directory, 1);
+      await expect(controls.prepareTaskExecution(input)).rejects.toThrow(
+        'task-budget-host-changed',
+      );
+      renameSync(directory, directory + '-new');
+      renameSync(directory + '-old', directory);
+      const owner = join(root, 'host-owner'),
+        bytes = readFileSync(owner),
+        lock = join(directory, 'lock');
+      mkdirSync(lock);
+      sdk.sleep.mockImplementationOnce(async () => {
+        rmdirSync(lock);
+        writeFileSync(owner, 'changed');
+      });
+      try {
+        await expect(controls.prepareTaskExecution(input)).rejects.toThrow(
+          'reader-host-owner-changed',
+        );
+      } finally {
+        writeFileSync(owner, bytes);
+      }
+      sdk.execution = { workflowId: 'fixture', runId: ' ' };
+      await expect(controls.prepareTaskExecution(input)).rejects.toThrow('invalid-identifier');
+      sdk.execution = { workflowId: 'fixture', runId: 'run' };
+      await expect(controls.prepareTaskExecution(input)).resolves.toHaveProperty('sha256');
+    });
   });
   it('reopens the same host root with retained task evidence and the original spent credit', async () => {
     const f = substantialTaskFixture(),

@@ -11,14 +11,16 @@ import {
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { controlFixture } from './controlFixture.js';
-import { readerBudget } from '../../src/adapters/codex/readerBudget.js';
+import { openReaderBudget, readerBudget } from '../../src/adapters/codex/readerBudget.js';
 import {
   captureTaskBudget,
   inspectTaskBudget,
   extendTaskBudget,
   verifyTaskBudget,
   verifyTaskBudgetForNewRun,
-  inspectTaskBudgetForNewRun,
+  inspectTaskBudgetForRun,
+  TaskBudgetBusy,
+  type TaskBudgetRecord,
 } from '../../src/worker/taskBudget.js';
 import * as files from '../../src/adapters/artifacts/files.js';
 
@@ -26,7 +28,7 @@ afterEach(() => vi.restoreAllMocks());
 function fixture() {
   const f = controlFixture(),
     directory = join(f.root, 'credits'),
-    charge = readerBudget(directory, 3),
+    { consume: charge, binding } = openReaderBudget(directory, 3),
     one = [files.digest('first-operation'), files.digest('first-request')] as const;
   charge(...one);
   const before = captureTaskBudget(directory, f.store, null);
@@ -34,6 +36,7 @@ function fixture() {
     ...f,
     directory,
     charge,
+    binding,
     one,
     before,
     capture: () => captureTaskBudget(directory, f.store, before.manifest),
@@ -263,7 +266,7 @@ describe('first budget observation of a new v1 Run on a stopped host', () => {
       publish = vi.spyOn(f.store, 'publish');
     const result = { limit: 3, used: 1, remaining: 2 };
     expect(verifyTaskBudgetForNewRun(f.directory, f.store, f.before, 3)).toEqual(result);
-    expect(inspectTaskBudgetForNewRun(f.directory, 3)).toEqual(result);
+    expect(inspectTaskBudgetForRun(f.binding, 'run')).toEqual(result);
     expect(publish).not.toHaveBeenCalled();
     expect(snapshot(f.root)).toEqual(before);
     const charge = readerBudget(f.directory, 3);
@@ -293,9 +296,9 @@ describe('first budget observation of a new v1 Run on a stopped host', () => {
         'task-budget-new-run-extension',
       );
     }
-    expect(() => inspectTaskBudgetForNewRun(f.directory, 5)).toThrow(
-      'task-budget-new-run-extension',
-    );
+    expect(() =>
+      inspectTaskBudgetForRun(openReaderBudget(f.directory, 5).binding, 'other'),
+    ).toThrow('task-budget-run-mismatch');
     expect(snapshot(f.root)).toEqual(before);
     expect(verifyTaskBudget(f.directory, f.store, summary).limit).toBe(5);
     const resumed = readerBudget(f.directory, 5);
@@ -335,12 +338,12 @@ describe('first budget observation of a new v1 Run on a stopped host', () => {
     expect(() => verifyTaskBudgetForNewRun(join(f.root, 'absent'), f.store, f.before, 3)).toThrow();
     expect(snapshot(f.root)).toEqual(before);
     mkdirSync(join(f.directory, 'lock'));
-    expect(() => inspectTaskBudgetForNewRun(f.directory, 3)).toThrow(
+    expect(() => inspectTaskBudgetForRun(f.binding, 'run')).toThrow(
       'task-budget-operation-pending',
     );
     rmdirSync(join(f.directory, 'lock'));
     renameSync(join(f.directory, '0.credit'), join(f.directory, '1.credit'));
-    expect(() => inspectTaskBudgetForNewRun(f.directory, 3)).toThrow('task-budget-prefix-unknown');
+    expect(() => inspectTaskBudgetForRun(f.binding, 'run')).toThrow('task-budget-prefix-unknown');
   });
   it('binds the root before the first ledger read even without a retained manifest', () => {
     const f = fixture(),
@@ -353,8 +356,60 @@ describe('first budget observation of a new v1 Run on a stopped host', () => {
         writeFileSync(join(f.directory, name), readFileSync(join(f.directory + '-old', name)));
       return bytes;
     });
-    expect(() => inspectTaskBudgetForNewRun(f.directory, 3)).toThrow('task-budget-root-unknown');
+    expect(() => inspectTaskBudgetForRun(f.binding, 'run')).toThrow('task-budget-root-unknown');
   });
+});
+describe('running host budget', () => {
+  it.each(['lock', 'charge', 'unknown'])(
+    'distinguishes concurrent %s during a live read',
+    (mode) => {
+      const f = fixture(),
+        read = files.readPrivateFile;
+      let changed = false;
+      vi.spyOn(files, 'readPrivateFile').mockImplementation((path) => {
+        const bytes = read(path);
+        if (!changed && path === join(f.directory, mode === 'lock' ? 'limit' : '0.credit')) {
+          changed = true;
+          if (mode === 'lock') mkdirSync(join(f.directory, 'lock'));
+          else if (mode === 'charge') f.charge(files.digest('new'), files.digest('request'));
+          else writeFileSync(join(f.directory, 'unknown'), '{}');
+        }
+        return bytes;
+      });
+      const inspect = () => inspectTaskBudgetForRun(f.binding, 'run');
+      if (mode === 'unknown') expect(inspect).toThrow('task-budget-inventory-changed');
+      else expect(inspect).toThrow(TaskBudgetBusy);
+      if (mode === 'charge') expect(inspect().used).toBe(2);
+    },
+  );
+  it.each(['key', 'hash', 'binding', 'shorter', 'over-limit', 'earlier'] as const)(
+    'rejects an untrue %s in the extension history',
+    (mode) => {
+      const f = fixture(),
+        path = join(f.directory, 'extension.json'),
+        next = join(f.directory, 'extension-5.json');
+      extendTaskBudget(f.directory, f.store, f.before, 5, 'run');
+      const charge = readerBudget(f.directory, 5);
+      for (let n = 1; n <= 3; n++) charge(files.digest('k' + n), files.digest('h' + n));
+      extendTaskBudget(f.directory, f.store, f.capture(), 6, 'run');
+      const original = openReaderBudget(f.directory, 6).binding;
+      expect(inspectTaskBudgetForRun(original, 'run')).toEqual({ limit: 6, used: 4, remaining: 2 });
+      const first = JSON.parse(readFileSync(path, 'utf8')) as { previous: TaskBudgetRecord },
+        last = JSON.parse(readFileSync(next, 'utf8')) as { previous: TaskBudgetRecord };
+      if (mode === 'shorter') last.previous.credits = [];
+      else if (mode === 'binding') Object.assign(last.previous.binding, { extra: 'forged' });
+      else if (mode === 'earlier' || mode === 'over-limit') {
+        if (mode === 'earlier') first.previous.credits[0]!.key = files.digest('wrong');
+        else first.previous.credits = last.previous.credits;
+        const bytes = Buffer.from(JSON.stringify(first));
+        writeFileSync(path, bytes);
+        last.previous.limitRef = { sha256: files.digest(bytes), bytes: bytes.length };
+      } else last.previous.credits[0]![mode] = files.digest('wrong');
+      writeFileSync(next, JSON.stringify(last));
+      const binding = openReaderBudget(f.directory, 6).binding;
+      expect(() => inspectTaskBudgetForRun(binding, 'run')).toThrow('task-budget-extension-prefix');
+    },
+  );
 });
 describe('primary model budget prefix across Workflow rollover', () => {
   it('retains already reserved unknown expense and only grows the same immutable prefix', () => {
