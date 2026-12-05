@@ -14,6 +14,7 @@ import {
 } from '@temporalio/common';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { PassThrough, type Readable, type Writable } from 'node:stream';
+import { revocationPreview } from '../../src/client/taskStartRevocation.js';
 import { requestStartRevocation } from '../../src/client/taskStartRevocationDelivery.js';
 import { inspect as inspectError, promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -86,6 +87,8 @@ import * as artifactFiles from '../../src/adapters/artifacts/files.js';
 import { artifactStore } from '../../src/client/taskExecution.js';
 import {
   historicalTaskBackendV1,
+  hostPreparationDirectory,
+  pinPreparedTask,
   requireTaskBackend,
   reserveTaskBackendOnHost,
   taskBackendHome,
@@ -111,11 +114,16 @@ import {
   readDispatchedLocalTask,
   readTaskDispatchOrigin,
 } from '../../src/client/localTask.js';
-import { readPreparedHistory } from '../../src/client/preparedTaskJournal.js';
+import {
+  fixedAssignment,
+  preparedOwner,
+  readPreparedHistory,
+} from '../../src/client/preparedTaskJournal.js';
 import { selectPreparedTaskOrigin } from '../../src/client/preparedTaskOrigin.js';
 import { readPreparedLocalTask } from '../../src/client/localTaskRead.js';
 import * as dispatchClient from '../../src/client/taskDispatch.js';
 import { registerHostTask } from '../../src/worker/hostTaskRegistration.js';
+import * as reports from '../../src/worker/hostStartReport.js';
 import { inspectHostPreparation } from '../../src/worker/hostStartPreparation.js';
 import {
   createTaskDispatchService,
@@ -2512,6 +2520,12 @@ it('checks the signed template at the host before reservation and again before t
   expect(await dispatch('/start', { ...payload, grant: grant.body })).toEqual(denied);
   expect(await reserve(input)).toEqual(denied);
   unlinkSync(marker);
+  const orphan = marker.slice(0, -5) + '.report';
+  mkdirSync(orphan);
+  expect(await dispatch('/issue-start', payload)).toEqual(denied);
+  expect(await dispatch('/start', { ...payload, grant: grant.body })).toEqual(denied);
+  expect(await reserve(input)).toEqual(denied);
+  rmSync(orphan, { recursive: true });
   const planPath = join(f.workspace, input.admission.plan.path);
   const plan = readFileSync(planPath);
   writeFileSync(planPath, Buffer.concat([plan, Buffer.from('\n')]));
@@ -4003,6 +4017,242 @@ describe('host preparation', () => {
   }
 
   it.each([false, true])(
+    'retains report texts across restart and withdrawal (template %s)',
+    async (template) => {
+      const t = await setup(template);
+      const { f, base, open, preview } = t;
+      t.inspect();
+      expect(existsSync(base.directory)).toBe(false);
+      const { revoke } = open().registerPreparation();
+      const dir = historyDirectory(base.directory);
+      const read = () => reports.readHostStartReport(f.workspace, t.a.projectId, t.a.taskId);
+      const summary = taskHumanCanonical(
+        (JSON.parse(preview.publicationText) as { content: unknown }).content,
+      );
+      expect(read()).toMatchObject({ summary, messages: null });
+      const consent = await t.approve();
+      open().reserve();
+      open().accept(f.agree(revoke, 'withdraw'));
+      const proof = read().proof!;
+      const rows = base.source.read(f.transcript).rows;
+      const publication = rows.find((row) => row.ref.locator === proof.publication.locator)!;
+      expect(digest(publication.raw)).toBe(proof.publication.hash);
+      expect(digest(rows[proof.source.user.line - 1]!.raw)).toBe(proof.source.user.sha256);
+      unlinkSync(f.transcript);
+      unlinkSync(t.file);
+      const expected = {
+        summary,
+        messages: { publication: preview.publicationText, consent: preview.approvalText },
+        proof: consent,
+      };
+      expect(read()).toMatchObject(expected);
+      expect(readdirSync(dir + '.report').sort()).toEqual(['consent', 'publication', 'summary']);
+      const result = execFileSync(
+        process.execPath,
+        [
+          '--permission',
+          '--allow-fs-read=*',
+          '--allow-child-process',
+          '--input-type=module',
+          '-e',
+          `
+      import { registerHooks } from 'node:module';
+      registerHooks({ resolve(id, context, next) {
+        return next(id.startsWith('.') && id.endsWith('.js') && !context.parentURL.includes('node_modules') ? id.slice(0, -3) + '.ts' : id, context);
+      } });
+      const {readHostStartReport} = await import('./src/worker/hostStartReport.ts');
+      console.log(JSON.stringify(readHostStartReport(...process.argv.slice(1))));
+    `,
+          f.workspace,
+          t.a.projectId,
+          t.a.taskId,
+        ],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      expect(JSON.parse(result)).toMatchObject(expected);
+    },
+  );
+
+  it.each(['summary', 'publication', 'consent'])(
+    'holds damaged report %s without repair or lost withdrawal',
+    async (name) => {
+      const t = await setup(false);
+      const { open, f, base } = t;
+      const { revoke } = open().registerPreparation();
+      const path = join(historyDirectory(base.directory) + '.report', name);
+      await t.approve();
+      if (name === 'summary') {
+        const bytes = readFileSync(path);
+        unlinkSync(path);
+        expect(() => open().registerPreparation()).toThrow();
+        expect(() => open().preview()).toThrow();
+        expect(() => open().reserve()).toThrow();
+        expect(existsSync(path)).toBe(false);
+        expect(open().status(null).startNonce).toBeNull();
+        writeFileSync(path, bytes, { mode: 0o600 });
+      }
+      const nonce = open().reserve();
+      const send = vi.fn(() => true);
+      if (name === 'publication') chmodSync(path, 0o644);
+      else if (name === 'consent') {
+        const moved = join(f.root, 'lost-consent');
+        renameSync(path, moved);
+        symlinkSync(moved, path);
+      } else writeFileSync(path, 'x'.repeat(readFileSync(path).length));
+      expect(() => open().preview()).toThrow();
+      expect(() => open().reserve()).toThrow();
+      expect(() => open().send(nonce, send)).toThrow();
+      expect(send).not.toHaveBeenCalled();
+      expect(open().status(null)).toMatchObject({ hold: true, mayHaveSent: false });
+      expect(open().accept(f.agree(revoke, 'withdraw')).startNonce).toBe(nonce);
+      expect(() => reports.readHostStartReport(f.workspace, t.a.projectId, t.a.taskId)).toThrow();
+    },
+  );
+
+  it('rejects a report below a sender directory writable by others', async () => {
+    const t = await setup(false);
+    t.open().registerPreparation();
+    await t.approve();
+    chmodSync(t.base.directory, 0o777);
+    try {
+      expect(() => t.open().preview()).toThrow('task-dispatch-report-unavailable');
+      expect(() => t.open().reserve()).toThrow('task-dispatch-report-unavailable');
+    } finally {
+      chmodSync(t.base.directory, 0o700);
+    }
+  });
+
+  it('holds a new effect after report loss without reopening a completed decision', async () => {
+    const t = await setup(false);
+    t.open().registerPreparation();
+    await t.approve();
+    const nonce = t.open().reserve();
+    t.open().send(nonce, () => true);
+    const begin = vi.fn(() => true);
+    expect(t.open().beginEffect(nonce, begin)).toBe(true);
+    unlinkSync(join(historyDirectory(t.base.directory) + '.report', 'consent'));
+    expect(() => t.open().beginEffect(nonce, begin)).toThrow('task-dispatch-report-unavailable');
+    expect(() => t.open().send(nonce, begin)).toThrow();
+    expect(begin).toHaveBeenCalledTimes(1);
+    expect(t.open().status(null)).toMatchObject({ hold: true, mayHaveSent: true });
+  });
+
+  it('refuses registration before showing a question if the report cannot be read back', async () => {
+    const t = await setup(false);
+    const publish = artifactFiles.publishFile;
+    const lose = vi.spyOn(artifactFiles, 'publishFile').mockImplementation((path, bytes, mode) => {
+      publish(path, bytes, mode);
+      if (path.endsWith('.report/summary')) unlinkSync(path);
+    });
+    expect(() => t.open().registerPreparation()).toThrow('task-dispatch-report-unavailable');
+    lose.mockRestore();
+    expect(() => t.open().registerPreparation()).toThrow();
+    expect(() => t.open().preview()).toThrow();
+    expect(t.open().status(null)).toMatchObject({ hold: true, mayHaveSent: false });
+    await expect(priorReservation(t)()).rejects.toThrow('backend-prepared-conflict');
+    const revoke = revocationPreview({
+      ...t.base.scope,
+      workspace: t.f.workspace,
+      threadId: t.f.threadId,
+    }).revoke;
+    expect(t.open().accept(t.f.agree(revoke, 'withdraw')).mayHaveSent).toBe(false);
+  });
+
+  it('rechecks the report under the locks after opening trial transport and before the decision', async () => {
+    const t = await trialFixture(false);
+    const { client, start } = trialClient(t);
+    const sender = t.reopen(client);
+    const dir = historyDirectory(t.base.directory);
+    const head = readFileSync(dir + '.head');
+    transport.trial.mockImplementationOnce(() => {
+      expect(existsSync(join(t.base.directory, 'admission-lock'))).toBe(true);
+      expect(existsSync(join(t.f.home, '.assignment-lock-' + t.a.projectId))).toBe(true);
+      unlinkSync(join(dir + '.report', 'publication'));
+      return client;
+    });
+    await expect(sender.send(t.nonce)).rejects.toThrow('task-dispatch-report-unavailable');
+    expect(start).not.toHaveBeenCalled();
+    expect(readFileSync(dir + '.head')).toEqual(head);
+    expect(t.open().status(null)).toMatchObject({ hold: true, mayHaveSent: false });
+  });
+
+  it('keeps the irreversible decision if the report disappears while advancing the head', async () => {
+    const t = await trialFixture(false);
+    const { client, start } = trialClient(t);
+    const dir = historyDirectory(t.base.directory);
+    const publish = artifactFiles.publishFile;
+    const lose = vi.spyOn(artifactFiles, 'publishFile').mockImplementation((path, bytes, mode) => {
+      publish(path, bytes, mode);
+      if (path === dir + '.head.next') unlinkSync(join(dir + '.report', 'consent'));
+    });
+    await expect(t.reopen(client).send(t.nonce)).rejects.toThrow(
+      'task-dispatch-report-unavailable',
+    );
+    lose.mockRestore();
+    expect(t.open().status(null)).toMatchObject({
+      hold: true,
+      mayHaveSent: true,
+      startNonce: t.nonce,
+    });
+    await expect(t.reopen(client).send(t.nonce)).rejects.toThrow();
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('rejects a changed or dropped report in a rehashed history independently of Run recovery', async () => {
+    const t = await trialFixture(false);
+    const dir = historyDirectory(t.base.directory);
+    const { state, names } = readPreparedHistory(dir);
+    const previous = names.at(-1)!;
+    for (const change of [
+      { report: undefined },
+      { report: { version: 1, messages: null } },
+      { report: { version: 1, messages: {} } },
+      { reservation: { ...state.reservation, startNonce: 'other' } },
+    ]) {
+      const bytes = Buffer.from(JSON.stringify({ previous, state: { ...state, ...change } }));
+      const name = names.length + '-' + digest(bytes);
+      writeFileSync(join(dir, name), bytes);
+      writeFileSync(dir + '.head', name);
+      expect(readPreparedHistory(dir)).toMatchObject({ consistent: true, reportConsistent: false });
+      unlinkSync(join(dir, name));
+    }
+    writeFileSync(dir + '.head', previous);
+    expect(readPreparedHistory(dir).reportConsistent).toBe(true);
+    renameSync(join(t.f.home, 'backend-assignments'), join(t.f.root, 'lost'));
+    expect(() => reports.readHostStartReport(t.f.workspace, t.a.projectId, t.a.taskId)).toThrow();
+  });
+
+  it('holds a torn report without completing it from the live chat', async () => {
+    const t = await setup(true);
+    t.open().registerPreparation();
+    await t.approve();
+    const dir = historyDirectory(t.base.directory) + '.report';
+    const publish = artifactFiles.publishFile;
+    const fail = vi.spyOn(artifactFiles, 'publishFile').mockImplementation((path, bytes, mode) => {
+      if (path === join(dir, 'consent')) throw Error('full');
+      publish(path, bytes, mode);
+    });
+    expect(() => t.open().reserve()).toThrow();
+    fail.mockRestore();
+    expect(() => t.open().reserve()).toThrow();
+    expect(readdirSync(dir).sort()).toEqual(['publication', 'summary']);
+    expect(t.open().status(null).startNonce).toBeNull();
+  });
+
+  it('keeps the original Run after report loss and never sends twice', async () => {
+    const t = await trialFixture(true);
+    const { client, start, runId } = trialClient(t);
+    await t.reopen(client).send(t.nonce);
+    rmSync(historyDirectory(t.base.directory) + '.report', { recursive: true });
+    t.open().accept(t.f.agree(t.revoke, 'withdraw'));
+    const recorded = await t.reopen(client).record(t.nonce);
+    expect(recorded).toMatchObject({ runId, revoked: true });
+    await expect(t.reopen(client).inspect(t.nonce)).resolves.toEqual(recorded);
+    await expect(t.reopen(client).send(t.nonce)).rejects.toThrow();
+    expect(start).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])(
     'binds report terms to the published consent (template %s)',
     async (template) => {
       const { preview, base, open, preparation, f } = await setup(template);
@@ -4381,17 +4631,83 @@ describe('host preparation', () => {
     return 'aw-prepared-trial-' + randomBytes(16).toString('hex');
   }
 
+  // Frozen pre-report snapshot layout (79f722c). Paths, inode, signatures and
+  // hashes must belong to this fixture. Never use today's admission writer or
+  // remove evidence from a current reservation to manufacture an old one.
+  async function writeHistoricalPreparation(
+    t: Awaited<ReturnType<typeof setup>>,
+    identity: string,
+    fingerprint: string,
+    phase: 'reserved' | 'sent' | 'recorded',
+  ) {
+    const { base, f, a } = t;
+    const directory = hostPreparationDirectory(base.directory, a.projectId, a.taskId);
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const checked = t.inspect();
+    const preparation = { version: 3, policy: checked.policy, origin: checked.origin };
+    const binding = { ...base.scope, threadId: f.threadId, workspace: f.workspace };
+    const observed = base.source.read(f.transcript);
+    const prefix = { sha256: digest(observed.bytes), bytes: observed.bytes.length };
+    const initial = {
+      preparation,
+      binding,
+      transcript: f.transcript,
+      identity: observed.identity,
+      prefix,
+      reservation: null,
+      mayHaveSent: false,
+      receipt: null,
+    };
+    function write(index: number, previous: string | null, state: unknown) {
+      const bytes = Buffer.from(JSON.stringify({ previous, state }));
+      const name = index + '-' + digest(bytes);
+      pinPreparedTask(f.home, preparedOwner(directory, preparation), name, index === 0);
+      writeFileSync(join(directory, name), bytes, { mode: 0o600 });
+      writeFileSync(directory + '.head', name, { mode: 0o600 });
+      return name;
+    }
+    const first = write(0, null, initial);
+    const consent = checked.verify(await t.approve(), prefix);
+    const nonce = randomBytes(32).toString('hex');
+    const reservation = {
+      startNonce: nonce,
+      admission: f.input.startAdmission,
+      dispatch: { ...checked.dispatch, consent },
+    };
+    const reserved = write(1, first, { ...initial, reservation });
+    if (phase !== 'reserved') {
+      const assignment = fixedAssignment(
+        { directory: base.directory, identity, fingerprint },
+        binding,
+        reservation,
+        reserved,
+      );
+      const sent = { ...initial, reservation, mayHaveSent: true, assignment };
+      const decision = write(2, reserved, sent);
+      if (phase === 'recorded')
+        write(3, decision, { ...sent, origin: { decision, runId: 'original' } });
+    }
+    return { nonce, revoke: revocationPreview(binding).revoke };
+  }
+
   async function trialFixture(
     template: boolean,
     address = '127.0.0.1:7233',
     taskQueue = trialQueue(),
+    historical?: 'reserved' | 'sent' | 'recorded',
   ) {
     const test = await setup(template, 0, { address, namespace: 'default', taskQueue });
     const { open, approve, base, preparation, f } = test;
-    const { revoke } = open().registerPreparation();
-    await approve();
-    const nonce = open().reserve();
     const fingerprint = 'a'.repeat(64);
+    async function enroll() {
+      const { revoke } = open().registerPreparation();
+      await approve();
+      return { revoke, nonce: open().reserve() };
+    }
+    const { revoke, nonce } =
+      historical === undefined
+        ? await enroll()
+        : await writeHistoricalPreparation(test, taskQueue, fingerprint, historical);
     const registration = template ? f.config.registration : f.ordinaryConfig.registration;
     const rights = vi.fn(() => [
       { fingerprint, projectId: 'neutral', start: true, terminate: false },
@@ -4511,16 +4827,23 @@ describe('host preparation', () => {
     return { client, start, getHandle, history, first, runId };
   }
 
-  it.each([false, true])(
-    'keeps v1 reservations readable and revocable without renewed send rights (sent %s)',
-    async (sent) => {
-      // Reproduce the v1 publication and its digest while using the real journal,
-      // consent verification, reservation and (when applicable) send decision.
+  it.each([
+    ['reserved', false],
+    ['sent', false],
+    ['recorded', false],
+    ['reserved', true],
+    ['sent', true],
+    ['recorded', true],
+  ] as const)(
+    'keeps old reservations readable and revocable without renewed send rights (%s, terms %s)',
+    async (phase, terms) => {
+      const sent = phase !== 'reserved';
+      // Only v1 lacks the report terms. Both historical formats lack the side store.
       const humanPolicy = await import('../../src/policy/taskHuman.js');
       const canonical = humanPolicy.taskHumanCanonical;
       const old = vi.spyOn(humanPolicy, 'taskHumanCanonical').mockImplementation((value) => {
         const serialized = canonical(value);
-        if (!serialized.includes('host-start-preparation/2')) return serialized;
+        if (terms || !serialized.includes('host-start-preparation/2')) return serialized;
         const record = JSON.parse(serialized) as Record<string, unknown>;
         const content = (record.content ?? record) as {
           kind: string;
@@ -4531,15 +4854,31 @@ describe('host preparation', () => {
         delete content.summary.reportAvailability;
         return canonical(record);
       });
-      const t = await trialFixture(sent);
+      const t = await trialFixture(sent, undefined, undefined, phase);
       const { open, f, preview, inspect, revoke, nonce } = t;
-      expect(preview.publicationText).toContain('host-start-preparation/1');
+      expect(preview.publicationText).toContain(
+        terms ? 'host-start-preparation/2' : 'host-start-preparation/1',
+      );
       const { client, start, runId } = trialClient(t);
-      if (sent) await t.reopen(client).send(nonce);
       old.mockRestore();
-      expect(inspect().preview.previewDigest).not.toBe(preview.previewDigest);
-      expect(() => open().preview()).toThrow('task-dispatch-origin-conflict');
-      const refusal = sent ? 'task-dispatch-origin-unknown' : 'task-dispatch-origin-conflict';
+      const directory = historyDirectory(t.base.directory);
+      expect(existsSync(directory + '.report')).toBe(false);
+      const { state, recorded: originalReceipt } = readPreparedHistory(directory);
+      expect(state).not.toHaveProperty('report');
+      // Supply the original server history without calling today's sender.
+      if (sent) await start(state.assignment!.workflowType, state.assignment!.options);
+      if (phase === 'recorded') {
+        expect(originalReceipt).toBeTypeOf('string');
+        await expect(t.reopen(client).inspect(nonce)).resolves.toMatchObject({
+          runId,
+          receipt: originalReceipt,
+          revoked: false,
+        });
+      }
+      expect(inspect().preview.previewDigest === preview.previewDigest).toBe(terms);
+      const blocked = terms ? 'task-dispatch-report-unavailable' : 'task-dispatch-origin-conflict';
+      expect(() => open().preview()).toThrow(blocked);
+      const refusal = sent ? 'task-dispatch-origin-unknown' : blocked;
       expect(() => open().reserve()).toThrow(refusal);
       await expect(t.reopen(client).send(nonce)).rejects.toThrow(refusal);
       expect(open().status(null)).toMatchObject({ startNonce: nonce, mayHaveSent: sent });
@@ -4549,6 +4888,7 @@ describe('host preparation', () => {
       if (sent) {
         const recorded = await t.reopen(client).record(nonce);
         expect(recorded).toMatchObject({ runId, revoked: true });
+        if (phase === 'recorded') expect(recorded.receipt).toBe(originalReceipt);
         expect(recorded.receipt).toBeTypeOf('string');
         await expect(t.reopen(client).inspect(nonce)).resolves.toEqual(recorded);
       }

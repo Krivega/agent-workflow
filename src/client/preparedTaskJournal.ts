@@ -53,7 +53,12 @@ export type Evidence = {
   origin: string;
   version: number;
 };
+export type StartReport = {
+  version: 1;
+  messages: null | { publication: ArtifactRef; consent: ArtifactRef };
+};
 export type State = {
+  report?: StartReport;
   preparation?: Evidence;
   binding: Binding;
   transcript: string;
@@ -173,6 +178,16 @@ export function excludeLegacy(home: string, root: string, binding: Binding) {
 // Immutable snapshots and one mandatory head. A torn advance, extra snapshot or
 // missing evidence must never fall back to an earlier permission to send.
 export function readPreparedHistory(directory: string) {
+  return inspectHistory(directory, true);
+}
+
+// For offline report inspection only. Never use this observation as a durable
+// decision. Admission and Run recovery still require the directory barrier.
+export function readStoredHistory(directory: string) {
+  return inspectHistory(directory, false);
+}
+
+function inspectHistory(directory: string, durable: boolean) {
   const head = directory + '.head';
   const next = head + '.next';
   const timing = directory + '.time';
@@ -193,12 +208,29 @@ export function readPreparedHistory(directory: string) {
     let assigned: State | undefined;
     let pinned: State | undefined;
     let consistent = true;
+    let reportConsistent = true;
     for (const [index, name] of names.entries()) {
       const bytes = readPrivateFile(join(directory, name));
       requireContract(name === index + '-' + digest(bytes), unknown);
       const snapshot = object(JSON.parse(bytes.toString()) as unknown);
       requireContract(snapshot.previous === (names[index - 1] ?? null), unknown);
       const current = snapshot.state as State;
+      // Report loss must close new starts without hiding an earlier send or stop.
+      // The only permitted change is pinning both messages at first reservation.
+      if (
+        current.report?.version !== 1 ||
+        (current.report.messages === null) !== (current.reservation === null) ||
+        (latest === undefined
+          ? current.reservation !== null
+          : !same(latest.binding, current.binding) ||
+            latest.transcript !== current.transcript ||
+            !same(latest.identity, current.identity) ||
+            !same(latest.prefix, current.prefix) ||
+            (latest.reservation !== null &&
+              (!same(latest.report, current.report) ||
+                !same(latest.reservation, current.reservation))))
+      )
+        reportConsistent = false;
       if (current.assignment !== undefined) {
         if (!assigned && !same(latest?.reservation, current.reservation)) consistent = false;
         decision ??= name;
@@ -221,7 +253,7 @@ export function readPreparedHistory(directory: string) {
       if (current.receipt !== null) stopped ??= name;
       latest = current;
     }
-    syncDirectory(dirname(head));
+    if (durable) syncDirectory(dirname(head));
     // A successful observation can advance the policy between start decisions.
     // Each verified name commits to the exact predecessor, including its hash.
     const state = latest!;
@@ -246,7 +278,7 @@ export function readPreparedHistory(directory: string) {
       state.receipt = receipt;
     }
     requireContract(state.receipt !== null || !present(timing), unknown);
-    return { names, state, detached, decision, recorded, consistent };
+    return { names, state, detached, decision, recorded, consistent, reportConsistent };
   } catch (cause) {
     throw new Error(unknown, { cause });
   }

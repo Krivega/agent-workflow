@@ -124,6 +124,7 @@ export function inspectHostPreparation(
   }
   return {
     scope,
+    summaryBytes: bytes,
     preview,
     policy,
     verify,

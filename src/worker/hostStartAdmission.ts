@@ -47,6 +47,13 @@ import {
   type PreparedAssignment,
   type PreparedReservation,
 } from '../client/preparedTaskJournal.js';
+import {
+  checkReportParent,
+  retainStartSummary,
+  retainStartMessages,
+  checkStartReport,
+  checkRetainedReport,
+} from './hostStartReport.js';
 import { inspectHostPreparation, type HostPreparation } from './hostStartPreparation.js';
 import {
   preparedAssignment,
@@ -168,7 +175,13 @@ export function hostStartAdmission(settings: {
       requireUnpreparedTask(taskBackendHome(binding.workspace), target.projectId, target.taskId);
     }
   }
-  function append(names: string[], state: State, prohibiting = false) {
+  function append(
+    names: string[],
+    state: State,
+    action: 'start' | 'record' | 'stop' | { summary: Buffer } = 'start',
+  ) {
+    const prohibiting = action === 'stop';
+    const starting = action === 'start' && preparation !== undefined;
     const evidence = state.preparation;
     if (names.length > 0 && !prohibiting) checkedHead(names);
     const head = journal.append(
@@ -176,6 +189,7 @@ export function hostStartAdmission(settings: {
       state,
       (name) => {
         if (evidence?.version !== evidenceVersion) return;
+        if (starting) checkStartReport(directory, state);
         const pin = () =>
           pinPreparedTask(evidence.policy.policy.home, ownerOf(evidence), name, names.length === 0);
         if (!prohibiting) pin();
@@ -191,13 +205,20 @@ export function hostStartAdmission(settings: {
       },
       prohibiting,
     );
-    if (evidence?.version === evidenceVersion && !prohibiting) checkedHead([...names, head]);
+    if (evidence?.version === evidenceVersion && !prohibiting) {
+      // Pin the initial exclusion first. Even a failed summary write must
+      // leave a revocable preparation and prevent fallback to another sender.
+      if (typeof action === 'object') retainStartSummary(directory, action.summary);
+      const current = checkedHead([...names, head]);
+      if (starting || typeof action === 'object') checkRetainedReport(directory, current);
+    }
     return head;
   }
   function checkedHead(names: string[]) {
     const entry = load();
     requireContract(same(entry.names, names), unknown);
     if (entry.state.receipt !== null) requireContract(!uncertain(entry), unknown);
+    return entry;
   }
   function load(accepting = false) {
     const entry = journal.read();
@@ -278,17 +299,21 @@ export function hostStartAdmission(settings: {
   // Remember every successfully observed extension, including on idempotent
   // operations. A later loss cannot be mistaken for the original policy.
   function refresh() {
-    const { names, state } = load();
+    const entry = load();
+    const { names, state } = entry;
     requireContract(supported(state), conflict);
     const checked = inspect(state.preparation);
     if (checked === undefined) return;
     requireContract(state.receipt === null, revoked);
     const next = evidence(checked);
-    if (!same(state.preparation, next)) append(names, { ...state, preparation: next });
-    else requireContract(same(load().names, names), unknown);
+    if (!same(state.preparation, next)) {
+      checkRetainedReport(directory, entry);
+      append(names, { ...state, preparation: next });
+    } else checkRetainedReport(directory, checkedHead(names));
     return checked.preview;
   }
-  function check(state: State) {
+  function check(entry: ReturnType<typeof load>) {
+    const { state } = entry;
     requireContract(state.receipt === null, revoked);
     requireContract(supported(state), conflict);
     requireContract(!state.mayHaveSent, unknown);
@@ -316,7 +341,8 @@ export function hostStartAdmission(settings: {
       state.reservation === null || same(state.reservation.admission, admission),
       conflict,
     );
-    return { admission, dispatch };
+    if (checked !== undefined) checkRetainedReport(directory, entry);
+    return { admission, dispatch, preview: checked?.preview };
   }
   // Both the historical callback and the isolated SDK sender must win this
   // same decision. No recovery path can obtain the right to send it again.
@@ -325,8 +351,9 @@ export function hostStartAdmission(settings: {
     assign: (reservation: PreparedReservation, head: string) => T,
   ) {
     return deciding(() => {
-      const { names, state } = load();
-      const checked = check(state);
+      const entry = load();
+      const { names, state } = entry;
+      const checked = check(entry);
       requireContract(state.reservation?.startNonce === startNonce, conflict);
       const assignment = assign(state.reservation, names.at(-1)!);
       append(names, {
@@ -387,7 +414,7 @@ export function hostStartAdmission(settings: {
           );
           const receipt =
             current.recorded ??
-            (record ? append(current.names, { ...current.state, origin }) : null);
+            (record ? append(current.names, { ...current.state, origin }, 'record') : null);
           return { ...origin, receipt, revoked: current.state.receipt !== null };
         };
         return record ? assigning(finish) : finish();
@@ -435,8 +462,10 @@ export function hostStartAdmission(settings: {
           const checked = inspect();
           const observed = source.read(transcript);
           const initial = checked === undefined ? undefined : evidence(checked);
-          if (initial !== undefined)
+          if (initial !== undefined) {
+            checkReportParent(directory);
             checkPreparedStorage(initial.policy.policy.home, ownerOf(initial));
+          }
           requireUnpreparedTask(
             taskBackendHome(binding.workspace),
             target.projectId,
@@ -447,16 +476,22 @@ export function hostStartAdmission(settings: {
           );
           mkdirSync(directory, { mode: 0o700 });
           syncDirectory(root);
-          append([], {
-            ...(initial === undefined ? {} : { preparation: initial }),
-            binding,
-            transcript,
-            identity: observed.identity,
-            prefix: stamp(observed.bytes),
-            reservation: null,
-            mayHaveSent: false,
-            receipt: null,
-          });
+          append(
+            [],
+            {
+              ...(initial === undefined
+                ? {}
+                : { preparation: initial, report: { version: 1, messages: null } }),
+              binding,
+              transcript,
+              identity: observed.identity,
+              prefix: stamp(observed.bytes),
+              reservation: null,
+              mayHaveSent: false,
+              receipt: null,
+            },
+            checked === undefined ? 'start' : { summary: checked.summaryBytes },
+          );
         }
         return { ...preview };
       });
@@ -468,14 +503,19 @@ export function hostStartAdmission(settings: {
     },
     reserve() {
       return deciding(() => {
-        const { names, state } = load();
+        const entry = load();
+        const { names, state } = entry;
         const previous = state.preparation;
-        const { admission, dispatch } = check(state);
+        const { admission, dispatch, preview } = check(entry);
         if (state.reservation !== null) {
           if (!same(previous, state.preparation)) append(names, state);
-          else requireContract(same(load().names, names), unknown);
+          else {
+            const current = checkedHead(names);
+            if (preview !== undefined) checkRetainedReport(directory, current);
+          }
           return state.reservation.startNonce;
         }
+        if (preview !== undefined) state.report = retainStartMessages(directory, preview);
         const startNonce = randomBytes(32).toString('hex');
         append(names, { ...state, reservation: { startNonce, admission, dispatch } });
         return startNonce;
@@ -502,8 +542,9 @@ export function hostStartAdmission(settings: {
         : send(startNonce, admission, dispatch);
     },
     beginEffect<T>(startNonce: string, begin: () => T) {
-      return locked(() => {
-        const { state } = load();
+      return deciding(() => {
+        const entry = load();
+        const { state } = entry;
         requireContract(
           supported(state) &&
             state.receipt === null &&
@@ -512,6 +553,7 @@ export function hostStartAdmission(settings: {
             state.reservation?.startNonce === startNonce,
           unknown,
         );
+        if (preparation !== undefined) checkRetainedReport(directory, entry);
         return begin();
       });
     },
@@ -562,7 +604,7 @@ export function hostStartAdmission(settings: {
             hash,
             true,
           );
-        } else append(names, { ...state, receipt }, true);
+        } else append(names, { ...state, receipt }, 'stop');
         const accepted = load(true);
         const stored = accepted.state.receipt!;
         try {
@@ -628,11 +670,21 @@ export function hostStartAdmission(settings: {
           const unsupported = !supported(state);
           const obsolete =
             state.preparation !== undefined && state.preparation.version !== evidenceVersion;
-          const restriction = obsolete
-            ? ' Доказательство подготовки устарело. Новые действия запрещены.'
-            : unsupported
-              ? ' В этом режиме отправитель не может начать новые действия.'
-              : '';
+          let missingReport = false;
+          if (state.preparation?.version === evidenceVersion) {
+            try {
+              checkRetainedReport(directory, entry);
+            } catch {
+              missingReport = true;
+            }
+          }
+          const restriction = missingReport
+            ? ' Материалы подготовки не подтверждены. Новый запуск запрещён. Сохраните записи и сверьте первичные источники.'
+            : obsolete
+              ? ' Доказательство подготовки устарело. Новые действия запрещены.'
+              : unsupported
+                ? ' В этом режиме отправитель не может начать новые действия.'
+                : '';
           const origin =
             state.origin === undefined
               ? ''
@@ -645,7 +697,7 @@ export function hostStartAdmission(settings: {
               (state.reservation === null
                 ? ''
                 : ' Сверьте номер ' + state.reservation.startNonce + '.') +
-              (obsolete
+              (obsolete || missingReport
                 ? ''
                 : unsupported
                   ? ' В совместимом режиме запуск ещё возможен.'
@@ -653,7 +705,7 @@ export function hostStartAdmission(settings: {
           return {
             unknown: false,
             receipt,
-            hold: receipt !== null || unsupported,
+            hold: receipt !== null || unsupported || missingReport,
             mayHaveSent: state.mayHaveSent,
             startNonce: state.reservation?.startNonce ?? null,
             message:
