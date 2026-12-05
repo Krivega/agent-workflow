@@ -2221,12 +2221,13 @@ describe('dispatch instance pin', () => {
   it('refuses extra records, missing predecessors, a divergent mirror and changed authority during publication', () => {
     const f = durableFixture();
     const publish = files.publishFile;
-    vi.spyOn(files, 'publishFile').mockImplementationOnce((...args) => {
+    vi.spyOn(files, 'publishFile').mockImplementation((...args) => {
       publish(...args);
-      f.current.policyOwner = 'other';
+      if (args[0].startsWith(f.options.witness + '/')) f.current.policyOwner = 'other';
     });
     expect(() => f.host.select(f.genesis)).toThrow();
     f.current.policyOwner = 'owner';
+    vi.mocked(files.publishFile).mockRestore();
     const [first, last] = readdirSync(f.options.witness).sort();
     const digest = files.digest(readFileSync(join(f.options.witness, last!)));
     f.host.repair(digest);
@@ -2289,6 +2290,157 @@ describe('dispatch instance pin', () => {
     unlinkSync(join(f.options.witness, last));
     expect(() => f.host.repair(before)).toThrow();
     await expect(f.check()).rejects.toThrow();
+  });
+
+  it('keeps a witnessed invalidation closed after mirror failure and rollback of the witness alone', async () => {
+    const f = durableFixture();
+    f.host.select(f.genesis);
+    await advance(f.pin());
+    const before = f.host.head();
+    const stale = await advance(f.check());
+    const publish = files.publishFile;
+    vi.spyOn(files, 'publishFile').mockImplementation((...args) => {
+      if (args[0].startsWith(f.options.store + '/')) throw Error('mirror failed');
+      publish(...args);
+    });
+    expect(() => f.host.invalidate(before)).toThrow('mirror failed');
+    vi.mocked(files.publishFile).mockRestore();
+    const name = readdirSync(f.options.witness).sort().at(-1)!;
+    const path = join(f.options.witness, name);
+    const closed = files.digest(readFileSync(path));
+    renameSync(path, f.options.witness + '-retained');
+    expect(() => stale(f.host.directory, f.entry)).toThrow();
+    await expect(f.check()).rejects.toThrow();
+    expect(() => f.host.repair(before)).toThrow();
+    expect(f.host.repair(closed)).toBe(closed);
+    await expect(f.check()).rejects.toThrow();
+    expect(() => f.host.select(closed)).toThrow();
+    f.current.protection = 'later';
+    f.host.select(closed);
+    await advance(f.pin());
+  });
+
+  it('syncs a stranded local receipt before committing its retirement and retries after failure', async () => {
+    const f = durableFixture();
+    const selected = f.host.select(f.genesis);
+    const sync = files.syncDirectory;
+    const fail = vi.spyOn(files, 'syncDirectory').mockImplementation((root) => {
+      if (root === f.host.directory && existsSync(f.receipt(1))) throw Error('unsynced receipt');
+      sync(root);
+    });
+    await advance(expect(f.pin()).rejects.toThrow('unsynced receipt'));
+    const orphan = files.digest(readFileSync(f.receipt(1)));
+    fail.mockRestore();
+    const read = files.readPrivateFile;
+    let checked = false;
+    vi.spyOn(files, 'readPrivateFile').mockImplementation((path) => {
+      if (path === f.receipt(1)) checked = true;
+      return read(path);
+    });
+    const failAfterRead = vi.spyOn(files, 'syncDirectory').mockImplementation((root) => {
+      if (checked && root === f.host.directory) throw Error('unsynced receipt');
+      sync(root);
+    });
+    expect(() => f.host.invalidate(selected, orphan)).toThrow('unsynced receipt');
+    failAfterRead.mockRestore();
+    expect(f.reopen().head()).toBe(selected);
+    const closed = f.host.invalidate(selected, orphan);
+    f.current.protection = 'later';
+    f.host.select(closed);
+    expect(f.host.current()).toMatchObject({
+      previous: orphan,
+      generation: 2,
+      receiptSha256: null,
+    });
+  });
+
+  it('completes only the exact stranded closure before the witness, including an orphan', async () => {
+    const f = durableFixture();
+    f.as('operator');
+    const selected = f.host.select(f.genesis);
+    const publish = files.publishFile;
+    vi.spyOn(files, 'publishFile').mockImplementationOnce((...args) => {
+      publish(...args);
+      f.current.operators = [];
+    });
+    await advance(expect(f.pin()).rejects.toThrow());
+    f.as('owner');
+    const orphan = files.digest(readFileSync(f.receipt(1)));
+    vi.spyOn(files, 'publishFile').mockImplementation((...args) => {
+      if (args[0].startsWith(f.options.witness + '/')) throw Error('no witness');
+      publish(...args);
+    });
+    expect(() => f.host.invalidate(selected, orphan)).toThrow('no witness');
+    vi.mocked(files.publishFile).mockRestore();
+    const intent = readdirSync(f.host.directory).find((name) =>
+      name.startsWith('dispatch-intent-2-'),
+    )!;
+    const expected = files.digest(readFileSync(join(f.host.directory, intent)));
+    expect(() => f.reopen().head()).toThrow();
+    expect(() => f.host.repair(selected)).toThrow();
+    renameSync(f.receipt(1), f.receipt(1) + '.saved');
+    writeFileSync(f.receipt(1), 'changed', { mode: 0o600 });
+    expect(() => f.host.repair(expected)).toThrow();
+    renameSync(f.receipt(1), f.receipt(1) + '.changed');
+    renameSync(f.receipt(1) + '.saved', f.receipt(1));
+    expect(f.host.repair(expected)).toBe(expected);
+    await expect(f.check()).rejects.toThrow();
+    f.current.protection = 'replacement';
+    f.host.select(expected);
+    expect(f.host.current()).toMatchObject({
+      generation: 2,
+      previous: orphan,
+      receiptSha256: null,
+    });
+  });
+
+  it('retires a pending selection without a local receipt even when only its closure intent survived', () => {
+    const f = durableFixture();
+    const selected = f.host.select(f.genesis);
+    const publish = files.publishFile;
+    vi.spyOn(files, 'publishFile').mockImplementation((...args) => {
+      if (args[0].startsWith(f.options.witness + '/')) throw Error('no witness');
+      publish(...args);
+    });
+    expect(() => f.host.invalidate(selected)).toThrow('no witness');
+    vi.mocked(files.publishFile).mockRestore();
+    const intent = readdirSync(f.host.directory).find((name) =>
+      name.startsWith('dispatch-intent-2-'),
+    )!;
+    const expected = files.digest(readFileSync(join(f.host.directory, intent)));
+    expect(f.host.repair(expected)).toBe(expected);
+    expect(() => f.host.current()).toThrow();
+    f.current.protection = 'later';
+    f.host.select(expected);
+    expect(f.host.current()).toMatchObject({ generation: 1, previous: null, receiptSha256: null });
+  });
+
+  it('never promotes a confirmation intent without the primary witness or accepts a missing sender intent', async () => {
+    const f = durableFixture();
+    f.host.select(f.genesis);
+    const publish = files.publishFile;
+    vi.spyOn(files, 'publishFile').mockImplementation((...args) => {
+      if (args[0].startsWith(f.options.witness + '/')) throw Error('no witness');
+      publish(...args);
+    });
+    await advance(expect(f.pin()).rejects.toThrow('no witness'));
+    vi.mocked(files.publishFile).mockRestore();
+    const intent = readdirSync(f.host.directory).find((name) =>
+      name.startsWith('dispatch-intent-2-'),
+    )!;
+    const expected = files.digest(readFileSync(join(f.host.directory, intent)));
+    expect(() => f.host.repair(expected)).toThrow();
+    await expect(f.check()).rejects.toThrow();
+    const initial = join(f.host.directory, 'dispatch-intent-0-' + f.genesis);
+    unlinkSync(initial);
+    expect(() => f.reopen().head()).toThrow();
+    expect(() =>
+      initializeDispatchInstanceStore({
+        ...f.options,
+        store: f.options.store + '2',
+        witness: f.options.witness + '2',
+      }),
+    ).toThrow();
   });
 
   it('requires the explicitly assigned operator through publication and later use', async () => {

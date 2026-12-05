@@ -106,18 +106,31 @@ function encode(record: Decision, index: number): Entry {
   return { record, hash, name: index + '-' + hash, bytes };
 }
 
+const intentPrefix = 'dispatch-intent-';
+function intentNames(directory: string) {
+  return readdirSync(directory).filter((name) => name.toLowerCase().startsWith(intentPrefix));
+}
+
 function readHistory(settings: Settings, genesis: string, repair = false) {
   const locations = roots(settings);
+  const intents = intentNames(settings.directory);
+  const indexed = new Map(
+    intents.map((file) => {
+      requireContract(file.startsWith(intentPrefix), conflict);
+      const name = file.slice(intentPrefix.length);
+      return [name.split('-')[0], name];
+    }),
+  );
   const witnesses = readdirSync(settings.witness);
-  const indexed = new Map(witnesses.map((name) => [name.split('-')[0], name]));
+  const primary = new Set(witnesses);
   const mirrors = readdirSync(settings.store);
   const stored = new Set(mirrors);
-  const count = witnesses.length;
+  const count = intents.length;
   const entries: Entry[] = [];
   for (let index = 0; index < count; index++) {
     const name = indexed.get(String(index));
     requireContract(name, conflict);
-    const bytes = readDispatchFile(join(settings.witness, name)).bytes;
+    const bytes = readDispatchFile(join(settings.directory, intentPrefix + name)).bytes;
     const record = JSON.parse(bytes.toString()) as Decision;
     const entry = encode(record, index);
     const previous = entries.at(-1);
@@ -130,18 +143,25 @@ function readHistory(settings: Settings, genesis: string, repair = false) {
         (previous ? record.hostId === previous.record.hostId : entry.hash === genesis),
       conflict,
     );
+    const finalRepair = repair && index === count - 1;
+    if (primary.delete(name)) {
+      requireContract(readDispatchFile(join(settings.witness, name)).bytes.equals(bytes), conflict);
+    } else
+      requireContract(finalRepair && record.action === 'invalidate' && !stored.has(name), conflict);
     if (stored.delete(name)) {
       requireContract(readDispatchFile(join(settings.store, name)).bytes.equals(bytes), conflict);
-    } else requireContract(repair && index === count - 1, conflict);
+    } else requireContract(finalRepair, conflict);
     entries.push(entry);
   }
-  requireContract(entries.length > 0 && stored.size === 0, conflict);
+  requireContract(entries.length > 0 && primary.size === 0 && stored.size === 0, conflict);
   // A previous writer may have lost the reply after linking the final name
   // but before syncing its directory. Reestablish durability even on retry.
+  syncDirectory(settings.directory);
   syncDirectory(settings.witness);
   syncDirectory(settings.store);
   requireContract(
     same(roots(settings), locations) &&
+      same(new Set(intentNames(settings.directory)), new Set(intents)) &&
       same(new Set(readdirSync(settings.witness)), new Set(witnesses)) &&
       same(new Set(readdirSync(settings.store)), new Set(mirrors)),
     conflict,
@@ -149,19 +169,19 @@ function readHistory(settings: Settings, genesis: string, repair = false) {
   return entries;
 }
 
-function publish(root: string, entry: Entry) {
-  publishFile(join(root, entry.name), entry.bytes);
+function publish(root: string, entry: Entry, prefix = '') {
+  publishFile(join(root, prefix + entry.name), entry.bytes);
   syncDirectory(root);
 }
 
-// The witness is the primary decision. A reader needs both complete copies.
-// An interrupted mirror cannot expose either the old or the new permission.
+// The sender's intent must survive before the witness decides. If the mirror
+// write fails, rolling back the witness alone must not revive the previous pin.
 function append(settings: Settings, entries: Entry[], record: Decision, check: () => void) {
   const next = encode(record, entries.length);
-  for (const root of [settings.witness, settings.store]) {
+  for (const root of [settings.directory, settings.witness, settings.store]) {
     check();
     requireContract(same(roots(settings), record.roots), conflict);
-    publish(root, next);
+    publish(root, next, root === settings.directory ? intentPrefix : '');
   }
   check();
   const genesis = entries[0]?.hash ?? next.hash;
@@ -171,7 +191,7 @@ function append(settings: Settings, entries: Entry[], record: Decision, check: (
 
 // Provision once, on independently confirmed virgin storage. Retain the
 // returned genesis outside both roots. Opening never bootstraps a lost store.
-// Coordinated rollback of both complete copies needs external exclusion.
+// Coordinated rollback of the complete history needs external exclusion.
 export function initializeDispatchInstanceStore(sourceSettings: Settings) {
   const settings = bindPaths(sourceSettings);
   const { directory, store, witness } = settings;
@@ -180,7 +200,7 @@ export function initializeDispatchInstanceStore(sourceSettings: Settings) {
   return withAdmissionLock(directory, () => {
     const source = writer(settings, true);
     const { policy, actor } = source;
-    requireContract(store !== witness, conflict);
+    requireContract(store !== witness && intentNames(directory).length === 0, conflict);
     for (const path of [store, witness]) {
       requireContract(
         resolve(path) === path && !lstatSync(path, { throwIfNoEntry: false }),
@@ -245,6 +265,21 @@ export function dispatchInstanceStore(sourceSettings: Settings & { genesis: stri
   }
   const current = () => state(history().at(-1)!.record, authority(settings));
 
+  // An orphan can be visible after link even if the original directory sync
+  // failed. Do not spend this generation until that exact receipt is durable.
+  function retirement(old: Decision, abandoned: string | null) {
+    requireContract(old.observationSha256 !== null && !(old.receiptSha256 && abandoned), conflict);
+    const path = join(directory, 'dispatch-pin-' + old.generation);
+    const previous = old.receiptSha256 ?? abandoned;
+    if (previous === null) {
+      requireContract(!lstatSync(path, { throwIfNoEntry: false }), conflict);
+      return { generation: old.generation, previous: old.previous };
+    }
+    requireContract(digest(readDispatchFile(path).bytes) === previous, conflict);
+    syncDirectory(directory);
+    return { generation: old.generation + 1, previous };
+  }
+
   function transition(action: 'select' | 'invalidate', expected: string, abandoned: string | null) {
     return withAdmissionLock(directory, () => {
       const source = writer(settings);
@@ -292,22 +327,10 @@ export function dispatchInstanceStore(sourceSettings: Settings & { genesis: stri
         );
         next.observationSha256 = policy.observationSha256;
       } else {
-        requireContract(
-          old.observationSha256 !== null && !(old.receiptSha256 && abandoned),
-          conflict,
-        );
         // A locally published, unconfirmed receipt may survive the loss of
         // delegation. Preserve its exact independently reconciled bytes as
         // history only. Never promote it to a confirmed head.
-        const path = join(directory, 'dispatch-pin-' + old.generation);
-        const previous = old.receiptSha256 ?? abandoned;
-        if (previous === null)
-          requireContract(!lstatSync(path, { throwIfNoEntry: false }), conflict);
-        else {
-          requireContract(digest(readDispatchFile(path).bytes) === previous, conflict);
-          next.generation++;
-          next.previous = previous;
-        }
+        Object.assign(next, retirement(old, abandoned));
       }
       if (retry) {
         requireContract(same(last.record, next), conflict);
@@ -355,19 +378,49 @@ export function dispatchInstanceStore(sourceSettings: Settings & { genesis: stri
         { directory, current, authenticatedActor: () => settings.authenticatedActor(), confirm },
         deadline,
       ),
-    // Only after independent reconciliation of the witness's exact head.
-    // Repair the last mirror write, never infer a decision from the mirror.
+    // Only after independent reconciliation of the exact outcome. Without
+    // the witness, only a final closure can be completed, never a grant.
     repair(expected: string) {
       return withAdmissionLock(directory, () => {
         const source = writer(settings, true);
-        const last = readHistory(settings, genesis, true).at(-1)!;
+        const entries = readHistory(settings, genesis, true);
+        const last = entries.at(-1)!;
         requireContract(
           last.hash === expected && last.record.hostId === source.policy.hostId,
           conflict,
         );
+        const check = () =>
+          requireContract(
+            same(writer(settings, true), source) && same(roots(settings), last.record.roots),
+            conflict,
+          );
+        if (!lstatSync(join(settings.witness, last.name), { throwIfNoEntry: false })) {
+          const old = entries.at(-2)?.record;
+          const closed = last.record;
+          requireContract(
+            old &&
+              closed.action === 'invalidate' &&
+              closed.observationSha256 === null &&
+              closed.receiptSha256 === null,
+            conflict,
+          );
+          const orphan =
+            old.receiptSha256 === null && closed.generation !== old.generation
+              ? closed.previous
+              : null;
+          const next = retirement(old, orphan);
+          requireContract(
+            next.generation === closed.generation && next.previous === closed.previous,
+            conflict,
+          );
+          check();
+          publish(settings.witness, last);
+        }
         const path = join(settings.store, last.name);
+        check();
         if (!lstatSync(path, { throwIfNoEntry: false })) publish(settings.store, last);
-        requireContract(same(writer(settings, true), source) && head() === expected, conflict);
+        check();
+        requireContract(head() === expected, conflict);
         return expected;
       });
     },
