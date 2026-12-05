@@ -1,5 +1,5 @@
 import { dispatchQueue } from '../adapters/project/taskDispatchTransport.js';
-import type { LocalProjectRegistration } from '../contracts/preparation.js';
+import { taskDispatchRoles, type LocalProjectRegistration } from '../contracts/preparation.js';
 import { requireContract } from '../contracts/project.js';
 
 export function hostQueues(
@@ -29,6 +29,11 @@ export function hostQueues(
   for (const { registration } of projects) {
     const endpoint = registration.taskDispatch;
     for (const role of Object.keys(endpoint?.roleQueues ?? {})) {
+      // dispatchQueue also routes primary workflows, which cannot be assigned as roles.
+      requireContract(
+        taskDispatchRoles.some((allowed) => allowed === role),
+        'task-dispatch-role-queues',
+      );
       const queue = dispatchQueue(endpoint, primary, role);
       if (role === 'FinalizationWorkflow') {
         // Each finalization Worker binds one registration.

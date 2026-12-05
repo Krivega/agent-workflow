@@ -113,6 +113,9 @@ async function fixture(clientVersion = '0.154.0') {
 describe('shared reader host', () => {
   it.each(
     [
+      // JavaScript callers can supply extra keys alongside a valid role.
+      [{ ReviewWorkflow: 'reviews', LocalTaskWorkflow: 'wrong' }],
+      [{ ReviewWorkflow: 'reviews', PreparationWorkflow: 'wrong' }],
       [{ ReviewWorkflow: 'primary' }],
       [{ ReviewWorkflow: '\ud800' }, { AuditWorkflow: '\ufffd.control' }],
       [{ ReviewWorkflow: 'primary.control' }],
