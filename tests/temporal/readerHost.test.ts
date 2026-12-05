@@ -53,7 +53,8 @@ import { readerExecution } from '../../src/policy/readerExecution.js';
 const sdk = vi.hoisted(() => ({
   execution: { workflowId: 'fixture', runId: 'run' } as
     { workflowId: string; runId: string } | undefined,
-  sleep: vi.fn<() => Promise<void>>(),
+  abort: new AbortController(),
+  sleep: vi.fn<(ms: number) => Promise<void>>(),
   create: vi.fn<(_options: WorkerOptions) => Promise<ReturnType<typeof fakeWorker>>>(),
 }));
 vi.mock('@temporalio/activity', () => ({
@@ -61,7 +62,7 @@ vi.mock('@temporalio/activity', () => ({
     current: () => ({
       heartbeat() {},
       sleep: sdk.sleep,
-      cancellationSignal: new AbortController().signal,
+      cancellationSignal: sdk.abort.signal,
       info: { workflowExecution: sdk.execution, activityId: 'writer' },
     }),
   },
@@ -76,6 +77,7 @@ function fakeWorker() {
 }
 beforeEach(() => {
   vi.resetAllMocks();
+  sdk.abort = new AbortController();
   sdk.execution = { workflowId: 'fixture', runId: 'run' };
   sdk.create.mockImplementation(async () => fakeWorker());
 });
@@ -352,7 +354,24 @@ describe('shared reader host', () => {
       );
       expect(existsSync(lock)).toBe(true);
       expect(existsSync(gate)).toBe(false);
-      sdk.sleep.mockImplementationOnce(async () => {
+      let now = 0;
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+      try {
+        sdk.sleep.mockClear().mockImplementation(async () => {
+          now += 2001;
+        });
+        await expect(controls().prepareTaskExecution(input)).rejects.toThrow(
+          'task-budget-operation-pending',
+        );
+        expect(sdk.sleep).toHaveBeenCalledTimes(1);
+      } finally {
+        clock.mockRestore();
+      }
+      let elapsed = 0;
+      sdk.sleep.mockImplementation(async (ms) => {
+        await new Promise((resolve) => setTimeout(resolve, ms));
+        elapsed += ms;
+        if (elapsed < 450) return;
         rmdirSync(lock);
         readerBudget(directory, 1)(files.digest('last'), files.digest('request'));
       });
@@ -420,6 +439,52 @@ describe('shared reader host', () => {
       await expect(controls.prepareTaskExecution(input)).rejects.toThrow('invalid-identifier');
       sdk.execution = { workflowId: 'fixture', runId: 'run' };
       await expect(controls.prepareTaskExecution(input)).resolves.toHaveProperty('sha256');
+    });
+  });
+  it.each(['cancel', 'owner'])('blocks late %s during the final ledger read', async (mode) => {
+    const f = substantialTaskFixture(),
+      root = join(f.root, 'managed'),
+      owner = join(root, 'host-owner'),
+      input: ManagedTaskInput = {
+        ...f.substantialInput,
+        schemaVersion: 11,
+        continuation: { attempt: 0, previous: null },
+      },
+      host = await createReaderHost(
+        connection,
+        'q',
+        'w',
+        [{ registration: f.registration, rpc: f.rpc, authority: f.authority, localTasks: f.host }],
+        f.profile,
+        root,
+        1,
+      ),
+      controls = sdk.create.mock.calls.at(-2)![0].activities as TaskExecutionControls;
+    await host.runUntil(async () => {
+      const original = readFileSync(owner),
+        read = files.readPrivateFile;
+      let reads = 0;
+      const changed = vi.spyOn(files, 'readPrivateFile').mockImplementation((path) => {
+        const bytes = read(path);
+        if (path === join(root, 'turn-credits', 'limit') && ++reads === 2) {
+          if (mode === 'cancel') sdk.abort.abort(new CancelledFailure('late cancellation'));
+          else writeFileSync(owner, 'changed');
+        }
+        return bytes;
+      });
+      try {
+        await expect(controls.prepareTaskExecution(input)).rejects.toThrow(
+          mode === 'cancel' ? 'late cancellation' : 'reader-host-owner-changed',
+        );
+        expect(
+          existsSync(
+            join(host.taskAdmissionsDirectory!, files.digest(taskAdmissionIdentity(input))),
+          ),
+        ).toBe(false);
+      } finally {
+        changed.mockRestore();
+        writeFileSync(owner, original);
+      }
     });
   });
   it('reopens the same host root with retained task evidence and the original spent credit', async () => {

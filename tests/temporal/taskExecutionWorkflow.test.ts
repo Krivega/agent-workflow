@@ -1,3 +1,11 @@
+import { existsSync, mkdirSync, rmdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { Context } from '@temporalio/activity';
+import { Worker, type NativeConnection } from '@temporalio/worker';
+import { createReaderHost } from '../../src/worker/readerHost.js';
+import { taskGateBinding } from '../../src/adapters/project/taskGate.js';
+import { taskFiles } from '../../src/adapters/project/taskFiles.js';
+import { readerExecution } from '../../src/policy/readerExecution.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   LocalTaskActivities,
@@ -252,6 +260,9 @@ function fixture() {
         phase: string;
         attempt: number;
         waiting: boolean;
+        held: typeof f.proof | null;
+        error: string;
+        budgetFailure: string;
       },
     control = (c: PayloadReaderCommand) =>
       sdk.handlers.get('taskExecutionControl')!(c) as Promise<ReaderCommandAck>;
@@ -1329,6 +1340,109 @@ describe('active task Workflow interruption and draining', () => {
       budgetFailure: 'Error: task-budget-rewound',
     });
     expect(sdk.executeChild).not.toHaveBeenCalled();
+  });
+  it('reconciles usage but cannot resume without the first preparation seal and can still cancel', async () => {
+    const f = fixture(),
+      root = join(f.root, 'host'),
+      lock = join(root, 'turn-credits', 'lock'),
+      gate = taskGateBinding(
+        f.input,
+        taskFiles(f.registration.artifactRoot).binding(f.workspace),
+        readerExecution(f.host.profile).profile,
+        f.registration.artifactRoot,
+        'unused',
+      ).directory,
+      seal = join(gate, 'execution-admission.json'),
+      sleep = vi.fn(async () => {});
+    vi.spyOn(Context, 'current').mockReturnValue({
+      heartbeat() {},
+      sleep,
+      cancellationSignal: new AbortController().signal,
+      info: { workflowExecution: { workflowId: 'aw/task/neutral/one', runId: 'run' } },
+    } as unknown as Context);
+    const create = vi.spyOn(Worker, 'create').mockImplementation(async () => {
+      const end = deferred<void>();
+      return { run: () => end.promise, shutdown: () => end.resolve(undefined) } as Worker;
+    });
+    const host = await createReaderHost(
+        {} as NativeConnection,
+        'q',
+        'unused',
+        [{ registration: f.registration, rpc: f.rpc, authority: f.authority, localTasks: f.host }],
+        f.profile,
+        root,
+        1,
+      ),
+      controls = create.mock.calls[0]![0].activities as TaskExecutionControls & LocalTaskControls;
+    sdk.prepareTaskExecution.mockImplementation(controls.prepareTaskExecution);
+    sdk.stopLocalTask.mockImplementation(controls.stopLocalTask);
+    sdk.holdTaskExecution.mockImplementation(controls.holdTaskExecution);
+    sdk.captureTaskExecutionBudget.mockImplementation(controls.captureTaskExecutionBudget);
+    sdk.findTaskExecutionCommand.mockImplementation(controls.findTaskExecutionCommand);
+    sdk.resumeTaskExecution.mockImplementation(controls.resumeTaskExecution);
+    sdk.interruptTaskExecution.mockImplementation(controls.interruptTaskExecution);
+    await host.runUntil(async () => {
+      mkdirSync(lock);
+      const run = ManagedTaskWorkflow(f.input);
+      await until(() => f.status().waiting);
+      expect(f.status()).toMatchObject({ phase: 'waiting-human', budget: null });
+      expect(f.status().budgetFailure).toContain('task-budget-operation-pending');
+      expect(f.status().error).toContain('task-budget-operation-pending');
+      expect(existsSync(lock)).toBe(true);
+      expect(existsSync(seal)).toBe(false);
+      const stop = (await sdk.stopLocalTask.mock.results[0]!.value) as typeof f.proof;
+      expect(JSON.parse(f.store.read(stop).toString())).toMatchObject({
+        kind: 'task-not-started',
+        confirmed: true,
+      });
+      const held = f.status().held!;
+      expect(JSON.parse(f.store.read(held).toString())).toMatchObject({
+        kind: 'task-execution-held',
+        stopped: stop,
+        progress: { phase: 'admitting', records: [] },
+      });
+      rmdirSync(lock);
+      sdk.handlers.get('localTaskReconcile')!();
+      await until(
+        () => sdk.captureTaskExecutionBudget.mock.calls.length === 2 && sdk.watches.length > 0,
+      );
+      expect(f.status()).toMatchObject({
+        phase: 'waiting-human',
+        budget: { limit: 1, used: 0 },
+        budgetFailure: '',
+        held,
+      });
+      const resume = makeTaskExecutionCommand({
+        ...f.executionCommand('resume', 0),
+        payload: f.save({
+          schemaVersion: 1,
+          kind: 'task-execution-resume',
+          held,
+          admission: f.input.admission,
+        }),
+      });
+      await expect(f.control(resume)).rejects.toThrow('execution-admission.json');
+      expect(f.status()).toMatchObject({ phase: 'waiting-human', revision: 0, held });
+      const cancel = makeTaskExecutionCommand({
+        ...f.executionCommand('cancel', 0),
+        payload: f.save({
+          schemaVersion: 1,
+          kind: 'task-interruption',
+          reason: 'Cancel the unstarted task',
+        }),
+      });
+      await f.control(cancel);
+      expect(await run).toMatchObject({
+        status: 'cancelled',
+        held,
+        stop,
+        budget: { limit: 1, used: 0 },
+      });
+      expect(existsSync(seal)).toBe(false);
+      expect(sdk.prepareTaskExecution).toHaveBeenCalledTimes(1);
+      expect(sdk.prepareSubstantialPlanning).not.toHaveBeenCalled();
+      expect(sleep).toHaveBeenCalledTimes(20);
+    });
   });
   it.each([true, false])(
     'reconciles an unknown held budget only with the recorded patch: %s',

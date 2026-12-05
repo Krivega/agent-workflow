@@ -702,6 +702,8 @@ export async function createReaderHost(
       prepareTaskExecution(input) {
         return readerHeartbeat(async () => {
           const context = Context.current();
+          // Allow a slow fsync without consuming most of the one-minute control Activity.
+          const deadline = performance.now() + 2000;
           for (let attempt = 0; ; attempt++) {
             const controls = task(input).executionControls;
             if (input.schemaVersion !== 11 && input.schemaVersion !== 12)
@@ -712,10 +714,14 @@ export async function createReaderHost(
               inspectTaskBudgetForRun(budget, context.info.workflowExecution?.runId);
             } catch (error) {
               // Only reread a busy ledger. Never retry preparation or remove another writer's lock.
-              if (!(error instanceof TaskBudgetBusy) || attempt === 5) throw error;
-              await context.sleep(10);
+              const remaining = Math.floor(deadline - performance.now());
+              if (!(error instanceof TaskBudgetBusy) || attempt === 20 || remaining <= 0)
+                throw error;
+              await context.sleep(Math.min(100, remaining));
               continue;
             }
+            assertOwner();
+            context.cancellationSignal.throwIfAborted();
             return controls.prepareTaskExecution(input);
           }
         });
