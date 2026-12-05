@@ -1,3 +1,11 @@
+import { parsePreparedTaskRegistration } from '../../src/client/preparedTaskRegistration.js';
+import { Connection } from '@temporalio/client';
+import {
+  pinDispatchInstance,
+  checkDispatchInstance,
+  parseDispatchObservation,
+  type DispatchInstanceState,
+} from '../../src/worker/dispatchInstance.js';
 import {
   observePollerProgress,
   observePollers,
@@ -1800,5 +1808,400 @@ describe('Temporal poller observation', () => {
         observePollerTimes({ describeTaskQueue }, configuration, owner),
       ).rejects.toThrow();
     }
+  });
+});
+
+describe('dispatch instance pin', () => {
+  const owner = { pid: 123, id: '12345678-1234-4234-8234-123456789abc' };
+  const local = {
+    schemaVersion: 1,
+    address: 'server:7233',
+    namespace: 'target',
+    taskQueue: 'main',
+    pollers: [{ taskQueue: 'main', type: 'Workflow' }],
+    registrationsSha256: 'b'.repeat(64),
+  };
+  const configuration = { ...local, configurationSha256: 'a'.repeat(64) };
+  const identity = '123@aw-' + owner.id + '-' + configuration.configurationSha256;
+  const row = {
+    kind: 'worker-update-observation',
+    schemaVersion: 1,
+    archiveSha256: 'c'.repeat(64),
+    lockfileSha256: 'd'.repeat(64),
+    configuration,
+    owner,
+    identity,
+    others: [{ ...local.pollers[0], identities: ['earlier'] }],
+  };
+  const bytes = Buffer.from(JSON.stringify(row) + '\n');
+
+  it('shares the exact updater line with the packaged observer', () => {
+    const parse = (input: Buffer) => parseDispatchObservation(input, files.digest(input), local);
+    expect(parse(bytes)).toMatchObject({ configuration, owner, historicalOtherPairs: 1 });
+    expect(() => parse(bytes.subarray(0, -1))).toThrow();
+    expect(() => parseDispatchObservation(bytes, 'e'.repeat(64), local)).toThrow();
+    for (const change of [
+      { archiveSha256: 'invalid' },
+      { others: {} },
+      { others: [...row.others, ...row.others] },
+      { others: [{ ...row.others[0], taskQueue: 'unknown' }] },
+      ...[null, [], ['a', 'a'], [identity], ['\ud800']].map((identities) => ({
+        others: [{ ...row.others[0], identities }],
+      })),
+    ])
+      expect(() => parse(Buffer.from(JSON.stringify({ ...row, ...change }) + '\n'))).toThrow();
+  });
+
+  function fixture() {
+    const f = controlFixture();
+    const directory = files.privateDirectory(join(f.root, 'sender'));
+    const route = {
+      taskQueue: local.taskQueue,
+      namespace: local.namespace,
+      address: local.address,
+    };
+    const { registration } = parsePreparedTaskRegistration(
+      { schemaVersion: 1, ...route, registration: { ...f.registration, taskBackend: 'required' } },
+      f.workspace,
+    );
+    const entry = { registration, threadId: 'thread', route };
+    const currentConfiguration = {
+      ...configuration,
+      pollers: [
+        ...local.pollers,
+        { taskQueue: 'main', type: 'Activity' },
+        { taskQueue: 'main.control', type: 'Activity' },
+      ],
+      registrationsSha256: registrationsSha256([entry]),
+    };
+    const line = Buffer.from(
+      JSON.stringify({ ...row, configuration: currentConfiguration }) + '\n',
+    );
+    const observation = join(directory, 'dispatch-instance.json');
+    writeFileSync(observation, line, { mode: 0o600 });
+    const temporalTls = {
+      ca: join(directory, 'ca'),
+      cert: join(directory, 'cert'),
+      key: join(directory, 'key'),
+    };
+    for (const [name, path] of Object.entries(temporalTls))
+      writeFileSync(path, name, { mode: 0o600 });
+    const current: DispatchInstanceState = {
+      temporalTls,
+      policyOwner: 'owner',
+      hostId: registration.hostId,
+      operators: ['operator'],
+      generation: 1,
+      previous: null,
+      receiptSha256: null,
+      observationSha256: files.digest(line),
+      protection: 'held',
+      entries: [entry],
+    };
+    let actor = 'owner';
+    let nanos = 0;
+    const describe = vi.fn(async () => ({
+      pollers: [{ identity, lastAccessTime: { seconds: '123', nanos: nanos++ } }],
+    }));
+    const connection = {
+      options: { address: local.address },
+      close: vi.fn(async () => {}),
+      workflowService: { describeTaskQueue: describe },
+      withDeadline: <T>(_: Date, run: () => Promise<T>) => run(),
+    };
+    const open = vi.spyOn(Connection, 'lazy').mockReturnValue(connection as unknown as Connection);
+    const host = {
+      directory,
+      current: () => current,
+      authenticatedActor: () => actor,
+      confirm: vi.fn((before: DispatchInstanceState, sha256: string) => {
+        expect(current).toEqual(before);
+        expect(existsSync(join(directory, 'admission-lock'))).toBe(true);
+        current.receiptSha256 = sha256;
+      }),
+    };
+    const deadline = () => new Date(Date.now() + 10000);
+    return {
+      host,
+      current,
+      describe,
+      observation,
+      connection,
+      open,
+      entry,
+      currentConfiguration,
+      line,
+      receipt: (generation: number) => join(directory, 'dispatch-pin-' + generation),
+      as: (name: string) => {
+        actor = name;
+      },
+      pin: () => pinDispatchInstance(host, deadline()),
+      check: () => checkDispatchInstance({ directory, current: host.current }, deadline()),
+    };
+  }
+
+  async function advance<T>(pending: Promise<T>) {
+    await vi.advanceTimersByTimeAsync(2000);
+    return pending;
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    return () => {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    };
+  });
+
+  it('pins once as owner, recovers a lost confirmation and checks afresh without the actor', async () => {
+    const f = fixture();
+    f.host.confirm.mockImplementationOnce((_, hash) => {
+      f.current.receiptSha256 = hash;
+      throw new Error('lost');
+    });
+    await advance(expect(f.pin()).rejects.toThrow('lost'));
+    const original = readFileSync(f.receipt(1));
+    expect(files.digest(original)).toBe(f.current.receiptSha256);
+    const pinned = await advance(f.pin());
+    expect(f.host.confirm).toHaveBeenCalledTimes(1);
+    expect(readFileSync(f.receipt(1))).toEqual(original);
+    f.as('service');
+    const verify = await advance(f.check());
+    expect(verify(f.host.directory, f.entry)).toMatchObject({
+      receiptSha256: f.current.receiptSha256,
+      configuration: f.currentConfiguration,
+    });
+    expect(() => verify(f.host.directory, f.entry)).toThrow();
+    expect(pinned).toMatchObject({ receiptSha256: f.current.receiptSha256 });
+    expect(f.describe).toHaveBeenCalledTimes(18);
+    expect(f.open).toHaveBeenCalledWith({
+      address: local.address,
+      tls: {
+        serverRootCACertificate: Buffer.from('ca'),
+        clientCertPair: { crt: Buffer.from('cert'), key: Buffer.from('key') },
+      },
+    });
+    expect(f.connection.close).toHaveBeenCalledTimes(3);
+    await expect(f.pin()).rejects.toThrow();
+  });
+
+  it('requires the explicitly assigned operator through publication and later use', async () => {
+    const f = fixture();
+    f.as('registrar');
+    await expect(f.pin()).rejects.toThrow();
+    expect(f.describe).not.toHaveBeenCalled();
+    f.as('operator');
+    const pending = expect(f.pin()).rejects.toThrow();
+    expect(existsSync(join(f.host.directory, 'admission-lock'))).toBe(false);
+    f.current.operators = [];
+    await advance(pending);
+    expect(f.host.confirm).not.toHaveBeenCalled();
+    f.current.operators = ['operator'];
+    f.host.confirm.mockImplementationOnce(() => {
+      throw new Error('interrupted');
+    });
+    await advance(expect(f.pin()).rejects.toThrow('interrupted'));
+    await expect(f.check()).rejects.toThrow();
+    f.as('owner');
+    await expect(f.pin()).rejects.toThrow();
+    f.as('operator');
+    await advance(f.pin());
+    const verify = await advance(f.check());
+    f.current.operators = [];
+    expect(() => verify(f.host.directory, f.entry)).toThrow();
+    await expect(f.check()).rejects.toThrow();
+  });
+
+  it('fails on altered evidence, a changed fence, expiration and an unconfirmed write', async () => {
+    const f = fixture();
+    f.host.confirm.mockImplementationOnce(() => {});
+    await advance(expect(f.pin()).rejects.toThrow());
+    await advance(f.pin());
+    const changed = expect(f.check()).rejects.toThrow();
+    writeFileSync(f.observation, Buffer.concat([f.line, Buffer.from(' ')]));
+    await advance(changed);
+    writeFileSync(f.observation, f.line);
+    const expired = await advance(f.check());
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(() => expired(f.host.directory, f.entry)).toThrow();
+    const verify = await advance(f.check());
+    f.current.protection = 'new';
+    expect(() => verify(f.host.directory, f.entry)).toThrow();
+    await expect(f.check()).rejects.toThrow();
+    f.current.protection = 'held';
+    f.describe.mockRejectedValueOnce(new Error('unreachable'));
+    await expect(f.check()).rejects.toThrow('unreachable');
+  });
+
+  it('rejects a foreign endpoint, root, replaced TLS file, actor change or missing protection', async () => {
+    const f = fixture();
+    f.connection.options.address = 'foreign:7233';
+    await expect(f.pin()).rejects.toThrow();
+    expect(f.connection.close).toHaveBeenCalledOnce();
+    f.connection.options.address = local.address;
+    const pending = expect(f.pin()).rejects.toThrow();
+    f.as('operator');
+    await advance(pending);
+    expect(f.host.confirm).not.toHaveBeenCalled();
+    await advance(f.pin());
+    const verify = await advance(f.check());
+    expect(() => verify(f.host.directory + '-other', f.entry)).toThrow();
+    const changed = expect(f.check()).rejects.toThrow();
+    writeFileSync(f.current.temporalTls.ca, 'ca');
+    await advance(changed);
+    f.current.protection = '';
+    await expect(f.check()).rejects.toThrow();
+  });
+
+  it('matches the exact registration, route and thread when consuming a check', async () => {
+    const f = fixture();
+    await advance(f.pin());
+    for (const change of [
+      { threadId: 'other' },
+      { registration: { ...f.entry.registration, generation: 55 } },
+      { route: { ...f.entry.route, namespace: 'other' } },
+    ]) {
+      const verify = await advance(f.check());
+      expect(() => verify(f.host.directory, { ...f.entry, ...change })).toThrow();
+      expect(() => verify(f.host.directory, f.entry)).toThrow();
+    }
+    f.current.entries = [f.entry, f.entry];
+    await expect(f.check()).rejects.toThrow();
+    f.current.entries = [];
+    await expect(f.check()).rejects.toThrow();
+  });
+
+  it('rejects replacement of the registered workspace under the same path', async () => {
+    const f = fixture();
+    await advance(f.pin());
+    const verify = await advance(f.check());
+    const workspace = f.entry.registration.workspaceRoot;
+    renameSync(workspace, workspace + '-old');
+    mkdirSync(workspace);
+    expect(() => verify(f.host.directory, f.entry)).toThrow();
+    await expect(f.check()).rejects.toThrow();
+  });
+
+  it('bounds a stalled close by the original deadline and leaves the head unconfirmed', async () => {
+    const f = fixture();
+    const close = deferred();
+    f.connection.close.mockReturnValueOnce(close.promise);
+    let failed = false;
+    const result = f.pin().catch(() => {
+      failed = true;
+    });
+    await vi.advanceTimersByTimeAsync(10010);
+    const expired = failed;
+    close.resolve();
+    await result;
+    expect(expired).toBe(true);
+    expect(f.host.confirm).not.toHaveBeenCalled();
+  });
+
+  it('preserves the original poll refusal alongside a failed close', async () => {
+    const f = fixture();
+    const poll = new Error('poll failed');
+    const close = new Error('close failed');
+    f.describe.mockRejectedValueOnce(poll);
+    f.connection.close.mockRejectedValueOnce(close);
+    await expect(f.pin()).rejects.toMatchObject({ cause: poll, errors: [poll, close] });
+    expect(f.host.confirm).not.toHaveBeenCalled();
+  });
+
+  it('rechecks delegation after local publication and before confirming the independent head', async () => {
+    const f = fixture();
+    f.as('operator');
+    const publish = files.publishFile;
+    vi.spyOn(files, 'publishFile').mockImplementationOnce((...args) => {
+      publish(...args);
+      f.current.operators = [];
+    });
+    await advance(expect(f.pin()).rejects.toThrow('dispatch-instance-denied'));
+    expect(existsSync(f.receipt(1))).toBe(true);
+    expect(f.host.confirm).not.toHaveBeenCalled();
+    await expect(f.check()).rejects.toThrow();
+  });
+
+  it('refuses a different template thread and a shared finalizer even with matching update bytes', async () => {
+    const f = fixture();
+    const registration = f.entry.registration;
+    registration.taskTemplates = {
+      path: 'catalog',
+      commit: 'a'.repeat(40),
+      approval: {
+        socket: '/socket',
+        threadId: 'other',
+        observerKey: 'a'.repeat(59) + '=',
+        publisherKey: 'b'.repeat(59) + '=',
+        journal: {
+          sessionsRoot: '/sessions',
+          path: '/sessions/chat',
+          uid: 1,
+          device: 1,
+          inode: 1,
+          prefix: { sha256: 'a'.repeat(64), bytes: 1 },
+        },
+      },
+    };
+    const update = (pollers = f.currentConfiguration.pollers) => {
+      const configuration = {
+        ...f.currentConfiguration,
+        pollers,
+        registrationsSha256: registrationsSha256(f.current.entries),
+      };
+      const bytes = Buffer.from(JSON.stringify({ ...row, configuration }) + '\n');
+      writeFileSync(f.observation, bytes);
+      f.current.observationSha256 = files.digest(bytes);
+    };
+    update();
+    await expect(f.pin()).rejects.toThrow('dispatch-instance-unverified');
+    f.entry.threadId = 'other';
+    registration.taskDispatch = {
+      url: 'https://localhost/',
+      ca: '/ca',
+      cert: '/cert',
+      key: '/key',
+      serverFingerprint: 'a'.repeat(64),
+      roleQueues: { FinalizationWorkflow: 'final' },
+    };
+    const other = structuredClone(f.entry);
+    other.registration.project = { ...object(registration.project), projectId: 'other' };
+    delete other.registration.taskDispatch;
+    f.current.entries = [f.entry, other];
+    const pollers = [
+      ...f.currentConfiguration.pollers,
+      { taskQueue: 'final', type: 'Workflow' },
+      { taskQueue: 'final', type: 'Activity' },
+    ];
+    update(pollers);
+    await expect(f.pin()).rejects.toThrow('dispatch-instance-unverified');
+    expect(f.open).not.toHaveBeenCalled();
+    f.current.entries = [f.entry];
+    update(pollers);
+    await advance(f.pin());
+  });
+
+  it('requires the entire chain and the independent current generation even after local rollback', async () => {
+    const f = fixture();
+    await advance(f.pin());
+    const first = structuredClone(f.current);
+    f.current.previous = first.receiptSha256;
+    f.current.receiptSha256 = null;
+    f.current.generation = 2;
+    f.current.protection = 'replacement';
+    await advance(f.pin());
+    const second = structuredClone(f.current);
+    Object.assign(f.current, first);
+    await expect(f.check()).rejects.toThrow();
+    Object.assign(f.current, second);
+    const old = readFileSync(f.receipt(1));
+    writeFileSync(f.receipt(1), '{}');
+    await expect(f.check()).rejects.toThrow();
+    writeFileSync(f.receipt(1), old);
+    unlinkSync(f.receipt(2));
+    await expect(f.check()).rejects.toThrow();
+    await expect(f.pin()).rejects.toThrow();
+    f.current.generation = 0;
+    await expect(f.pin()).rejects.toThrow();
   });
 });

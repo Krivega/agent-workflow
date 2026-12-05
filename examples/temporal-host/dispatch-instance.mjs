@@ -4,54 +4,9 @@ import { dirname, join } from 'node:path';
 import { Connection } from '@temporalio/client';
 import { digest } from '../../dist/adapters/artifacts/files.js';
 import { taskBackendHome } from '../../dist/adapters/project/taskBackend.js';
-import { text } from '../../dist/contracts/project.js';
+import { parseDispatchObservation } from '../../dist/worker/dispatchInstance.js';
 import { parsePrivateTlsFiles, temporalClientTls } from '../../dist/client/taskDispatch.js';
-import { pollerIdentity, observePollerProgress } from '../../dist/worker/observePollers.js';
-
-function sha(value) {
-  assert.match(value, /^[a-f0-9]{64}$/u);
-  return value;
-}
-
-function observation(bytes, expected, local) {
-  assert.equal(digest(bytes), sha(expected));
-  const row = JSON.parse(bytes.toString('utf8'));
-  const configuration = {
-    ...local,
-    configurationSha256: sha(row.configuration.configurationSha256),
-  };
-  const owner = { pid: row.owner.pid, id: row.owner.id };
-  const identity = pollerIdentity(configuration, owner);
-  let previous = -1;
-  const others = row.others.map(({ taskQueue, type, identities }) => {
-    const index = local.pollers.findIndex(
-      (pair) => pair.taskQueue === taskQueue && pair.type === type,
-    );
-    assert(index > previous);
-    previous = index;
-    assert(
-      Array.isArray(identities) &&
-        identities.length &&
-        new Set(identities).size === identities.length,
-    );
-    for (const other of identities) assert(text(other) !== identity && other.isWellFormed());
-    return { taskQueue, type, identities };
-  });
-  // Rebuild the exact update.py line. This also rejects duplicate keys, rounded
-  // numbers, invalid UTF-8, extra fields, a different order and missing LF.
-  const canonical = {
-    kind: 'worker-update-observation',
-    schemaVersion: 1,
-    archiveSha256: sha(row.archiveSha256),
-    lockfileSha256: sha(row.lockfileSha256),
-    configuration,
-    owner,
-    identity,
-    others,
-  };
-  assert(bytes.equals(Buffer.from(JSON.stringify(canonical) + '\n')));
-  return { configuration, owner, historicalOtherPairs: others.length };
-}
+import { observePollerProgress } from '../../dist/worker/observePollers.js';
 
 export function dispatchInstanceInputs(root, privatePath, expected) {
   const end = performance.now() + 120000;
@@ -112,7 +67,7 @@ export function dispatchInstanceInputs(root, privatePath, expected) {
         });
       }
       const originalWorkspaces = workspaceIds();
-      const { configuration, owner, historicalOtherPairs } = observation(
+      const { configuration, owner, historicalOtherPairs } = parseDispatchObservation(
         read(join(root, 'dispatch-instance.json')),
         expected,
         local,

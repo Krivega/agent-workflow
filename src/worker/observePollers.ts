@@ -5,7 +5,7 @@ interface Pair {
   taskQueue: string;
   type: string;
 }
-interface Configuration {
+export interface Configuration {
   schemaVersion: number;
   address: string;
   namespace: string;
