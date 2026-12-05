@@ -3,7 +3,9 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import plistlib
+import shutil
 import tarfile
 import tempfile
 import unittest
@@ -19,7 +21,7 @@ class WorkerUpdateTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name).resolve()
-        self.host = self.home / 'host'
+        self.host = self.home / 'Application Support' / 'host'
         self.package = self.host / 'release/package'
         self.worker = self.package / 'examples/temporal-host/worker.mjs'
         self.worker.parent.mkdir(parents=True)
@@ -30,8 +32,11 @@ class WorkerUpdateTest(unittest.TestCase):
         lock.write_text('locked')
         plist = self.home / 'Library/LaunchAgents' / (update.LABEL + '.plist')
         plist.parent.mkdir(parents=True)
-        plist.write_bytes(plistlib.dumps(dict(Label=update.LABEL, ProgramArguments=[
-            'node', str(self.worker), '--run', str(self.host)])))
+        self.plist = plist
+        self.argv = [str(Path(shutil.which('node')).resolve()), str(self.worker), '--run', str(self.host)]
+        self.process = lambda pid: (self.argv[0], self.argv, ['PATH'])
+        plist.write_bytes(plistlib.dumps(dict(Label=update.LABEL, ProgramArguments=self.argv,
+                                              EnvironmentVariables=dict(PATH='/usr/bin'))))
         (self.host / 'state').mkdir()
         self.owner = self.host / 'state/host-owner'
         self.owner.write_text('{"pid":1}')
@@ -49,14 +54,14 @@ class WorkerUpdateTest(unittest.TestCase):
         self.hook = lambda *args: None
         self.candidate()
 
-    def candidate(self, modern=False):
+    def candidate(self, modern=False, observer=True, content='updated'):
         new = self.home / 'worker.mjs'
-        new.write_text('updated')
+        new.write_text(content)
         with tarfile.open(self.args.archive, 'w:gz') as tar:
             tar.add(new, 'package/examples/temporal-host/worker.mjs')
             tar.add(self.package / 'package.json', 'package/package.json')
             if modern:
-                for module in ['observePollers', 'hostIdentity']:
+                for module in (['observePollers', 'hostIdentity'] if observer else ['hostIdentity']):
                     tar.add(new, 'package/dist/worker/' + module + '.js')
         self.args.sha256 = hashlib.sha256(self.args.archive.read_bytes()).hexdigest()
 
@@ -108,6 +113,7 @@ class WorkerUpdateTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(dir=self.home) as scratch, \
                 patch.object(Path, 'home', return_value=self.home), \
+                patch.object(update, 'process_command', create=True, side_effect=lambda pid: self.process(pid)), \
                 patch.object(update, 'job_pid', side_effect=pid), \
                 patch.object(update, 'output', side_effect=output), \
                 patch.object(update.time, 'sleep', side_effect=wait), \
@@ -281,6 +287,103 @@ class WorkerUpdateTest(unittest.TestCase):
         with patch.object(update.sys, 'stdout', SimpleNamespace(buffer=partial)), \
                 self.assertRaisesRegex(ValueError, 'Incomplete'):
             update.emit(record)
+
+    def test_intermediate_candidate_without_observer_cannot_replace_worker(self):
+        self.candidate(True)
+        self.switch()
+        self.events.clear()
+        self.candidate(True, observer=False)
+        with self.assertRaisesRegex(ValueError, 'Missing candidate poller observer'):
+            self.switch()
+        self.assertEqual(json.loads(self.owner.read_text()), self.new_owner)
+        self.assertTrue((self.package / 'dist/worker/observePollers.js').exists())
+        self.assertFalse(self.events)
+
+    def test_alternate_launch_settings_block_before_stop(self):
+        self.candidate(True)
+        original = plistlib.loads(self.plist.read_bytes())
+        for change in [dict(Program='/tmp/wrapper'), dict(BundleProgram='other'),
+                       dict(RootDirectory='/other'), dict(EnableGlobbing=True),
+                       dict(ProgramArguments=['node', *self.argv[1:]]),
+                       dict(ProgramArguments=[self.argv[0], '--import', *self.argv[1:]]),
+                       dict(ProgramArguments=[*self.argv, 'extra']),
+                       dict(EnvironmentVariables={'NODE_OPTIONS': '--require other'}),
+                       dict(EnvironmentVariables={'DYLD_INSERT_LIBRARIES': '/tmp/library'})]:
+            with self.subTest(keys=change.keys()):
+                self.plist.write_bytes(plistlib.dumps(original | change))
+                with self.assertRaisesRegex(ValueError, 'LaunchAgent'):
+                    self.switch()
+                self.assertEqual(self.worker.read_text(), 'old')
+                self.assertFalse(self.events)
+
+    def test_caller_preload_blocks_before_any_worker_check(self):
+        with patch.dict(os.environ, NODE_OPTIONS='--import other'), \
+                self.assertRaisesRegex(ValueError, 'LaunchAgent'):
+            self.switch()
+        self.assertFalse(self.events)
+
+    def test_running_source_must_match_launch_command(self):
+        self.process = lambda pid: (self.argv[0], [self.argv[0], '/other/worker.mjs', *self.argv[2:]], [])
+        with self.assertRaisesRegex(ValueError, 'LaunchAgent'):
+            self.switch()
+        self.assertEqual(self.worker.read_text(), 'old')
+        self.assertFalse(self.events)
+
+    def test_bootstrapped_process_must_match_exact_executable_arguments_and_environment(self):
+        for executable, argv, environment in [
+                ('/other/node', self.argv, []),
+                (self.argv[0], [self.argv[0], '/other/worker.mjs', *self.argv[2:]], []),
+                (self.argv[0], [self.argv[0], *self.argv[1].split(), *self.argv[2:]], []),
+                (self.argv[0], [*self.argv, '--extra'], []),
+                (self.argv[0], self.argv, ['NODE_OPTIONS']),
+                (self.argv[0], self.argv, ['NODE_PATH']),
+                (self.argv[0], self.argv, ['DYLD_LIBRARY_PATH'])]:
+            with self.subTest(executable=executable, argv=argv, environment=environment):
+                # Change the archive on every attempt so the updater must restart.
+                self.candidate(True, content=self.worker.read_text() + 'x')
+                old = json.loads(self.owner.read_text())['pid']
+                self.new_owner = dict(pid=old + 1, id=f'12345678-1234-4234-8234-{old:012d}')
+                self.process = lambda pid: ((self.argv[0], self.argv, []) if pid == old
+                                            else (executable, argv, environment))
+                with self.assertRaisesRegex(ValueError, 'LaunchAgent'):
+                    self.switch()
+
+    def test_command_change_during_successful_observation_is_fatal(self):
+        self.candidate(True)
+        def change(*argv):
+            if argv[-1] == self.package:
+                self.process = lambda pid: ('/other/node', self.argv, [])
+        self.hook = change
+        with self.assertRaisesRegex(ValueError, 'LaunchAgent'):
+            self.switch()
+
+    @unittest.skipUnless(update.sys.platform == 'darwin', 'macOS process inspection')
+    def test_native_process_arguments_preserve_spaces(self):
+        script = self.home / 'test path with spaces.mjs'
+        script.write_text("console.log('ready'); process.stdin.resume();")
+        argv = [self.argv[0], str(script), '--run', str(self.host)]
+        for environment in [{}, {'NODE_PATH': '/tmp/a path'}]:
+            with update.subprocess.Popen(argv, stdin=update.subprocess.PIPE, stdout=update.subprocess.PIPE,
+                                         env=environment) as child:
+                try:
+                    self.assertEqual(child.stdout.readline(), b'ready\n')
+                    if environment:
+                        with self.assertRaisesRegex(ValueError, 'code loading'):
+                            update.check_command(child.pid, argv)
+                    else:
+                        update.check_command(child.pid, argv)
+                        with self.assertRaisesRegex(ValueError, 'process command'):
+                            update.check_command(child.pid, [argv[0], str(self.worker), *argv[2:]])
+                finally:
+                    child.terminate()
+
+    def test_incomplete_process_data_is_rejected_without_dumping_contents(self):
+        count = (4).to_bytes(4, update.sys.byteorder)
+        for data in [b'', count + b'secret', count + b'node\0\0arg\0secret\0',
+                     count + b'node\0\0a\0b\0c\0d\0SECRET=secret']:
+            with self.assertRaisesRegex(ValueError, 'LaunchAgent') as error:
+                update.process_arguments(data)
+            self.assertNotIn('secret', str(error.exception))
 
     def test_switch_and_repeat(self):
         commands = self.switch()

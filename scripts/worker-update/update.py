@@ -1,5 +1,6 @@
 """Update the existing macOS TNAS LaunchAgent in a drained maintenance window."""
 import argparse
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -37,6 +38,51 @@ def job_pid(label, waiting=False):
         return None
     require(len(matches) == 1 and int(matches[0]) > 0, 'Ambiguous LaunchAgent PID')
     return int(matches[0])
+
+
+def process_command(pid):
+    # Darwin proc_pidpath identifies the executable independently of argv[0].
+    # KERN_PROCARGS2 returns argc, a padded executable name, argv and environment.
+    # Never print this buffer, which can contain secrets.
+    system = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    system.proc_pidpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    system.sysctl.argtypes = (ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                              ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t)
+    executable = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
+    if system.proc_pidpath(pid, executable, len(executable)) <= 0:
+        raise OSError(ctypes.get_errno(), 'Cannot inspect LaunchAgent executable')
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    data = ctypes.create_string_buffer(os.sysconf('SC_ARG_MAX'))
+    size = ctypes.c_size_t(len(data))
+    if system.sysctl(mib, len(mib), data, ctypes.byref(size), None, 0) != 0:
+        raise OSError(ctypes.get_errno(), 'Cannot inspect LaunchAgent arguments')
+    argv, keys = process_arguments(data.raw[:size.value])
+    return os.fsdecode(executable.value), argv, keys
+
+
+def process_arguments(data):
+    width = ctypes.sizeof(ctypes.c_int)
+    count = int.from_bytes(data[:width], sys.byteorder, signed=True)
+    name, separator, rest = data[width:].partition(b'\0')
+    require(count > 0 and name and separator and rest.endswith(b'\0'), 'Invalid LaunchAgent process data')
+    fields = rest.lstrip(b'\0').split(b'\0')[:-1]
+    require(len(fields) >= count, 'Incomplete LaunchAgent arguments')
+    argv = [os.fsdecode(value) for value in fields[:count]]
+    keys = [os.fsdecode(value.partition(b'=')[0]) for value in fields[count:] if b'=' in value]
+    return argv, keys
+
+
+def check_environment(keys):
+    for key in keys:
+        require(key not in ('NODE_OPTIONS', 'NODE_PATH', 'NODE_COMPILE_CACHE')
+                and not key.startswith(('DYLD_', 'LD_', '__XPC_DYLD_')),
+                'Unexpected LaunchAgent code loading environment')
+
+
+def check_command(pid, expected):
+    executable, argv, keys = process_command(pid)
+    require(executable == expected[0] and argv == expected, 'Unexpected LaunchAgent process command')
+    check_environment(keys)
 
 
 def prepare(archive, expected, stage, package, lockfile):
@@ -166,7 +212,18 @@ def update(args, scratch):
     plist = Path.home() / 'Library/LaunchAgents' / (LABEL + '.plist')
     initial_plist = snapshot(plist)
     config = plistlib.loads(plist.read_bytes())
-    node, entry, action, root = config['ProgramArguments']
+    command = config['ProgramArguments']
+    require(isinstance(command, list) and len(command) == 4 and all(isinstance(a, str) for a in command),
+            'Unexpected LaunchAgent arguments')
+    node, entry, action, root = command
+    require(Path(node).is_absolute() and Path(node).resolve(strict=True) == Path(node)
+            and os.access(node, os.X_OK) and config.get('Program', node) == node
+            and 'BundleProgram' not in config and 'RootDirectory' not in config
+            and not config.get('EnableGlobbing'), 'Unexpected LaunchAgent executable')
+    environment = config.get('EnvironmentVariables', {})
+    require(isinstance(environment, dict), 'Unexpected LaunchAgent environment')
+    check_environment(environment)
+    check_environment(os.environ)
     script = Path(entry)
     package = script.parents[2]
     require(config['Label'] == LABEL and action == '--run' and Path(root) == host
@@ -201,6 +258,7 @@ def update(args, scratch):
             require(not os.path.lexists(owner), 'Unexpected Worker owner')
         else:
             require(instance(owner) == current, 'Worker owner changed')
+            check_command(current[1]['pid'], command)
 
     stable(original, previous)
     source = settings(node, package, relative, host)
