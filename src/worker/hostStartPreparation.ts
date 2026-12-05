@@ -22,6 +22,7 @@ import { requireContract } from '../contracts/project.js';
 import { controlRef } from '../policy/readerControl.js';
 import { reportAvailability } from '../policy/reportAvailability.js';
 import { taskHumanCanonical } from '../policy/taskHuman.js';
+import { hostQueues } from './hostQueues.js';
 
 type Source = ReturnType<typeof nativeTaskSource>;
 type Consent = { source: NativeTaskPrimarySource; signature?: ArtifactRef };
@@ -35,6 +36,7 @@ export function inspectHostPreparation(
   transcript: string,
   identity: Omit<StartScope, 'summary'>,
   value: unknown,
+  purpose: 'start' | 'retained' = 'start',
 ) {
   const { target, preparationId, consentId, summaryRevision } = identity;
   const { chatWorkspace: workspace, threadId, sessionsRoot } = source.issuer;
@@ -60,6 +62,7 @@ export function inspectHostPreparation(
     (principal) => source.verifyCurrent(principal, undefined, authority?.journal),
   );
   requireContract(same(admitted.admission.target, target), changed);
+  if (purpose === 'start') hostQueues(route.taskQueue, [route]);
   const { summary, fingerprint, templated } = checkedTaskSummary(
     { ...parsed, route, policy: policy.policy },
     admitted,

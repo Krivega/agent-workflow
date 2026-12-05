@@ -85,6 +85,7 @@ import {
   withPolicyAdmissionLock,
 } from './taskDispatchLock.js';
 
+import { hostQueues } from './hostQueues.js';
 import { hostStartAdmission } from './hostStartAdmission.js';
 import { dispatchOptions, locateOriginal, submitDispatch } from './taskDispatchStart.js';
 
@@ -501,6 +502,8 @@ export function createTaskDispatchService(settings: {
   tls: ServerOptions;
   client: Client;
   taskQueue: string;
+  // Older callers can supply custom Workers with a different role layout.
+  localTaskQueues?: 'readerHost';
   root: string;
   rights: () => readonly Rights[];
   projects: readonly {
@@ -509,19 +512,30 @@ export function createTaskDispatchService(settings: {
     archiveAuthority?: ReaderAuthority;
   }[];
 }) {
-  const { client, taskQueue, rights } = settings;
+  const { client, taskQueue, rights, projects, localTaskQueues } = settings;
   const root = privateDirectory(settings.root);
   const admissionClient = new Client({
     connection: client.connection,
     namespace: client.options.namespace,
   });
+  const projectCount = projects.length;
   const policy = new Map(
-    settings.projects.map((entry) => {
+    projects.map((entry) => {
       const { registration, authority } = entry;
       bindTaskBackendClient(admissionClient, registration, authority);
       return [parseProject(registration.project).projectId, entry];
     }),
   );
+  // The service retains the entries, not the caller's array. Re-read their
+  // registrations after authorization, including replacements and nested edits.
+  function checkQueues() {
+    requireContract(policy.size === projectCount, 'task-dispatch-project');
+    const current = Array.from(policy, ([id, { registration }]) => {
+      requireContract(parseProject(registration.project).projectId === id, 'task-dispatch-project');
+      return { registration };
+    });
+    hostQueues(taskQueue, current);
+  }
   const route = parseTaskBackendRoute({
     address: object(object(client.connection).options).address,
     namespace: client.options.namespace,
@@ -941,6 +955,13 @@ export function createTaskDispatchService(settings: {
         const existing = readIntent(path, requested);
         if (existing?.mayHaveSent) return existing;
         requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');
+        if (local !== undefined && localTaskQueues === 'readerHost') {
+          requireContract(
+            policy.get(requested.target.projectId)!.registration === registration,
+            'task-dispatch-project',
+          );
+          checkQueues();
+        }
         const startNonce = existing?.startNonce ?? randomBytes(32).toString('hex');
         const archive = archivePath(requested);
         const control = taskDispatchControlPath(
@@ -1129,6 +1150,7 @@ export function createTaskDispatchService(settings: {
         client,
         route,
         fingerprint: dispatchFingerprint(fingerprint),
+        checkQueues,
         authorize: (target) =>
           authorizedProject(
             fingerprint,

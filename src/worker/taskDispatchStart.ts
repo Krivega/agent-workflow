@@ -38,6 +38,7 @@ export type TrialSender = {
   client: Client;
   fingerprint: string;
   route: TaskBackendRoute;
+  checkQueues(): void;
   authorize(target: StartScope['target']): LocalProjectRegistration;
 };
 

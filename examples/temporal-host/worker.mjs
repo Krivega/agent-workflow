@@ -392,6 +392,7 @@ if (offline) {
     tls: readDispatchTls(gateway.serverTls),
     client: new Client({ connection, namespace: route.namespace }),
     taskQueue: route.taskQueue,
+    localTaskQueues: 'readerHost',
     root: join(root, 'dispatch-journal'),
     rights: () => parseDispatchRights(json(join(root, 'dispatch.json')).rights),
     projects: entries.map(({ registration, threadId }) => ({

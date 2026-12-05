@@ -58,6 +58,7 @@ import type {
   PreparationInput,
   ArtifactRef,
   LocalProjectRegistration,
+  TaskDispatchEndpoint,
 } from '../../src/contracts/preparation.js';
 import type {
   TaskStartAdmission,
@@ -2360,6 +2361,17 @@ describe('files of a role selected by the template route', () => {
   });
 });
 
+function queues(roleQueues: NonNullable<TaskDispatchEndpoint['roleQueues']>) {
+  return {
+    url: 'https://127.0.0.1:1/',
+    ca: '/unused',
+    cert: '/unused',
+    key: '/unused',
+    serverFingerprint: 'a'.repeat(64),
+    roleQueues,
+  };
+}
+
 it('checks the signed template at the host before reservation and again before transmission', async () => {
   const f = await templatedStartFixture();
   const prepared = await prepareTemplatedLocalTask(f.workspace, f.input, f.config);
@@ -2400,13 +2412,22 @@ it('checks the signed template at the host before reservation and again before t
     handleRequest = listener;
     return {};
   }) as unknown as typeof https.createServer);
+  const other = {
+    ...f.config.registration,
+    project: { ...input.admission.preparation.project, projectId: 'other' },
+    taskDispatch: queues({ ReviewWorkflow: taskQueue + '.control' }),
+  };
   try {
     createTaskDispatchService({
       tls: {},
       client,
       taskQueue,
+      localTaskQueues: 'readerHost',
       root: join(f.root, 'dispatch-journal'),
-      projects: [{ registration: f.config.registration, authority: { verify: f.verify } }],
+      projects: [
+        { registration: f.config.registration, authority: { verify: f.verify } },
+        { registration: other, authority: { verify: f.verify } },
+      ],
       rights: () => [{ fingerprint, projectId: 'neutral', start: true, terminate: false }],
     });
   } finally {
@@ -2536,6 +2557,14 @@ it('checks the signed template at the host before reservation and again before t
   expect(transport.start).not.toHaveBeenCalled();
 
   writeFileSync(planPath, plan);
+  const blocked = await dispatch('/issue-start', payload);
+  expect(await dispatch('/start', { ...payload, grant: blocked.body })).toEqual({
+    status: 403,
+    body: { error: 'task-dispatch-role-queue' },
+  });
+  expect(readdirSync(sender).some((name) => name.endsWith('.intent.json'))).toBe(false);
+  expect(transport.start).not.toHaveBeenCalled();
+  other.taskDispatch = queues({ ReviewWorkflow: 'review' });
   const freshGrant = await dispatch('/issue-start', payload);
   expect(freshGrant.status).toBe(200);
   const runId = 'route-run';
@@ -2592,6 +2621,24 @@ it('checks the signed template at the host before reservation and again before t
     workflowType,
     expect.objectContaining({ args: [canonical] }),
   );
+  other.taskDispatch = queues({ ReviewWorkflow: taskQueue + '.control' });
+  const receipt = join(
+    sender,
+    readdirSync(sender).find((name) => name.endsWith('.run.json'))!,
+  );
+  const recover = async () => {
+    const retry = await dispatch('/issue-start', payload);
+    expect(retry.status).toBe(200);
+    expect(await dispatch('/start', { ...payload, grant: retry.body })).toEqual({
+      status: 200,
+      body: { request, runId },
+    });
+  };
+  await recover();
+  const recorded = readFileSync(receipt);
+  unlinkSync(receipt);
+  await recover();
+  expect(readFileSync(receipt)).toEqual(recorded);
   transport.lazy.mockReturnValue(connection);
   writeFileSync(planPath, Buffer.concat([plan, Buffer.from('\n')]));
   const assignment = join(f.home, 'backend-assignments/neutral/one.json');
@@ -3928,6 +3975,7 @@ describe('host preparation', () => {
     template: boolean,
     extraCards = 0,
     trial?: { address: string; namespace: string; taskQueue: string },
+    endpoint?: LocalProjectRegistration['taskDispatch'],
   ) {
     const f = await templatedStartFixture(template, true, false, { offline: true });
     const adapter = await import('../../src/adapters/project/taskTemplates.js');
@@ -3949,6 +3997,8 @@ describe('host preparation', () => {
         writeFileSync(file, JSON.stringify(policy));
       }
     }
+    if (endpoint !== undefined)
+      Object.assign(f.ordinaryConfig.registration, { taskDispatch: endpoint });
     if (!template) f.pin();
     const value = template
       ? await prepareTemplatedLocalTask(f.workspace, f.input, f.config)
@@ -4773,6 +4823,9 @@ describe('host preparation', () => {
       { fingerprint, projectId: 'neutral', start: true, terminate: false },
     ]);
     const sdk = await actualSdk;
+    const projects: { registration: LocalProjectRegistration; authority: typeof base.source }[] = [
+      { registration, authority: base.source },
+    ];
     function reopen(client: Client, actor = fingerprint) {
       const real = client instanceof sdk.Client;
       transport.lazy.mockImplementation((options: temporalClient.ConnectionOptions) =>
@@ -4792,11 +4845,11 @@ describe('host preparation', () => {
         client,
         taskQueue,
         root: base.directory,
-        projects: [{ registration, authority: base.source }],
+        projects,
         rights,
       }).preparedTrial({ ...base, preparation }, actor);
     }
-    return { ...test, taskQueue, revoke, nonce, reopen, rights };
+    return { ...test, taskQueue, revoke, nonce, reopen, rights, projects };
   }
 
   function trialOptions(t: Awaited<ReturnType<typeof trialFixture>>) {
@@ -4905,6 +4958,82 @@ describe('host preparation', () => {
     } as unknown as Client;
     return { client, start, getHandle, history, first, runId };
   }
+
+  it('checks sender queues before preview and rechecks historical reservations without losing revocation', async () => {
+    const endpoint = queues({ AuditWorkflow: 'audit', ReviewWorkflow: 'audit.control' });
+    await expect(setup(false, 0, undefined, endpoint)).rejects.toThrow('task-dispatch-role-queue');
+    // Reproduce a reservation written before the sender checked queues.
+    const module = await import('../../src/worker/hostQueues.js');
+    const historical = vi
+      .spyOn(module, 'hostQueues')
+      .mockReturnValue({ names: [], readers: new Map(), finalization: [] });
+    const t = await setup(false, 0, undefined, endpoint);
+    const { revoke } = t.open().registerPreparation();
+    await t.approve();
+    const nonce = t.open().reserve();
+    historical.mockRestore();
+    const send = vi.fn(() => undefined);
+    expect(() => t.open().preview()).toThrow('task-dispatch-role-queue');
+    expect(() => t.open().reserve()).toThrow('task-dispatch-role-queue');
+    expect(() => t.open().send(nonce, send)).toThrow('task-dispatch-role-queue');
+    expect(send).not.toHaveBeenCalled();
+    expect(t.open().status(null)).toMatchObject({ mayHaveSent: false });
+    const { host, chat } = localChannel();
+    const [, shown] = await Promise.all([
+      t.open().receiveRevocation(host),
+      requestStartRevocation(chat, { action: 'display' }, (message) => message.includes(revoke)),
+    ]);
+    expect(shown.state).toBe('preview');
+    expect(t.open().accept(t.f.agree(revoke, 'withdraw'))).toMatchObject({ mayHaveSent: false });
+  });
+
+  it('checks sender queues across the bound projects after authorization only for a new submission', async () => {
+    const t = await trialFixture(false);
+    const { client, start, runId } = trialClient(t);
+    const selected = t.projects[0]!;
+    const extra = (projectId: string, finalizer: string) => ({
+      ...selected,
+      registration: {
+        ...selected.registration,
+        project: { ...t.f.input.admission.preparation.project, projectId },
+        taskDispatch: queues({ AuditWorkflow: 'shared', FinalizationWorkflow: finalizer }),
+      },
+    });
+    t.projects.push(selected);
+    const ambiguous = t.reopen(client);
+    t.projects.pop();
+    await expect(ambiguous.send(t.nonce)).rejects.toThrow('task-dispatch-project');
+    const second = extra('second', 'finish');
+    const third = extra('third', 'other');
+    t.projects.push(second, third);
+    const sender = t.reopen(client);
+    t.projects.splice(1);
+    const allowed = t.rights();
+    t.rights.mockImplementationOnce(() => {
+      third.registration = extra('third', 'shared.control').registration;
+      return [];
+    });
+    await expect(sender.send(t.nonce)).rejects.toThrow('task-dispatch-not-authorized');
+    third.registration = extra('third', 'other').registration;
+    t.rights.mockImplementationOnce(() => {
+      third.registration = extra('third', 'shared.control').registration;
+      return allowed;
+    });
+    await expect(sender.send(t.nonce)).rejects.toThrow('task-dispatch-role-queue');
+    third.registration = extra('third', 'finish').registration;
+    await expect(sender.send(t.nonce)).rejects.toThrow('task-dispatch-role-queue');
+    third.registration = extra('second', 'other').registration;
+    await expect(sender.send(t.nonce)).rejects.toThrow('task-dispatch-project');
+    expect(transport.lazy).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+    expect(t.open().status(null)).toMatchObject({ mayHaveSent: false });
+    third.registration = extra('third', 'other').registration;
+    await expect(sender.send(t.nonce)).resolves.toMatchObject({ runId });
+    third.registration = extra('third', 'finish').registration;
+    await expect(sender.inspect(t.nonce)).resolves.toMatchObject({ runId });
+    await expect(sender.record(t.nonce)).resolves.toMatchObject({ runId });
+    expect(start).toHaveBeenCalledOnce();
+  });
 
   async function primaryFixture() {
     const t = await trialFixture(false);

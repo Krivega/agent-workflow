@@ -295,9 +295,15 @@ export function hostStartAdmission(settings: {
     excludeLegacy(policy.policy.home, root, binding);
     return { version: evidenceVersion, policy, origin: checked.origin };
   }
-  function inspect(previous?: Evidence) {
+  function inspect(previous?: Evidence, purpose: 'start' | 'retained' = 'start') {
     if (preparation === undefined) return;
-    const checked = inspectHostPreparation(source, transcript, binding, preparation.readInput());
+    const checked = inspectHostPreparation(
+      source,
+      transcript,
+      binding,
+      preparation.readInput(),
+      purpose,
+    );
     requireContract(same(checked.scope.summary, binding.summary), conflict);
     if (previous !== undefined) {
       checkTaskPolicyExtension(previous.policy, checked.policy);
@@ -306,11 +312,11 @@ export function hostStartAdmission(settings: {
   }
   // Remember every successfully observed extension, including on idempotent
   // operations. A later loss cannot be mistaken for the original policy.
-  function refresh() {
+  function refresh(purpose: 'start' | 'retained' = 'start') {
     const entry = load();
     const { names, state } = entry;
     requireContract(supported(state), conflict);
-    const checked = inspect(state.preparation);
+    const checked = inspect(state.preparation, state.mayHaveSent ? 'retained' : purpose);
     if (checked === undefined) return;
     requireContract(state.receipt === null, revoked);
     const next = evidence(checked);
@@ -435,6 +441,7 @@ export function hostStartAdmission(settings: {
         withTrialClient(sender, async (open) => {
           const { assignment } = decide(startNonce, (reservation, head) => {
             const fixed = preparedAssignment(sender, root, binding, reservation, head);
+            sender.checkQueues();
             // Validate the dedicated transport before the durable decision.
             // A losing caller never even allocates a channel.
             open();
@@ -743,7 +750,8 @@ export function hostStartAdmission(settings: {
     return answerRevocation(pipes, (request) => {
       if (request.action === 'display') {
         exactFields(request, ['action']);
-        const { warning, revoke } = admission.preview();
+        deciding(() => refresh('retained'));
+        const { warning, revoke } = preview;
         return { state: 'preview', message: warning + '\n' + revoke };
       }
       exactFields(request, ['action', 'revoke', 'source']);
