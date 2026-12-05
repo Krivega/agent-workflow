@@ -76,6 +76,10 @@ export function retainStartMessages(
 }
 
 export function checkStartReport(directory: string, state: State) {
+  return readReport(directory, state, true);
+}
+
+function readReport(directory: string, state: State, durable: boolean) {
   try {
     const root = reportDirectory(directory);
     protectedPath(root, 'report');
@@ -88,6 +92,10 @@ export function checkStartReport(directory: string, state: State) {
         ),
       unavailable,
     );
+    // A failed publishFile barrier can leave a readable final link. Even on
+    // success its temporary link is removed afterwards. Every admission must
+    // confirm the clean directory on disk, including after an interrupted write.
+    if (durable) syncDirectory(root);
     function read(name: string, ref: ArtifactRef) {
       const path = join(root, name);
       protectedPath(path, 'file');
@@ -133,7 +141,7 @@ export function readHostStartReport(workspace: string, projectId: string, taskId
       binding.target.taskId === taskId,
     unavailable,
   );
-  const report = checkStartReport(directory, state);
+  const report = readReport(directory, state, false);
   checkPreparedTask(home, preparedOwner(directory, preparation), names);
   return { binding, transcript, identity, prefix, ...report };
 }

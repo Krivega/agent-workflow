@@ -4109,6 +4109,64 @@ describe('host preparation', () => {
     },
   );
 
+  it.each([true, false])(
+    'requires a durable report directory after link cleanup (fail at link %s)',
+    async (failAtLink) => {
+      const t = await setup(false);
+      const { base, f, open, a } = t;
+      const root = hostPreparationDirectory(base.directory, a.projectId, a.taskId) + '.report';
+      const summary = join(root, 'summary');
+      const actual = await vi.importActual<typeof fs>('node:fs');
+      let failing = true;
+      const barriers: string[][] = [];
+      const sync = vi.spyOn(fs, 'fsyncSync').mockImplementation((fd) => {
+        const target = lstatSync(root, { throwIfNoEntry: false });
+        const current = actual.fstatSync(fd);
+        if (target?.dev === current.dev && target.ino === current.ino) {
+          const names = readdirSync(root).sort();
+          barriers.push(names);
+          if (failing && (failAtLink || !names.some((name) => name.startsWith('.pending-'))))
+            throw Object.assign(new Error('report fsync EIO'), { code: 'EIO' });
+        }
+        actual.fsyncSync(fd);
+      });
+      try {
+        expect(() => open().registerPreparation()).toThrow();
+        expect(barriers[0]).toContain('summary');
+        expect(barriers[0]).toHaveLength(2);
+        expect(lstatSync(summary).nlink).toBe(1);
+        expect(digest(readFileSync(summary))).toBe(base.scope.summary.sha256);
+        expect(() => open().preview()).toThrow('task-dispatch-report-unavailable');
+        expect(() => open().registerPreparation()).toThrow('task-dispatch-report-unavailable');
+        const count = barriers.length;
+        expect(reports.readHostStartReport(f.workspace, a.projectId, a.taskId).summary).toBe(
+          readFileSync(summary, 'utf8'),
+        );
+        expect(barriers).toHaveLength(count);
+        failing = false;
+        const { revoke } = open().preview();
+        expect(barriers.at(-1)).toEqual(['summary']);
+        await t.approve();
+        failing = true;
+        expect(() => open().reserve()).toThrow('task-dispatch-report-unavailable');
+        failing = false;
+        const nonce = open().reserve();
+        expect(barriers.at(-1)).toEqual(['consent', 'publication', 'summary']);
+        failing = true;
+        const send = vi.fn(() => true);
+        expect(() => open().send(nonce, send)).toThrow('task-dispatch-report-unavailable');
+        expect(send).not.toHaveBeenCalled();
+        expect(open().accept(f.agree(revoke, 'withdraw'))).toMatchObject({
+          startNonce: nonce,
+          mayHaveSent: false,
+        });
+        expect(open().status(null).receipt?.startNonce).toBe(nonce);
+      } finally {
+        sync.mockRestore();
+      }
+    },
+  );
+
   it('rejects a report below a sender directory writable by others', async () => {
     const t = await setup(false);
     t.open().registerPreparation();
