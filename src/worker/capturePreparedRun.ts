@@ -11,6 +11,7 @@ import {
   recordedRun,
   retainedPair,
 } from '../client/preparedRunEvidence.js';
+import { runEvidenceVersion } from '../client/preparedTaskJournal.js';
 import { protectedPath, stamp } from '../client/storedStartReport.js';
 import { reportAvailability } from '../policy/reportAvailability.js';
 import { requireContract } from '../contracts/project.js';
@@ -75,7 +76,7 @@ export async function capturePreparedRun(
             unknown,
           );
           const events = {
-            version: 1,
+            version: runEvidenceVersion,
             receipt,
             terms: reportAvailability,
             closure: pair.closure,

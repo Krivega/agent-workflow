@@ -5098,6 +5098,117 @@ describe('host preparation', () => {
     expect(f.read()).toMatchObject({ status: 'unknown', retain: true });
   });
 
+  it('holds v1 event pins without upgrade and keeps withdrawal and original Run inspection', async () => {
+    const f = await primaryFixture();
+    f.end();
+    const { recordedRun, observePreparedRun } =
+      await import('../../src/client/preparedRunEvidence.js');
+    const { hostJournal } = await import('../../src/worker/hostStartAdmission.js');
+    const { reportAvailability } = await import('../../src/policy/reportAvailability.js');
+    const run = recordedRun(...f.key);
+    const pair = await observePreparedRun(f.mock.client, run);
+    mkdirSync(run.root, { mode: 0o700 });
+    function store(bytes: Buffer) {
+      const sha256 = digest(bytes);
+      writeFileSync(join(run.root, sha256), bytes, { mode: 0o600 });
+      return { sha256, bytes: bytes.length };
+    }
+    const events = {
+      version: 1,
+      receipt: run.origin.receipt,
+      terms: reportAvailability,
+      closure: pair.closure,
+      start: store(pair.start),
+      end: store(pair.end!),
+    } as const;
+    hostJournal(f.dir).append(
+      run.entry.names,
+      { ...run.entry.state, events },
+      (name) => pinPreparedTask(run.home, run.owner, name, false),
+      false,
+    );
+    const names = readdirSync(f.dir);
+    expect(f.read()).toMatchObject({ status: 'unknown', minimumWindow: null, retain: true });
+    await expect(f.capture()).rejects.toThrow();
+    expect(readdirSync(f.dir)).toEqual(names);
+    f.t.open().accept(f.t.f.agree(f.t.revoke, 'withdraw'));
+    Object.assign(f.mock.client.workflow, { getHandle: f.mock.getHandle });
+    await expect(f.sender.inspect(f.t.nonce)).resolves.toMatchObject({
+      runId: f.mock.runId,
+      revoked: true,
+      receipt: run.origin.receipt,
+    });
+    expect(readPreparedHistory(f.dir).state.events).toEqual(events);
+  });
+
+  it('rejects Reset in either selected description even on the second observation', async () => {
+    const f = await primaryFixture();
+    await f.capture();
+    f.end();
+    const before = readdirSync(f.dir);
+    const names = readdirSync(f.dir + '.events');
+    for (const latest of [false, true]) {
+      for (const marker of [
+        { resetRunId: 'linked' },
+        { lastResetTime: { seconds: 102, nanos: 0 } },
+      ]) {
+        for (const observation of [1, 2]) {
+          let reads = 0;
+          Object.assign(f.mock.client.workflow, {
+            getHandle: (_workflow: string, run?: string) => ({
+              fetchHistory: f.fetchHistory,
+              describe: async () => ({
+                raw: {
+                  workflowExecutionInfo: f.info,
+                  workflowExtendedInfo:
+                    (run === undefined) === latest && ++reads === observation
+                      ? marker
+                      : { resetRunId: '', lastResetTime: null },
+                },
+              }),
+            }),
+          });
+          await expect(f.capture()).rejects.toThrow(/events-unknown/);
+          expect(reads).toBe(observation);
+        }
+      }
+    }
+    expect(readdirSync(f.dir)).toEqual(before);
+    expect(readdirSync(f.dir + '.events')).toEqual(names);
+    expect(f.read()).toMatchObject({ status: 'started', minimumWindow: null, retain: true });
+  });
+
+  it('rejects Reset evidence inside history but allows an ordinary sticky queue failure', async () => {
+    const f = await primaryFixture();
+    f.end();
+    const { EventType, WorkflowTaskFailedCause } = proto.temporal.api.enums.v1;
+    f.info.historyLength = 3;
+    f.last.eventId = 3;
+    const failure = {
+      eventId: 2,
+      eventType: EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED,
+      workflowTaskFailedEventAttributes: {},
+    };
+    f.events.splice(1, 0, failure);
+    for (const marker of [
+      { cause: WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW },
+      { baseRunId: 'base' },
+      { newRunId: 'linked' },
+      { forkEventVersion: 1 },
+    ]) {
+      failure.workflowTaskFailedEventAttributes = marker;
+      await expect(f.capture()).rejects.toThrow(/events-unknown/);
+      expect(existsSync(f.dir + '.events')).toBe(false);
+    }
+    failure.workflowTaskFailedEventAttributes = {
+      cause: WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_RESET_STICKY_TASK_QUEUE,
+      baseRunId: '',
+      newRunId: '',
+    };
+    await f.capture();
+    expect(f.read().status).toBe('ended');
+  });
+
   it('distinguishes a separate root from a reset or a hidden successor', async () => {
     const f = await primaryFixture();
     f.end();
@@ -5116,10 +5227,12 @@ describe('host preparation', () => {
       execution: { workflowId: id, runId: 'foreign' },
     };
     const linked = { ...other, firstRunId: f.mock.runId };
+    let resetRunId = 'linked';
     Object.assign(f.mock.client.workflow, {
       getHandle: (_id: string, runId?: string) => ({
         describe: async () => ({
           raw: {
+            workflowExtendedInfo: { resetRunId: runId === f.mock.runId ? resetRunId : 'unrelated' },
             workflowExecutionInfo:
               runId === f.mock.runId ? f.info : runId === 'linked' ? linked : other,
           },
@@ -5128,6 +5241,10 @@ describe('host preparation', () => {
       }),
       list: () => [{ workflowId: id, runId: 'foreign' }],
     });
+    await expect(f.capture()).rejects.toThrow(/events-unknown/);
+    expect(f.read()).toMatchObject({ status: 'unknown', minimumWindow: null, retain: true });
+    expect(existsSync(f.dir + '.events')).toBe(false);
+    resetRunId = '';
     await f.capture();
     other.firstRunId = 'independent';
     foreign.workflowExecutionStartedEventAttributes.firstExecutionRunId = 'independent';

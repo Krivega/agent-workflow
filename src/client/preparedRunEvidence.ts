@@ -10,6 +10,7 @@ import { object, requireContract, text } from '../contracts/project.js';
 import { reportAvailability, reportAvailabilityWindow } from '../policy/reportAvailability.js';
 import {
   excludeLegacy,
+  runEvidenceVersion,
   fixedAssignment,
   trialQueue,
   reservedDispatch,
@@ -219,6 +220,31 @@ function encode(event: Event) {
   return Buffer.from(HistoryEvent.encode(event).finish());
 }
 
+// Also usable when reconciling a retained receipt with partial live data.
+// A positive Reset signal overrides a lagging list and an unrelated latest Run.
+export function requireUnresetDescription(
+  raw: proto.temporal.api.workflowservice.v1.IDescribeWorkflowExecutionResponse,
+) {
+  const extra = raw.workflowExtendedInfo;
+  requireContract(!extra?.resetRunId && extra?.lastResetTime == null, unknown);
+}
+
+export function requireUnresetHistory(events: readonly Event[]) {
+  for (const event of events) {
+    const failure = event.workflowTaskFailedEventAttributes;
+    if (failure == null) continue;
+    requireContract(
+      failure.cause !==
+        proto.temporal.api.enums.v1.WorkflowTaskFailedCause
+          .WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW &&
+        !failure.baseRunId &&
+        !failure.newRunId &&
+        String(failure.forkEventVersion ?? 0) === '0',
+      unknown,
+    );
+  }
+}
+
 // Visibility can lag. Use it only to discover contradictions in addition
 // to the current Run. A later independent root never replaces the receipt.
 async function excludeRelatedRuns(
@@ -227,9 +253,11 @@ async function excludeRelatedRuns(
   selected: proto.temporal.api.workflow.v1.IWorkflowExecutionInfo,
 ) {
   const { workflowId } = origin.assignment.options;
-  const latest = (await client.workflow.getHandle(workflowId).describe()).raw.workflowExecutionInfo;
+  const { raw } = await client.workflow.getHandle(workflowId).describe();
+  const latest = raw.workflowExecutionInfo;
   requireContract(latest?.execution?.workflowId === workflowId, unknown);
   if (latest.execution.runId === origin.runId) {
+    requireUnresetDescription(raw);
     requireContract(
       latest.firstRunId === origin.runId &&
         latest.status === selected.status &&
@@ -286,7 +314,9 @@ export async function observePreparedRun(client: Client, run: ReturnType<typeof 
   const { workflowId } = assignment.options;
   const handle = client.workflow.getHandle(workflowId, runId, { followRuns: false });
   const { events } = await handle.fetchHistory();
-  const info = (await handle.describe()).raw.workflowExecutionInfo;
+  const { raw } = await handle.describe();
+  requireUnresetDescription(raw);
+  const info = raw.workflowExecutionInfo;
   requireContract(
     events != null &&
       events.length > 0 &&
@@ -299,6 +329,7 @@ export async function observePreparedRun(client: Client, run: ReturnType<typeof 
       String(info.historyLength) === String(events.length),
     unknown,
   );
+  requireUnresetHistory(events);
   const open = info.status === S.WORKFLOW_EXECUTION_STATUS_RUNNING;
   const first = events[0]!,
     last = open ? null : events.at(-1)!;
@@ -355,7 +386,7 @@ export function checkRecordedEvents(
   readEvent(run.root, prior.start);
   if (prior.end !== null) readEvent(run.root, prior.end);
   requireContract(
-    prior.version === 1 &&
+    prior.version === runEvidenceVersion &&
       same(prior.start, stamp(pair.start)) &&
       (prior.end === null
         ? prior.closure === null
@@ -369,7 +400,7 @@ export function checkRecordedEvents(
 export function retainedPair(run: ReturnType<typeof recordedRun>) {
   const { entry, origin, root } = run;
   const refs = entry.state.events;
-  requireContract(refs?.version === 1 && refs.receipt === origin.receipt, unknown);
+  requireContract(refs?.version === runEvidenceVersion && refs.receipt === origin.receipt, unknown);
   protectedPath(root, 'report');
   const names = [refs.start.sha256];
   if (refs.end !== null) names.push(refs.end.sha256);

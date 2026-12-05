@@ -57,9 +57,11 @@ export type StartReport = {
   version: 1;
   messages: null | { publication: ArtifactRef; consent: ArtifactRef };
 };
+// v1 did not rule out Reset in extended descriptions and task failures.
+export const runEvidenceVersion = 2;
 export type State = {
   events?: {
-    version: 1;
+    version: 1 | typeof runEvidenceVersion;
     receipt: string;
     terms: { daysAfterClosure: number; terms: string };
     start: ArtifactRef;
@@ -234,7 +236,8 @@ function inspectHistory(directory: string, durable: boolean) {
         (current.events !== undefined &&
           (recorded === undefined || current.events.receipt !== recorded)) ||
         (prior !== undefined &&
-          (!same(prior.start, current.events?.start) ||
+          (prior.version !== current.events?.version ||
+            !same(prior.start, current.events?.start) ||
             !same(prior.terms, current.events?.terms) ||
             (prior.end !== null && !same(prior, current.events))))
       )
