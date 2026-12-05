@@ -10,19 +10,22 @@ export function hostQueues(
   const names = new Set<string>();
   const readers = new Map<string, string>();
   const finalization: string[] = [];
-  function reserve(queue: string) {
+  const pollers: { taskQueue: string; type: 'Workflow' | 'Activity' }[] = [];
+  function reserve(queue: string, workflows: boolean) {
     // A lone surrogate would be replaced in UTF-8 and could alias another queue on the wire.
     requireContract(
       queue.length > 0 && Buffer.from(queue).toString() === queue && !names.has(queue),
       'task-dispatch-role-queue',
     );
     names.add(queue);
+    if (workflows) pollers.push({ taskQueue: queue, type: 'Workflow' });
+    pollers.push({ taskQueue: queue, type: 'Activity' });
   }
   function reader(queue: string) {
     if (readers.has(queue)) return;
     const control = queue + '.control';
-    reserve(queue);
-    reserve(control);
+    reserve(queue, true);
+    reserve(control, false);
     readers.set(queue, control);
   }
   reader(primary);
@@ -37,10 +40,10 @@ export function hostQueues(
       const queue = dispatchQueue(endpoint, primary, role);
       if (role === 'FinalizationWorkflow') {
         // Each finalization Worker binds one registration.
-        reserve(queue);
+        reserve(queue, true);
         finalization.push(queue);
       } else reader(queue);
     }
   }
-  return { names: [...names], readers, finalization };
+  return { names: [...names], readers, finalization, pollers };
 }

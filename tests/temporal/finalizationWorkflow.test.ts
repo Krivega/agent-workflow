@@ -222,6 +222,18 @@ describe('independent archive workflow and client', () => {
         maxHeartbeatThrottleInterval: '1 second',
       }),
     );
+    expect(sdk.create.mock.calls[0]![0]).not.toHaveProperty('identity');
+    await createFinalizationWorker(
+      {} as NativeConnection,
+      'archives',
+      'finalization.js',
+      f.registration,
+      f.authority,
+      join(f.root, 'archive-host'),
+      'custom',
+      'shared',
+    );
+    expect(sdk.create.mock.calls[1]![0]).toMatchObject({ namespace: 'custom', identity: 'shared' });
     const options = sdk.create.mock.calls[0]![0] as {
       activities: FinalizationActivities;
     };

@@ -29,6 +29,7 @@ import type {
   ReaderControlActivities,
 } from '../../src/contracts/readerControl.js';
 import { controlFixture } from './controlFixture.js';
+import { hostIdentity, registrationsSha256 } from '../../src/worker/hostIdentity.js';
 import { createReaderHost } from '../../src/worker/readerHost.js';
 import { readerKey } from '../../src/policy/readerControl.js';
 import type { ReviewActivities, ReviewInput } from '../../src/contracts/review.js';
@@ -191,7 +192,20 @@ describe('shared reader host', () => {
       f.profile,
       join(f.root, 'host'),
       2,
+      undefined,
+      'default',
+      'a'.repeat(64),
     );
+    const owner = object(JSON.parse(readFileSync(join(f.root, 'host', 'host-owner'), 'utf8')));
+    expect(host.identity).toBe(process.pid + '@aw-' + text(owner.id) + '-' + 'a'.repeat(64));
+    for (const [options] of sdk.create.mock.calls) expect(options.identity).toBe(host.identity);
+    expect(() => hostIdentity(process.pid, text(owner.id), 'bad')).toThrow(
+      'invalid-host-configuration-digest',
+    );
+    const one = { registration, threadId: 'one' },
+      two = { registration, threadId: 'two' };
+    expect(registrationsSha256([one, two])).toBe(files.digest(JSON.stringify([one, two])));
+    expect(registrationsSha256([two, one])).not.toBe(registrationsSha256([one, two]));
     expect(sdk.create.mock.calls.map(([options]) => options.taskQueue)).toEqual([
       'primary.control',
       'primary',
@@ -686,6 +700,8 @@ describe('shared reader host', () => {
       grant = readFileSync(join(gate.directory, 'grant.json')),
       stop = readFileSync(join(gate.directory, 'stopped.json')),
       second = await create();
+    expect(first.identity).toBe(process.pid + '@aw-' + instance);
+    expect(second.identity).not.toBe(first.identity);
     expect(second.taskAdmissionsDirectory).not.toBe(first.taskAdmissionsDirectory);
     await second.runUntil(async () => {
       expect(await controls().captureTaskExecutionBudget(input, firstBudget.manifest)).toEqual(

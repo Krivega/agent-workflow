@@ -209,6 +209,7 @@ function nativeSdkFixture(mode = 'accepted') {
         },
       };
       return {
+        identity: 'test-host',
         taskAdmissionsDirectory: null,
         async runUntil(run) {
           try {

@@ -22,11 +22,12 @@ import { NativeConnection, Runtime } from '@temporalio/worker';
 import { register } from 'tsx/esm/api';
 import { verifyTaskBudgetForNewRun } from '../../dist/worker/taskBudget.js';
 import { exactFields, identifier, object } from '../../dist/contracts/project.js';
+import { registrationsSha256 } from '../../dist/worker/hostIdentity.js';
 import { hostQueues } from '../../dist/worker/hostQueues.js';
 import { createReaderHost } from '../../dist/worker/readerHost.js';
 import { createFinalizationWorker } from '../../dist/worker/finalizationHost.js';
 import { parsePreparedTaskRegistration } from '../../dist/client/localTask.js';
-import { artifactStore, privateDirectory } from '../../dist/adapters/artifacts/files.js';
+import { artifactStore, digest, privateDirectory } from '../../dist/adapters/artifacts/files.js';
 import { nativeReaderAuthority } from '../../dist/adapters/codex/readerAuthority.js';
 import { nativeTaskSource } from '../../dist/adapters/codex/nativeTaskSource.js';
 import { nativeTaskHumanAuthority } from '../../dist/adapters/codex/taskHumanAuthority.js';
@@ -66,9 +67,17 @@ function json(path) {
 }
 
 const [action, root, ...extra] = process.argv.slice(2);
+const checkingPollers = action === '--check-pollers';
+if (checkingPollers) {
+  process.once('uncaughtException', () => {
+    process.exitCode = 1;
+    console.error('pollers-unverified');
+  });
+}
 assert(
   [
     '--check',
+    '--check-pollers',
     '--check-new-run-budget',
     '--check-writer',
     '--plist',
@@ -79,7 +88,7 @@ assert(
     '--restore-dispatch-policy',
     '--reopen-dispatch',
   ].includes(action) && !extra.length,
-  'Use --check|--check-new-run-budget|--check-writer|--plist|--run|--dispatch|--quiesce-dispatch|--upgrade-dispatch-policy|--restore-dispatch-policy|--reopen-dispatch HOST_DIRECTORY',
+  'Use --check|--check-pollers|--check-new-run-budget|--check-writer|--plist|--run|--dispatch|--quiesce-dispatch|--upgrade-dispatch-policy|--restore-dispatch-policy|--reopen-dispatch HOST_DIRECTORY',
 );
 // The operator fences all writers. Recheck identities and bytes to reject observable changes.
 function stoppedBudgetInputs(root) {
@@ -164,7 +173,15 @@ if (checkingBudget) {
 }
 privatePath(root, true);
 const offline = checkingBudget ? stoppedBudgetInputs(root) : undefined;
-const settingsJson = offline?.json ?? json;
+// Hash the exact bytes parsed by this invocation, without reopening mutable paths.
+const inputs = [];
+function fingerprintedJson(path) {
+  const bytes = readFileSync(privatePath(path, false));
+  inputs.push(digest(bytes));
+  return JSON.parse(bytes.toString('utf8'));
+}
+const fingerprint = checkingPollers || action === '--run';
+const settingsJson = fingerprint ? fingerprintedJson : (offline?.json ?? json);
 const config = settingsJson(join(root, 'worker.json'));
 const { maxTurnStarts, codexBinary, codexHome, disabledServers } = config;
 const configuredProfile = readerExecution(config.profile).profile;
@@ -247,6 +264,7 @@ for (const { route: projectRoute, registration } of entries) {
 // Keep dispatch controls and journal recovery available when the Worker cannot start.
 const checksWorker = [
   '--check',
+  '--check-pollers',
   '--check-new-run-budget',
   '--run',
   '--check-writer',
@@ -256,6 +274,10 @@ const queues = checksWorker ? hostQueues(route.taskQueue, entries) : undefined;
 const finalizationQueue = queues?.finalization[0];
 if (finalizationQueue !== undefined)
   assert.equal(entries.length, 1, 'Finalization requires its own project Worker');
+const registrations = fingerprint ? registrationsSha256(entries) : undefined;
+const configurationSha256 = fingerprint
+  ? digest(JSON.stringify([registrations, ...inputs]))
+  : undefined;
 if (!offline && action !== '--run')
   for (const { grantOptions } of entries)
     if (grantOptions !== undefined) openTaskResumeAuthorities(grantOptions);
@@ -311,6 +333,15 @@ if (offline) {
       input: JSON.stringify(plist),
     }),
   );
+} else if (checkingPollers) {
+  const receipt = {
+    schemaVersion: 1,
+    ...route,
+    pollers: queues.pollers,
+    registrationsSha256: registrations,
+    configurationSha256,
+  };
+  writeFileSync(1, Buffer.from(JSON.stringify(receipt) + '\n'));
 } else if (action === '--check') {
   console.log(
     JSON.stringify({
@@ -568,6 +599,7 @@ if (offline) {
         maxTurnStarts,
         resumeWritten,
         route.namespace,
+        configurationSha256,
       );
       const finalizer =
         finalizationQueue === undefined
@@ -580,6 +612,7 @@ if (offline) {
               projects[0].authority,
               privatePath(config.finalizationDirectory, true),
               route.namespace,
+              host.identity,
             );
       await host.runUntil(async () => {
         if (finalizer === undefined) await stopped;

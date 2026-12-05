@@ -407,6 +407,7 @@ function h03Fixture(mode = 'accepted') {
         },
       } as unknown as typeof sdk.models;
       return {
+        identity: 'test-host',
         taskAdmissionsDirectory: null,
         runUntil: async <T>(run: () => Promise<T>) => {
           try {

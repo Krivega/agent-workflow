@@ -17,6 +17,7 @@ import type { TaskTemplateRouteActivities } from '../contracts/taskTemplates.js'
 import type { TaskHostAdmission } from '../contracts/taskRecovery.js';
 import { taskHostPermissionOwner } from '../adapters/project/taskPermissionLock.js';
 import { taskAdmissionIdentity, taskAdmissionsRelativePath } from '../policy/taskRecovery.js';
+import { hostIdentity } from './hostIdentity.js';
 import { hostQueues } from './hostQueues.js';
 import { captureRegistration } from '../adapters/project/preparation.js';
 import { captureTaskBudget, inspectTaskBudgetForRun, TaskBudgetBusy } from './taskBudget.js';
@@ -102,6 +103,7 @@ export async function createReaderHost(
   maxTurnStarts: number,
   resumeWritten?: WrittenTaskExecution,
   namespace = 'default',
+  configurationSha256?: string,
 ) {
   projects = projects.map((project) => ({
     ...project,
@@ -114,6 +116,7 @@ export async function createReaderHost(
   const root = privateDirectory(directory);
   const instance = randomUUID(),
     tasksEnabled = projects.some((project) => project.localTasks !== undefined);
+  const identity = hostIdentity(process.pid, instance, configurationSha256);
   const taskAdmissionsDirectory = tasksEnabled
     ? join(root, taskAdmissionsRelativePath(instance, 3))
     : null;
@@ -850,6 +853,7 @@ export async function createReaderHost(
       },
     };
     const workerOptions = {
+      identity,
       connection,
       namespace,
       maxConcurrentActivityTaskExecutions: 1,
@@ -879,6 +883,7 @@ export async function createReaderHost(
     throw failure;
   }
   return {
+    identity,
     taskAdmissionsDirectory,
     async runUntil<T>(run: () => Promise<T>): Promise<T> {
       const runs = workers.map((worker) => worker.run());

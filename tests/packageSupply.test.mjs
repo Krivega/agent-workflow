@@ -291,6 +291,69 @@ async function checkPackagedWorker(root, temporary, run) {
     queues: ['tasks', 'tasks.control', 'archive', 'archive.control', 'archive.control.control'],
     projects: 1,
   });
+  const args = [worker, '--check-pollers', temporary];
+  const describe = () => JSON.parse(run(process.execPath, args));
+  const receipt = describe();
+  const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+  const workerFile = join(temporary, 'worker.json');
+  const { parsePreparedTaskRegistration } = await import(
+    join(root, 'dist/client/preparedTaskRegistration.js')
+  );
+  const parsed = parsePreparedTaskRegistration(JSON.parse(readFileSync(file, 'utf8')), temporary);
+  const registrationsSha256 = sha(
+    JSON.stringify([{ registration: parsed.registration, threadId: 'issuer' }]),
+  );
+  assert.deepEqual(receipt, {
+    schemaVersion: 1,
+    ...route,
+    pollers: [
+      ['tasks', 'Workflow'],
+      ['tasks', 'Activity'],
+      ['tasks.control', 'Activity'],
+      ['archive', 'Workflow'],
+      ['archive', 'Activity'],
+      ['archive.control', 'Workflow'],
+      ['archive.control', 'Activity'],
+      ['archive.control.control', 'Activity'],
+    ].map(([taskQueue, type]) => ({ taskQueue, type })),
+    registrationsSha256,
+    configurationSha256: sha(
+      JSON.stringify([registrationsSha256, sha(readFileSync(workerFile)), sha(readFileSync(file))]),
+    ),
+  });
+  save(workerFile, { ...config, maxTurnStarts: 1 });
+  const changed = describe();
+  assert.equal(changed.registrationsSha256, registrationsSha256);
+  assert.notEqual(changed.configurationSha256, receipt.configurationSha256);
+  save(workerFile, { ...config, projects: [{ file, threadId: 'other' }] });
+  const rebound = describe();
+  assert.notEqual(rebound.registrationsSha256, registrationsSha256);
+  assert.notEqual(rebound.configurationSha256, receipt.configurationSha256);
+  save(workerFile, config);
+  assert.deepEqual(describe(), receipt);
+  const original = JSON.parse(readFileSync(file, 'utf8'));
+  save(file, { ...original, registration: { ...original.registration, generation: 2 } });
+  const renewed = describe();
+  assert.deepEqual(renewed.pollers, receipt.pollers);
+  assert.notEqual(renewed.registrationsSha256, registrationsSha256);
+  assert.notEqual(renewed.configurationSha256, receipt.configurationSha256);
+  const readOnly = openSync(file, 'r');
+  try {
+    const failure = spawnSync(process.execPath, args, {
+      encoding: 'utf8',
+      stdio: ['ignore', readOnly, 'pipe'],
+    });
+    assert.equal(failure.status, 1);
+    assert.equal(failure.stderr.trim(), 'pollers-unverified');
+  } finally {
+    closeSync(readOnly);
+  }
+  writeFileSync(file, 'private-invalid-input');
+  const invalid = spawnSync(process.execPath, args, { encoding: 'utf8' });
+  assert.deepEqual(
+    [invalid.status, invalid.stdout, invalid.stderr.trim()],
+    [1, '', 'pollers-unverified'],
+  );
   save(
     file,
     withQueues(registration, {
@@ -298,11 +361,14 @@ async function checkPackagedWorker(root, temporary, run) {
       ReviewWorkflow: 'reviews',
     }),
   );
-  for (const action of ['--check', '--run']) {
+  for (const action of ['--check', '--run', '--check-pollers']) {
     const rejected = spawnSync(process.execPath, [worker, action, temporary], { encoding: 'utf8' });
     assert.equal(rejected.status, 1);
     assert.equal(rejected.stdout, '');
-    assert.match(rejected.stderr, /task-dispatch-role-queue/u);
+    assert.match(
+      rejected.stderr,
+      action === '--check-pollers' ? /pollers-unverified/u : /task-dispatch-role-queue/u,
+    );
   }
   // Dispatch must still reach its own configuration so existing runs can be controlled.
   const dispatch = spawnSync(process.execPath, [worker, '--dispatch', temporary], {
@@ -323,7 +389,8 @@ if (process.argv[2] === '--version') {
   const fs = require('node:fs');
   const path = require('node:path');
   const assert = require('node:assert/strict');
-  assert.equal(path.dirname(process.cwd()), ${JSON.stringify(join(temporary, 'artifacts', 'copies'))});
+  const reader = process.cwd() === ${JSON.stringify(temporary)};
+  if (!reader) assert.equal(path.dirname(process.cwd()), ${JSON.stringify(join(temporary, 'artifacts', 'copies'))});
   assert.equal(process.env.CODEX_HOME, ${JSON.stringify(config.codexHome)});
   assert.deepEqual(process.argv.slice(-2), ['app-server', '--stdio']);
   const lines = require('node:readline').createInterface({ input: process.stdin });
@@ -333,6 +400,7 @@ if (process.argv[2] === '--version') {
     let result;
     if (method === 'initialize') result = {};
     else if (method === 'account/read') {
+      assert.equal(reader, false);
       assert.deepEqual(params, { refreshToken: false });
       result = JSON.parse(fs.readFileSync(${JSON.stringify(writerAccount)}));
     } else if (method === 'mcpServerStatus/list') {
@@ -367,6 +435,49 @@ if (process.argv[2] === '--version') {
     projects: 1,
   });
   assert.deepEqual(readdirSync(join(temporary, 'artifacts', 'copies')), []);
+  // Intercept the installed SDK boundary. No server or model is involved.
+  const hook = join(root, 'observe-worker.mjs');
+  writeFileSync(
+    hook,
+    `
+    import { readFileSync } from 'node:fs';
+    import { Worker, Runtime, NativeConnection } from '@temporalio/worker';
+    Runtime.install = () => {};
+    NativeConnection.connect = async () => ({close() {}});
+    const workers = [];
+    Worker.create = async ({identity, taskQueue, workflowsPath, activities}) => {
+      workers.push({identity, taskQueue, workflows: !!workflowsPath, activities: !!activities});
+      const {promise, resolve} = Promise.withResolvers();
+      return {run: () => promise, shutdown: resolve, runUntil() {
+        const owner = JSON.parse(readFileSync('state/host-owner'));
+        console.log(JSON.stringify({owner, workers}));
+      }};
+    };
+  `,
+  );
+  const finalizationDirectory = join(temporary, 'archive');
+  mkdirSync(finalizationDirectory, { mode: 0o700 });
+  mkdirSync(join(temporary, 'sessions'), { mode: 0o700 });
+  save(workerFile, { ...config, finalizationDirectory });
+  save(
+    file,
+    withQueues(registration, { FinalizationWorkflow: 'archive', ReviewWorkflow: 'review.control' }),
+  );
+  const expected = describe();
+  const observed = JSON.parse(
+    run(process.execPath, ['--import', hook, worker, '--run', temporary]),
+  );
+  const identity =
+    observed.owner.pid + '@aw-' + observed.owner.id + '-' + expected.configurationSha256;
+  const actual = [];
+  for (const options of observed.workers) {
+    assert.equal(options.identity, identity);
+    if (options.workflows) actual.push({ taskQueue: options.taskQueue, type: 'Workflow' });
+    if (options.activities) actual.push({ taskQueue: options.taskQueue, type: 'Activity' });
+  }
+  assert.equal(actual.length, expected.pollers.length);
+  assert.deepEqual(new Set(actual), new Set(expected.pollers));
+  save(file, registration);
   for (const clientVersion of ['0.169.1', '0.171.0-alpha.13.1']) {
     save(join(temporary, 'worker.json'), {
       ...config,

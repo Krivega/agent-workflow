@@ -4966,7 +4966,7 @@ describe('host preparation', () => {
     const module = await import('../../src/worker/hostQueues.js');
     const historical = vi
       .spyOn(module, 'hostQueues')
-      .mockReturnValue({ names: [], readers: new Map(), finalization: [] });
+      .mockReturnValue({ names: [], readers: new Map(), finalization: [], pollers: [] });
     const t = await setup(false, 0, undefined, endpoint);
     const { revoke } = t.open().registerPreparation();
     await t.approve();
