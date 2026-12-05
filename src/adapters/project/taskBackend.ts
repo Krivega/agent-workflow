@@ -1607,6 +1607,10 @@ function inventoryOwner(home: string, projectId: string, path: string): Prepared
 export function preparedTaskDirectory(workspace: string, projectId: string, taskId: string) {
   const home = backendLocation(workspace);
   if (home === null) return null;
+  return preparedTaskDirectoryAt(home, projectId, taskId);
+}
+
+export function preparedTaskDirectoryAt(home: string, projectId: string, taskId: string) {
   const roots = exclusionRoots(home, projectId);
   const found: string[] = [];
   let selected: PreparedOwner | undefined;

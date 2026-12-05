@@ -29,6 +29,7 @@ import {
   checkPreparedStorage,
   independentTaskHold,
   pinPreparedTask,
+  preparedTaskDirectoryAt,
   requireUnpreparedTask,
   taskBackendHome,
   trustedTaskBackendRegistration,
@@ -194,8 +195,15 @@ export function hostStartAdmission(settings: {
         unknown,
       );
       checkPreparedTask(home, owner, names);
-    } else if (evidence === undefined) {
-      requireUnpreparedTask(taskBackendHome(binding.workspace), target.projectId, target.taskId);
+    } else {
+      // A damaged first snapshot can look historical. Rule out both direct
+      // task keys and a surviving card or origin pin before trusting absence.
+      const home = taskBackendHome(binding.workspace);
+      requireUnpreparedTask(home, target.projectId, target.taskId);
+      requireContract(
+        preparedTaskDirectoryAt(home, target.projectId, target.taskId) === null,
+        unknown,
+      );
     }
   }
   function append(
@@ -270,14 +278,12 @@ export function hostStartAdmission(settings: {
       return true;
     }
   }
-  function hold(entry: ReturnType<typeof load>, detached: string | null, repair: boolean) {
-    const evidence = entry.enrollment;
-    if (!hasPreparedOwner(evidence)) return entry.consistent ? null : false;
+  function hold(evidence: Evidence, names: string[], detached: string | null, repair: boolean) {
     try {
       return independentTaskHold(
         evidence.policy.policy.home,
         ownerOf(evidence),
-        entry.names,
+        names,
         detached,
         repair,
       );
@@ -287,8 +293,13 @@ export function hostStartAdmission(settings: {
     }
   }
   function reported(entry: ReturnType<typeof load>, repair: boolean) {
-    const independentHold = hold(entry, entry.detached, repair);
-    const disputed = independentHold === false || uncertain(entry);
+    const disputedOwner = uncertain(entry);
+    const independentHold = hasPreparedOwner(entry.enrollment)
+      ? hold(entry.enrollment, entry.names, entry.detached, repair)
+      : disputedOwner
+        ? false
+        : null;
+    const disputed = independentHold === false || disputedOwner;
     const { state } = entry;
     const receipt = state.receipt!;
     const timed = { ...timedReceipt(timing, receipt), independentHold };
@@ -711,13 +722,13 @@ export function hostStartAdmission(settings: {
           startNonce: state.reservation?.startNonce ?? null,
           mayHaveSent: state.mayHaveSent,
         };
-        if (!entry.consistent || (hasPreparedOwner(entry.enrollment) && uncertain(entry))) {
+        if (uncertain(entry)) {
           // Do not fork the owner's chain from a possibly rolled-back head.
           // This independent receipt can only prohibit. Keep the original
           // measurement bound to it even if a later restore recovers a nonce.
           const detached = { ...receipt, mayHaveSent: state.mayHaveSent || null };
           const hash = journal.prohibit(names.at(-1)!, detached);
-          hold(entry, hash, true);
+          if (hasPreparedOwner(entry.enrollment)) hold(entry.enrollment, names, hash, true);
         } else append(names, { ...state, receipt }, 'stop');
         const accepted = load(true);
         const stored = accepted.state.receipt!;

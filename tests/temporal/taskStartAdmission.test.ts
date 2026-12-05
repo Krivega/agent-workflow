@@ -4428,7 +4428,7 @@ describe('host preparation', () => {
     },
   );
 
-  it.each(['malformed', 'unsupported'])(
+  it.each(['malformed', 'unsupported', 'obsolete', 'missing', 'orphan'])(
     'keeps a local withdrawal with an unconfirmed enrollment (%s)',
     async (damage) => {
       const t = await verifiedFixture(false);
@@ -4437,14 +4437,29 @@ describe('host preparation', () => {
       const { names, state } = t.read();
       const first = structuredClone(state);
       if (damage === 'malformed') Object.assign(first.preparation!, { policy: null });
+      else if (damage === 'obsolete') first.preparation!.version = 2;
       else delete first.preparation;
       renameSync(join(directory, names[0]!), join(t.f.root, 'original'));
       const { hostJournal } = await import('../../src/worker/hostStartAdmission.js');
       const journal = hostJournal(directory);
       const head = journal.append([], first, () => {}, false);
       if (damage === 'unsupported') journal.append([head], state, () => {}, false);
+      if (damage === 'orphan') {
+        for (const group of holdGroups(t)) {
+          for (const key of readdirSync(group).filter((key) => key.startsWith('archive-')))
+            renameSync(join(group, key), join(t.f.root, basename(dirname(group)) + '-' + key));
+        }
+      }
       const request = t.f.agree(revoke, 'withdraw');
-      expect(t.open().accept(request)).toMatchObject({ independentHold: false });
+      expect(t.open().accept(request)).toMatchObject({ independentHold: false, mayHaveSent: null });
+      expect(t.open().status(null)).toMatchObject({ unknown: true, hold: true });
+      const { host, chat } = localChannel();
+      const [, reply] = await Promise.all([
+        t.open().receiveRevocation(host),
+        requestStartRevocation(chat, { action: 'inspect', revoke, source: request }, () => true),
+      ]);
+      expect(reply.state).toBe('accepted');
+      expect(reply.message).toContain('Независимая отметка запрета не подтверждена');
       expect(t.open().status(null).message).toContain(
         'Независимая отметка запрета не подтверждена',
       );
@@ -8696,6 +8711,75 @@ describe('host preparation', () => {
         .slice(0, -5),
     );
   }
+  it('reads a historical withdrawal alongside another task with intact independent pins', async () => {
+    const t = await setup(false);
+    t.open().registerPreparation();
+    const target = {
+      ...t.base.scope.target,
+      taskId: t.b.taskId,
+      workflowId: 'aw/task/' + t.b.projectId + '/' + t.b.taskId,
+    };
+    const historic = hostStartAdmission({ ...t.base, scope: { ...t.base.scope, target } });
+    const { revoke } = historic.registerPreparation();
+    const request = t.f.agree(revoke, 'withdraw');
+    const receipt = historic.accept(request);
+    expect(receipt).toMatchObject({ independentHold: null, mayHaveSent: false });
+    const publish = vi.spyOn(artifactFiles, 'publishFile');
+    expect(historic.status(null)).toMatchObject({ unknown: false, hold: true, receipt });
+    expect(historic.accept(request)).toEqual(receipt);
+    expect(publish).not.toHaveBeenCalled();
+    expect(t.open().status(null)).toMatchObject({ unknown: false, hold: false });
+  });
+
+  async function historicalEnrollment(version: number, sent: boolean) {
+    const t = await setup(false);
+    const { open, approve, base } = t;
+    const { revoke } = open().registerPreparation();
+    await approve();
+    const nonce = open().reserve();
+    if (sent) open().send(nonce, () => undefined);
+    // Recreate the previous private snapshot format and its complete hash chain.
+    const directory = historyDirectory(base.directory);
+    let previous: string | null = null;
+    for (const [i, name] of readdirSync(directory).sort().entries()) {
+      const path = join(directory, name);
+      const row = JSON.parse(readFileSync(path, 'utf8')) as {
+        previous: string | null;
+        state: { preparation: { version: number } };
+      };
+      row.previous = previous;
+      row.state.preparation.version = version;
+      const bytes = Buffer.from(JSON.stringify(row));
+      previous = i + '-' + digest(bytes);
+      unlinkSync(path);
+      writeFileSync(join(directory, previous), bytes);
+    }
+    writeFileSync(directory + '.head', previous!);
+    return { ...t, nonce, revoke };
+  }
+
+  it.each([false, true])(
+    'disputes historical evidence when independent assignments survive (sent %s)',
+    async (sent) => {
+      const { open, nonce, revoke, f } = await historicalEnrollment(2, sent);
+      expect(open().status(null)).toMatchObject({
+        hold: true,
+        unknown: true,
+        startNonce: nonce,
+        mayHaveSent: sent || null,
+      });
+      const request = f.agree(revoke, 'withdraw');
+      const receipt = open().accept(request);
+      expect(receipt).toMatchObject({
+        independentHold: false,
+        mayHaveSent: sent || null,
+        startNonce: nonce,
+      });
+      expect(open().accept(request)).toEqual(receipt);
+      expect(open().status(null).message).toContain('Независимая отметка запрета не подтверждена');
+    },
+  );
+
   it.each([
     [1, false],
     [1, true],
@@ -8704,28 +8788,14 @@ describe('host preparation', () => {
   ] as const)(
     'holds version %i evidence but preserves nonce, receipt and possible send (%s)',
     async (version, sent) => {
-      const { open, approve, f, base } = await setup(false);
-      const { revoke } = open().registerPreparation();
-      await approve();
-      const nonce = open().reserve();
-      if (sent) open().send(nonce, () => undefined);
-      // Recreate the previous private snapshot format and its complete hash chain.
-      const directory = historyDirectory(base.directory);
-      let previous: string | null = null;
-      for (const [i, name] of readdirSync(directory).sort().entries()) {
-        const path = join(directory, name);
-        const row = JSON.parse(readFileSync(path, 'utf8')) as {
-          previous: string | null;
-          state: { preparation: { version: number } };
-        };
-        row.previous = previous;
-        row.state.preparation.version = version;
-        const bytes = Buffer.from(JSON.stringify(row));
-        previous = i + '-' + digest(bytes);
-        unlinkSync(path);
-        writeFileSync(join(directory, previous), bytes);
-      }
-      writeFileSync(directory + '.head', previous!);
+      const { open, f, base, nonce, revoke, a } = await historicalEnrollment(version, sent);
+      // These versions predate both independent inventories and the locator.
+      for (const path of [
+        join(f.home, 'backend-assignments'),
+        join(dirname(a.registration.path), '.agent-workflow-preparations'),
+        join(dirname(f.home), 'agent-workflow-preparations'),
+      ])
+        renameSync(path, join(f.root, 'saved-' + basename(path)));
       expect(open().status(null)).toMatchObject({
         hold: true,
         unknown: false,
@@ -8756,6 +8826,7 @@ describe('host preparation', () => {
       expect(inspected).toContain('Доказательство подготовки устарело. Новые действия запрещены.');
       expect(inspected).not.toMatch(/запуск ещё возможен/i);
       const receipt = open().accept(request);
+      expect(receipt.independentHold).toBeNull();
       expect(open().status(null)).toMatchObject({
         hold: true,
         mayHaveSent: sent,
