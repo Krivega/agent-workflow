@@ -1,5 +1,6 @@
 import { lstatSync, mkdirSync, rmdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { withTaskPolicyLock } from '../adapters/project/taskBackend.js';
 export { hostPreparationDirectory } from '../adapters/project/taskBackend.js';
 export function hasHostPreparation(directory: string) {
   return ['', '.head', '.head.next', '.time', '.stop', '.withdrawal', '.report', '.events'].some(
@@ -20,4 +21,8 @@ export function withAdmissionLock<T>(root: string, run: () => T) {
   } finally {
     release();
   }
+}
+
+export function withPolicyAdmissionLock<T>(root: string, workspace: string, run: () => T) {
+  return withAdmissionLock(root, () => withTaskPolicyLock(workspace, run));
 }

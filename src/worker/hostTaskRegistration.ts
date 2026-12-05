@@ -36,7 +36,7 @@ import {
 import {
   hasHostPreparation,
   hostPreparationDirectory,
-  withAdmissionLock,
+  withPolicyAdmissionLock,
 } from './taskDispatchLock.js';
 
 type Inventory = ReturnType<typeof inspectTaskBindings>;
@@ -339,7 +339,7 @@ export function registerHostTask(host: Host, value: Request): Receipt {
   ownedDirectory(directory);
   const guard = taskBackendGuard(workspace, true);
   const settings = { workspace, directory, current: () => host.current() };
-  return withAdmissionLock(directory, () => {
+  return withPolicyAdmissionLock(directory, workspace, () => {
     const inspect = () => inspectRegistration(settings, request, guard);
     const initial = inspect();
     if (!initial.complete) {

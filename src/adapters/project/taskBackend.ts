@@ -208,6 +208,45 @@ export function privateBackendFileOwner(path: string, stat: { uid: number; mode:
 function preparationWitness(home: string) {
   return join(dirname(home), 'agent-workflow-preparations');
 }
+// Publish the common directory before even the first sender write. An interrupted
+// enrollment may never reach the project locator or either snapshot inventory.
+export function beginPreparationInventory(home: string) {
+  const directory = privateDirectory(preparationWitness(home));
+  protectedDirectory(directory);
+  syncDirectory(dirname(directory));
+}
+
+// B1 cannot interpret any generation of prepared evidence. Inspect namespaces,
+// including broken links and incomplete publications, without following a pin.
+export function requireLegacyTransition(policy: TaskBackendPolicy) {
+  const { home, bindings } = policy;
+  const unknown = 'task-dispatch-policy-transition-unknown';
+  safeParent(home);
+  requireContract(
+    bindings !== undefined &&
+      !present(preparationWitness(home)) &&
+      !present(join(home, 'backend-preparations')) &&
+      !present(join(home, 'backend-registrations')) &&
+      !readdirSync(home).some((name) =>
+        ['.registration-', '.backend-policy-', '.pending-'].some((prefix) =>
+          name.startsWith(prefix),
+        ),
+      ) &&
+      !inventoryEntries(join(home, 'backend-assignments')).some((name) =>
+        name.toLowerCase().startsWith('.prepared-'),
+      ),
+    unknown,
+  );
+  for (const binding of bindings) {
+    const parent = dirname(binding.registration.path);
+    requireContract(
+      taskBackendHome(binding.workspaceRoot) === home && !present(external(parent)),
+      unknown,
+    );
+    trustedTaskBackendRegistration(policy, binding.workspaceRoot, binding);
+  }
+}
+
 function backendEvidence(home: string) {
   return [
     join(home, 'backend-assignments'),
@@ -745,9 +784,7 @@ export function pinPreparedTask(
   // Every key, including the independent external group, is durable before
   // historical readers can observe a locator that requires the project.
   if (initial && !present(pin)) {
-    privateDirectory(dirname(pin));
-    syncDirectory(dirname(dirname(pin)));
-    protectedDirectory(dirname(pin));
+    beginPreparationInventory(home);
     publishFile(pin, locatorBytes(pin, owner.registrationDirectory));
   }
 }
@@ -803,7 +840,20 @@ export function independentTaskHold(
 // shorter lock too, including on filesystems where project case is significant.
 export function withTaskAssignmentLock<T>(home: string, projectId: string, run: () => T) {
   safeParent(home);
-  const lock = join(home, '.assignment-lock-' + identifier(projectId).toLowerCase());
+  return withBackendLock(
+    join(home, '.assignment-lock-' + identifier(projectId).toLowerCase()),
+    run,
+  );
+}
+
+// Always inside the sender lock, before project assignment or Worker recovery.
+// Linked worktrees and distinct senders must contend even across a home restore.
+export function withTaskPolicyLock<T>(workspace: string, run: () => T) {
+  const common = dirname(taskBackendHome(workspace));
+  return withBackendLock(join(common, 'agent-workflow-policy-lock'), run);
+}
+
+function withBackendLock<T>(lock: string, run: () => T) {
   mkdirSync(lock, { mode: 0o700 });
   const identity = lstatSync(lock, { bigint: true });
   try {

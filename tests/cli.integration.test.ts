@@ -8,6 +8,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -2052,6 +2053,34 @@ it('hands off the same isolated Temporal Run under a quiesced v2 policy before p
       successorId: 'policy-successor',
       readerInventory: inventory([retired, { workspace: linked, retiredReaders: [] }]),
     };
+    const snapshotPath = join(dispatchDirectory, 'policy-' + execution.compatibilityPolicy.sha256);
+    const pin = { sha256: digest(upgraded), bytes: upgraded.length };
+    const reopen = () => reopenTaskDispatch(dispatchDirectory, linked, pin);
+    function refuseWithTrace(action: () => unknown, current: Buffer) {
+      const assignments = join(home, 'backend-assignments');
+      mkdirSync(assignments, { recursive: true, mode: 0o700 });
+      mkdirSync(join(assignments, 'ordinary'), { recursive: true, mode: 0o700 });
+      for (const trace of [
+        join(dirname(home), 'agent-workflow-preparations'),
+        join(assignments, '.PREPARED-other'),
+        join(home, 'backend-preparations'),
+        join(dirname(registration), '.agent-workflow-preparations'),
+        join(home, 'backend-registrations'),
+        join(home, '.registration-interrupted'),
+        join(home, '.backend-policy-interrupted'),
+        join(home, '.pending-interrupted'),
+        join(dispatchDirectory, 'registration-' + digest(home) + '-lost'),
+      ]) {
+        symlinkSync('lost', trace);
+        try {
+          expect(action).toThrow('task-dispatch-policy-transition-unknown');
+          expect(readFileSync(policy)).toEqual(current);
+          expect(existsSync(join(dispatchDirectory, 'quiesced'))).toBe(true);
+        } finally {
+          rmSync(trace);
+        }
+      }
+    }
     expect(() => changeTaskDispatchPolicy({ ...transition, upgrade: upgraded })).toThrow(
       'task-dispatch-policy-transition-unknown',
     );
@@ -2136,9 +2165,12 @@ it('hands off the same isolated Temporal Run under a quiesced v2 policy before p
         });
         expect(readFileSync(oldAdmissionPath)).toEqual(oldAdmission);
         expect(readFileSync(reservation)).toEqual(oldReservation);
-        await run();
-        child.send('stop');
-        expect(await exit).toEqual([0, null]);
+        try {
+          await run();
+        } finally {
+          child.send('stop');
+          expect(await exit).toEqual([0, null]);
+        }
       } finally {
         if (child.exitCode === null && child.signalCode === null) {
           child.kill('SIGTERM');
@@ -2149,7 +2181,6 @@ it('hands off the same isolated Temporal Run under a quiesced v2 policy before p
     await resumeWorker('policy-successor', async () => {
       expect(await handle.query('handoffWritten')).toBe(true);
       expect(readFileSync(policy)).toEqual(quiesced);
-      const snapshotPath = join(dispatchDirectory, 'policy-' + digest(quiesced));
       writeFileSync(snapshotPath, quiesced, { mode: 0o600, flag: 'wx' });
       const incomplete = inventory([retired]);
       expect(() =>
@@ -2241,8 +2272,12 @@ it('hands off the same isolated Temporal Run under a quiesced v2 policy before p
       ]);
       const kill = process.kill;
       const inspect = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
-        if (pid === owner.pid && signal === 0)
+        if (pid === owner.pid && signal === 0) {
+          expect(() => reopenTaskDispatch(join(f.root, 'other-sender'), linked, pin)).toThrow(
+            /EEXIST/,
+          );
           throw Object.assign(new Error('fixture process inspection denied'), { code: 'EPERM' });
+        }
         return kill(pid, signal);
       });
       try {
@@ -2253,10 +2288,43 @@ it('hands off the same isolated Temporal Run under a quiesced v2 policy before p
       } finally {
         inspect.mockRestore();
       }
+      refuseWithTrace(
+        () => changeTaskDispatchPolicy({ ...transition, upgrade: upgraded }),
+        quiesced,
+      );
+      expect(readFileSync(snapshotPath)).toEqual(quiesced);
+      expect(existsSync(snapshotPath + '.transition')).toBe(false);
       expect(changeTaskDispatchPolicy({ ...transition, upgrade: upgraded })).toEqual({
         sha256: digest(upgraded),
         bytes: upgraded.length,
       });
+      refuseWithTrace(reopen, upgraded);
+      writeFileSync(registration, '{}');
+      expect(reopen).toThrow('backend-registration-changed');
+      rmSync(registration);
+      expect(reopen).toThrow();
+      writeFileSync(registration, registrationBytes, { mode: 0o600 });
+      const receipt = snapshotPath + '.transition';
+      const recorded = readFileSync(receipt);
+      for (const invalid of [
+        { next: pin, mode: 0 },
+        { next: {}, mode: 0o600 },
+      ]) {
+        writeFileSync(receipt, JSON.stringify(invalid));
+        expect(reopen).toThrow('task-dispatch-policy-transition-unknown');
+      }
+      writeFileSync(receipt, recorded);
+      renameSync(snapshotPath, snapshotPath + '.saved');
+      expect(reopen).toThrow();
+      writeFileSync(snapshotPath, upgraded, { mode: 0o600 });
+      expect(reopen).toThrow('task-dispatch-policy-transition-unknown');
+      const forged = join(dispatchDirectory, 'policy-' + digest(upgraded));
+      renameSync(snapshotPath, forged);
+      renameSync(receipt, forged + '.transition');
+      expect(reopen).toThrow('task-dispatch-policy-transition-unknown');
+      renameSync(forged + '.transition', receipt);
+      renameSync(snapshotPath + '.saved', snapshotPath);
+      expect(existsSync(join(dispatchDirectory, 'quiesced'))).toBe(true);
       expect(
         reopenTaskDispatch(dispatchDirectory, f.workspace, {
           sha256: digest(upgraded),
@@ -2269,6 +2337,7 @@ it('hands off the same isolated Temporal Run under a quiesced v2 policy before p
       expect(await once(refused, 'exit')).toEqual([1, null]);
       expect(await handle.query('handoffWritten')).toBe(true);
     });
+    refuseWithTrace(() => changeTaskDispatchPolicy(transition), upgraded);
     expect(changeTaskDispatchPolicy(transition)).toEqual(execution.compatibilityPolicy);
     expect(readFileSync(policy)).toEqual(quiesced);
     await resumeWorker('policy-rollback-owner', async () => {

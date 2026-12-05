@@ -24,6 +24,7 @@ import { controlRef } from '../policy/readerControl.js';
 import { parseTaskHumanTarget } from '../policy/taskHuman.js';
 import {
   checkTaskPolicyExtension,
+  beginPreparationInventory,
   checkPreparedTask,
   checkPreparedStorage,
   independentTaskHold,
@@ -67,6 +68,7 @@ import {
   hasHostPreparation,
   hostPreparationDirectory,
   withAdmissionLock,
+  withPolicyAdmissionLock,
 } from './taskDispatchLock.js';
 
 type Source = ReturnType<typeof nativeTaskSource>;
@@ -156,9 +158,15 @@ export function hostStartAdmission(settings: {
   function locked<T>(run: () => T) {
     return withAdmissionLock(root, run);
   }
+  function assignment<T>(run: () => T) {
+    return withTaskAssignmentLock(taskBackendHome(binding.workspace), target.projectId, run);
+  }
   function assigning<T>(run: () => T) {
-    return locked(() =>
-      withTaskAssignmentLock(taskBackendHome(binding.workspace), target.projectId, run),
+    return locked(() => assignment(run));
+  }
+  function enrolling<T>(run: () => T) {
+    return withPolicyAdmissionLock(root, binding.workspace, () =>
+      preparation === undefined ? run() : assignment(run),
     );
   }
   function deciding<T>(run: () => T) {
@@ -455,7 +463,7 @@ export function hostStartAdmission(settings: {
     // Only the host enrolling a known new preparation may initialize storage.
     // All resumed operations, including showing the preview, require the record.
     registerPreparation() {
-      return deciding(() => {
+      return enrolling(() => {
         if (journal.exists()) refresh();
         else {
           requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');
@@ -474,6 +482,7 @@ export function hostStartAdmission(settings: {
               ? undefined
               : { cardName: basename(checked.policy.scope.binding.card), origin: checked.origin },
           );
+          beginPreparationInventory(taskBackendHome(binding.workspace));
           mkdirSync(directory, { mode: 0o700 });
           syncDirectory(root);
           append(

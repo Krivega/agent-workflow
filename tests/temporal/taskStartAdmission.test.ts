@@ -6439,6 +6439,80 @@ describe('host preparation', () => {
     expect(readdirSync(dir)).toEqual(before);
   });
 
+  it('retains an interrupted first enrollment before sender publication and permits the exact retry', async () => {
+    const t = await setup(false);
+    const { host, request } = registration(t);
+    const other = join(t.f.root, 'other');
+    mkdirSync(other, { mode: 0o700 });
+    const witness = join(dirname(t.f.home), 'agent-workflow-preparations');
+    const sync = artifactFiles.syncDirectory;
+    const cut = vi.spyOn(artifactFiles, 'syncDirectory').mockImplementation((path) => {
+      sync(path);
+      if (path !== dirname(t.f.home) || !existsSync(witness)) return;
+      expect(existsSync(join(t.base.directory, 'admission-lock'))).toBe(true);
+      expect(existsSync(join(t.f.home, '.assignment-lock-' + t.a.projectId))).toBe(true);
+      expect(() => registerHostTask({ ...host, directory: other }, request)).toThrow(/EEXIST/);
+      throw Error('interrupted before sender publication');
+    });
+    try {
+      expect(() => t.open().registerPreparation()).toThrow('interrupted before sender publication');
+    } finally {
+      cut.mockRestore();
+    }
+    expect(readdirSync(t.base.directory)).toEqual([]);
+    expect(readdirSync(witness)).toEqual([]);
+    expect(t.open().registerPreparation().revoke).toMatch(/^Отзываю запуск /u);
+  });
+
+  it('serializes both registrations and reopening across senders and retains independent evidence', async () => {
+    const t = await setup(false);
+    const { host, request } = registration(t);
+    const other = join(t.f.root, 'restored');
+    quiesceTaskDispatch(other);
+    const bytes = readFileSync(t.file);
+    const next = { sha256: digest(bytes), bytes: bytes.length };
+    const previous = Buffer.from(
+      JSON.stringify({
+        schemaVersion: 2,
+        newTasks: 'blocked',
+        startAdmission: 'task-start-admission/1',
+      }),
+    );
+    const path = join(other, 'policy-' + digest(previous));
+    writeFileSync(path, previous, { mode: 0o600 });
+    writeFileSync(
+      path + '.transition',
+      JSON.stringify({ next, mode: lstatSync(t.file).mode & 0o777 }),
+      { mode: 0o600 },
+    );
+    const reopen = () => reopenTaskDispatch(other, t.f.workspace, next);
+    const gate = t.open();
+    const { revoke } = gate.registerPreparation();
+    expect(() => reopen()).toThrow('task-dispatch-policy-transition-unknown');
+    expect(existsSync(join(other, 'quiesced'))).toBe(true);
+    const third = join(t.f.root, 'third');
+    mkdirSync(third, { mode: 0o700 });
+    const independent = hostStartAdmission({
+      ...t.base,
+      directory: join(t.f.root, 'fourth'),
+      preparation: t.preparation,
+    });
+    const requestRevocation = t.f.agree(revoke, 'withdraw');
+    let received = false;
+    const current = () => {
+      expect(reopen).toThrow(/EEXIST/);
+      expect(() => independent.registerPreparation()).toThrow(/EEXIST/);
+      if (!received) {
+        expect(gate.status(null).mayHaveSent).toBe(false);
+        expect(gate.accept(requestRevocation).mayHaveSent).toBe(false);
+        received = true;
+      }
+      return host.current();
+    };
+    registerHostTask({ ...host, directory: third, current }, request);
+    expect(received).toBe(true);
+  });
+
   it('keeps the transition closed whichever side takes the admission lock first', async () => {
     const a = await setup(false);
     expect(quiesceTaskDispatch(a.base.directory)).toEqual({ status: 'quiesced', pending: [] });

@@ -66,6 +66,7 @@ import {
   prepareBackendInventory,
   requireUnpreparedTask,
   requireLegacyTask,
+  requireLegacyTransition,
   taskBackendHome,
   reserveTaskBackendOnHost,
   taskBackendPolicy,
@@ -81,6 +82,7 @@ import {
   hostPreparationDirectory,
   takeAdmissionLock,
   withAdmissionLock,
+  withPolicyAdmissionLock,
 } from './taskDispatchLock.js';
 
 import { hostStartAdmission } from './hostStartAdmission.js';
@@ -192,9 +194,29 @@ export function quiesceTaskDispatch(directory: string) {
   });
 }
 
+// The existing B1 receipt pins the replacement and the mode. Its filename
+// pins the blocked predecessor. Both directions must describe the same pair.
+function legacyPair(
+  previous: ReturnType<typeof parseTaskBackendPolicy>,
+  next: ReturnType<typeof parseTaskBackendPolicy>,
+) {
+  return (
+    previous.bindings === undefined &&
+    previous.newTasks === 'blocked' &&
+    next.bindings !== undefined &&
+    previous.startAdmission === next.startAdmission
+  );
+}
+
+function transitionReceipt(path: string) {
+  const receipt = object(JSON.parse(readPrivateFile(path).toString()) as unknown);
+  exactFields(receipt, ['next', 'mode']);
+  return receipt;
+}
+
 export function reopenTaskDispatch(directory: string, workspace: string, expected: unknown) {
   const root = privateDirectory(directory);
-  return withAdmissionLock(root, () => {
+  return withPolicyAdmissionLock(root, workspace, () => {
     const policy = taskBackendPolicy(workspace);
     requireContract(
       policy?.bindings !== undefined &&
@@ -202,19 +224,26 @@ export function reopenTaskDispatch(directory: string, workspace: string, expecte
         pendingDispatches(root).length === 0,
       'task-dispatch-policy-transition-unknown',
     );
+    requireLegacyTransition(policy);
     const path = join(policy.home, 'backend-policy.json');
     const wanted = controlRef(expected);
+    const stat = lstatSync(path);
     requireContract(
-      lstatSync(path).uid === process.getuid?.() &&
+      stat.uid === process.getuid?.() &&
         same(stamp(readPrivateFile(path)), wanted) &&
         readdirSync(root)
           .filter((entry) => /^policy-[a-f0-9]{64}\.transition$/u.test(entry))
-          .some((entry) =>
-            same(
-              object(JSON.parse(readPrivateFile(join(root, entry)).toString()) as unknown).next,
-              wanted,
-            ),
-          ),
+          .some((entry) => {
+            const transition = transitionReceipt(join(root, entry));
+            if (!same(transition.next, wanted)) return false;
+            const snapshot = readPrivateFile(join(root, entry.slice(0, -'.transition'.length)));
+            const previous = parseTaskBackendPolicy(policy.home, snapshot);
+            return (
+              transition.mode === (stat.mode & 0o777) &&
+              entry === 'policy-' + digest(snapshot) + '.transition' &&
+              legacyPair(previous, policy)
+            );
+          }),
       'task-dispatch-policy-transition-unknown',
     );
     const marker = join(root, 'quiesced');
@@ -232,6 +261,7 @@ function pendingDispatches(root: string) {
       // The legacy transition cannot account for prepared tasks, even with a
       // Run receipt. A surviving side file also forbids claiming a clean host.
       path.startsWith('start-v2-') ||
+      path.startsWith('registration-') ||
       path.startsWith('.pending-') ||
       (path.endsWith('.intent.json') &&
         !files.has(path.replace(/\.intent\.json$/u, '.run.json')) &&
@@ -251,7 +281,7 @@ export function changeTaskDispatchPolicy(settings: {
   upgrade?: Buffer;
 }) {
   const root = privateDirectory(settings.dispatchDirectory);
-  return withAdmissionLock(root, () => {
+  return withPolicyAdmissionLock(root, settings.workspace, () => {
     requireContract(
       existsSync(join(root, 'quiesced')) && pendingDispatches(root).length === 0,
       'task-dispatch-policy-transition-unknown',
@@ -325,27 +355,22 @@ export function changeTaskDispatchPolicy(settings: {
         next = settings.upgrade;
         const candidate = parseTaskBackendPolicy(policy.home, next);
         requireContract(
-          policy.bindings === undefined &&
-            policy.newTasks === 'blocked' &&
-            candidate.bindings !== undefined &&
-            candidate.startAdmission === policy.startAdmission &&
-            same(stamp(current), pin),
+          legacyPair(policy, candidate) && same(stamp(current), pin),
           'task-dispatch-policy-transition-unknown',
         );
-        for (const binding of candidate.bindings)
-          trustedTaskBackendRegistration(candidate, binding.workspaceRoot, binding);
+        requireLegacyTransition(candidate);
         publishExact(snapshot, current);
         publishExact(
           snapshot + '.transition',
           Buffer.from(JSON.stringify({ next: stamp(next), mode })),
         );
       } else {
-        const transition = object(
-          JSON.parse(readPrivateFile(snapshot + '.transition').toString()) as unknown,
-        );
+        requireLegacyTransition(policy);
+        const transition = transitionReceipt(snapshot + '.transition');
         next = readPrivateFile(snapshot);
+        const previous = parseTaskBackendPolicy(policy.home, next);
         requireContract(
-          policy.bindings !== undefined &&
+          legacyPair(previous, policy) &&
             transition.mode === mode &&
             same(transition.next, stamp(current)) &&
             same(stamp(next), pin),
