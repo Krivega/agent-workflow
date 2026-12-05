@@ -466,7 +466,7 @@ export function ownerReport(
   const issues = [
     'Полный отчёт с приложением недоступен. Окончательное закрытие задачи не подтверждено.',
   ];
-  const materials = inspectStartMaterials(directory, state);
+  const materials = inspectStartMaterials(directory, entry);
   if (!reportConsistent || !materials.complete)
     issues.push('Материалы подготовки неполны или недоступны.');
   let terms = materials.summary !== null && confirmedTerms(materials.summary);

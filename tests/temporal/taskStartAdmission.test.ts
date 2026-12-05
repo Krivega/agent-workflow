@@ -5102,6 +5102,126 @@ describe('host preparation', () => {
     expect(await f.readOwner()).toMatchObject({ status: 'unknown' });
   });
 
+  async function readOwnerCli(f: Awaited<ReturnType<typeof primaryFixture>>) {
+    const workflowId = f.mock.first.workflowId;
+    const lines: string[] = [];
+    expect(
+      await runTemporalTaskChat(
+        [
+          'result',
+          '--workflow-id',
+          workflowId,
+          '--start-receipt',
+          f.key[3],
+          '--temporal-registration',
+          f.t.a.registration.path,
+        ],
+        f.t.f.workspace,
+        (line) => lines.push(line),
+        (line) => {
+          throw new Error(line);
+        },
+      ),
+    ).toBe(1);
+    return JSON.parse(lines[0]!) as unknown;
+  }
+
+  async function pinnedSnapshots(f: Awaited<ReturnType<typeof primaryFixture>>) {
+    const { recordedRun } = await import('../../src/client/preparedRunEvidence.js');
+    const { hostJournal } = await import('../../src/worker/hostStartAdmission.js');
+    const run = recordedRun(...f.key);
+    const state = run.entry.state;
+    function append(next: typeof state) {
+      hostJournal(f.dir).append(
+        readPreparedHistory(f.dir).names,
+        next,
+        (name) => pinPreparedTask(run.home, run.owner, name, false),
+        false,
+      );
+    }
+    return { state, append };
+  }
+
+  it('rejects a concealed closure contradiction appended during close and still accepts withdrawal', async () => {
+    const f = await primaryFixture();
+    await f.capture();
+    const { state, append } = await pinnedSnapshots(f);
+    transport.close.mockImplementationOnce(async () => {
+      append({
+        ...state,
+        events: {
+          ...state.events!,
+          closure: { status: 5, historyLength: '2', closeTime: { seconds: '999', nanos: 0 } },
+        },
+      });
+      append(state);
+    });
+    expect(await f.readOwner()).toMatchObject({ status: 'unknown' });
+    expect(readPreparedHistory(f.dir)).toMatchObject({
+      consistent: true,
+      eventsConsistent: false,
+      reportConsistent: false,
+    });
+    expect(await readOwnerCli(f)).toEqual({
+      status: 'unknown',
+      reason: 'task-dispatch-origin-unknown',
+      workflowId: f.mock.first.workflowId,
+      next_action: null,
+    });
+    expect(f.read()).toMatchObject({ status: 'unknown' });
+    expect(f.t.open().accept(f.t.f.agree(f.t.revoke, 'withdraw'))).toMatchObject({
+      mayHaveSent: true,
+    });
+    expect(await f.readOwner()).toMatchObject({ status: 'unknown' });
+  });
+
+  it('recovers terms only from the reservation publication after losing the later report reference', async () => {
+    const f = await primaryFixture();
+    const { state, append } = await pinnedSnapshots(f);
+    unlinkSync(join(f.dir + '.report', 'summary'));
+    const publication = join(f.dir + '.report', 'publication');
+    const bytes = readFileSync(publication);
+    const lost = { ...state };
+    delete lost.report;
+    append(lost);
+    expect(await f.readOwner()).toMatchObject({
+      status: 'incomplete',
+      report: {
+        availability: { daysAfterClosure: 30 },
+        issues: expect.arrayContaining(['Материалы подготовки неполны или недоступны.']) as unknown,
+      },
+    });
+    expect(f.t.open().accept(f.t.f.agree(f.t.revoke, 'withdraw'))).toMatchObject({
+      mayHaveSent: true,
+    });
+    const replaced = Buffer.concat([bytes, Buffer.from(' ')]);
+    const current = readPreparedHistory(f.dir).state;
+    append({
+      ...current,
+      report: {
+        version: 1,
+        messages: {
+          ...state.report!.messages!,
+          publication: { sha256: digest(replaced), bytes: replaced.length },
+        },
+      },
+    });
+    writeFileSync(publication, replaced);
+    expect(await f.readOwner()).toMatchObject({
+      status: 'incomplete',
+      revoked: true,
+      report: { availability: null },
+    });
+    writeFileSync(publication, bytes);
+    expect(await f.readOwner()).toMatchObject({
+      status: 'incomplete',
+      revoked: true,
+      report: { availability: { daysAfterClosure: 30 } },
+    });
+    expect(existsSync(join(f.dir + '.report', 'summary'))).toBe(false);
+    await expect(f.capture()).rejects.toThrow();
+  });
+
   it('withholds both SDK views and CLI guidance on missing history or a conflicting pin', async () => {
     const f = await primaryFixture();
     f.end();
@@ -5119,26 +5239,7 @@ describe('host preparation', () => {
           expected,
         );
       }
-      const lines: string[] = [];
-      expect(
-        await runTemporalTaskChat(
-          [
-            'result',
-            '--workflow-id',
-            workflowId,
-            '--start-receipt',
-            f.key[3],
-            '--temporal-registration',
-            f.t.a.registration.path,
-          ],
-          f.t.f.workspace,
-          (line) => lines.push(line),
-          (line) => {
-            throw new Error(line);
-          },
-        ),
-      ).toBe(1);
-      expect(JSON.parse(lines[0]!)).toEqual({ ...expected, next_action: null });
+      expect(await readOwnerCli(f)).toEqual({ ...expected, next_action: null });
       f.fetchHistory.mockImplementation(fetch);
     }
     expect(readdirSync(f.dir)).toEqual(before);

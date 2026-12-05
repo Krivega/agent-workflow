@@ -220,6 +220,7 @@ function inspectHistory(directory: string, durable: boolean) {
     let recorded: string | undefined;
     let stopped: string | undefined;
     let assigned: State | undefined;
+    let reservationPublication: ArtifactRef | undefined;
     let pinned: State | undefined;
     let consistent = true;
     let eventsConsistent = true;
@@ -235,7 +236,11 @@ function inspectHistory(directory: string, durable: boolean) {
       const prior = latest?.events;
       if (
         (current.events !== undefined &&
-          (recorded === undefined || current.events.receipt !== recorded)) ||
+          (recorded === undefined ||
+            current.events.receipt !== recorded ||
+            current.events.end === undefined ||
+            current.events.closure === undefined ||
+            (current.events.end === null) !== (current.events.closure === null))) ||
         (prior !== undefined &&
           (prior.version !== current.events?.version ||
             !same(prior.start, current.events?.start) ||
@@ -260,7 +265,12 @@ function inspectHistory(directory: string, durable: boolean) {
       )
         reportConsistent = false;
       if (current.assignment !== undefined) {
-        if (!assigned && !same(latest?.reservation, current.reservation)) consistent = false;
+        if (!assigned) {
+          if (!same(latest?.reservation, current.reservation)) consistent = false;
+          // The verified assignment names this predecessor. Later report
+          // damage cannot replace the publication committed at reservation.
+          reservationPublication = latest?.report?.messages?.publication;
+        }
         decision ??= name;
         assigned ??= current;
       }
@@ -314,6 +324,7 @@ function inspectHistory(directory: string, durable: boolean) {
       recorded,
       consistent,
       eventsConsistent,
+      reservationPublication,
       reportConsistent: reportConsistent && eventsConsistent,
     };
   } catch (cause) {

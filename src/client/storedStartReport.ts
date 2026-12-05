@@ -59,17 +59,19 @@ function read(root: string, name: string, ref: ArtifactRef) {
   return bytes.toString();
 }
 
-function survivingSummary(root: string, state: State) {
-  const ref = state.binding.summary;
+function survivingSummary(
+  root: string,
+  ref: ArtifactRef,
+  reservationPublication: ArtifactRef | undefined,
+) {
   try {
     return read(root, 'summary', ref);
   } catch {
     // The published message contains another copy. Only the original
     // canonical bytes qualify, even when the publication itself verifies.
-    const messages = state.report?.messages;
-    requireContract(messages != null, unavailable);
+    requireContract(reservationPublication !== undefined, unavailable);
     const publication = object(
-      JSON.parse(read(root, 'publication', messages.publication)) as unknown,
+      JSON.parse(read(root, 'publication', reservationPublication)) as unknown,
     );
     const summary = taskHumanCanonical(publication.content);
     requireContract(same(stamp(Buffer.from(summary)), ref), unavailable);
@@ -78,14 +80,20 @@ function survivingSummary(root: string, state: State) {
 }
 
 // The binding commits to the summary independently of both message files.
-export function inspectStartMaterials(directory: string, state: State) {
+export function inspectStartMaterials(
+  directory: string,
+  { state, reservationPublication }: ReturnType<typeof readStoredHistory>,
+) {
   try {
     return { summary: readReport(directory, state, false).summary, complete: true };
   } catch {
     try {
       const root = reportDirectory(directory);
       protectedPath(root, 'report');
-      return { summary: survivingSummary(root, state), complete: false };
+      return {
+        summary: survivingSummary(root, state.binding.summary, reservationPublication),
+        complete: false,
+      };
     } catch {
       return { summary: null, complete: false };
     }
