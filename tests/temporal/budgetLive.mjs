@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { historyToJSON, historyFromJSON } from '@temporalio/common/proto-utils';
 import { Worker } from '@temporalio/worker';
+import { runBudgetHost } from './budgetHost.mjs';
 import { withBudgetTls } from './budgetTls.mjs';
 import { budgetPollers } from './budgetPollers.mjs';
 import { hostQueues } from '../../dist/worker/hostQueues.js';
@@ -119,22 +120,22 @@ async function exerciseHosts(
       configuration.namespace,
       configuration.configurationSha256,
     );
-    await worker.runUntil(async () => {
-      const finalizer = await createFinalizationWorker(
-        environment.nativeConnection,
-        queues.finalization[0],
-        fileURLToPath(new URL('../../dist/workflows/finalization.js', import.meta.url)),
-        routedProject.registration,
-        routedProject.authority,
-        join(root, 'finalization'),
-        configuration.namespace,
-        worker.identity,
-      );
-      await finalizer.runUntil(async () => {
-        await check(worker.identity);
-        await environment.client.connection.withDeadline(Date.now() + 60000, run);
-      });
-    });
+    await runBudgetHost(
+      worker,
+      () =>
+        createFinalizationWorker(
+          environment.nativeConnection,
+          queues.finalization[0],
+          fileURLToPath(new URL('../../dist/workflows/finalization.js', import.meta.url)),
+          routedProject.registration,
+          routedProject.authority,
+          join(root, 'finalization'),
+          configuration.namespace,
+          worker.identity,
+        ),
+      () => check(worker.identity),
+      () => environment.client.connection.withDeadline(Date.now() + 60000, run),
+    );
     assert.equal(existsSync(join(root, 'host-owner')), false);
   }
   async function start(workflowId, rounds, managed = input, controlQueue) {

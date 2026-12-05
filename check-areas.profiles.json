@@ -753,6 +753,18 @@
   ],
   "supplementalProfiles": [
     {
+      "id": "workflow.node.budget-host",
+      "cwd": ".",
+      "command": "node --test tests/temporal/budgetHost.test.mjs",
+      "config": null,
+      "files": ["tests/temporal/budgetHost.test.mjs"],
+      "resources": ["tests/temporal/budgetHost.mjs"],
+      "env": [],
+      "output": ["stdout TAP"],
+      "limits": "Exercises shutdown ordering and error propagation with a simulated host. Live SDK checks require the separate budget-live run.",
+      "status": "registered"
+    },
+    {
       "id": "workflow.node.history-sources",
       "cwd": ".",
       "command": "node --test tests/temporal/historySources.test.mjs",
