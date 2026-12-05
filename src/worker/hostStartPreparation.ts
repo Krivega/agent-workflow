@@ -20,6 +20,7 @@ import { revocationWarning, type StartScope } from '../client/taskStartRevocatio
 import type { ArtifactRef } from '../contracts/preparation.js';
 import { requireContract } from '../contracts/project.js';
 import { controlRef } from '../policy/readerControl.js';
+import { reportAvailability } from '../policy/reportAvailability.js';
 import { taskHumanCanonical } from '../policy/taskHuman.js';
 
 type Source = ReturnType<typeof nativeTaskSource>;
@@ -69,13 +70,13 @@ export function inspectHostPreparation(
   );
   const scopeIds = { target, preparationId, consentId, summaryRevision };
   const content = {
-    kind: 'host-start-preparation/1',
+    kind: 'host-start-preparation/2',
     ...scopeIds,
     threadId,
     workspace,
     transcript,
     warning: revocationWarning(scopeIds),
-    summary,
+    summary: { ...summary, reportAvailability },
     inputs: digest(taskHumanCanonical({ policy: policy.scope, route, ...parsed, fingerprint })),
   };
   const bytes = Buffer.from(taskHumanCanonical(content));

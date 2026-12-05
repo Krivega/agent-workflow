@@ -979,6 +979,7 @@ it('binds the start to the checked preview and leaves changed input unassigned',
   const f = await preparedStartFixture();
   const preview = await previewPreparedLocalTask(f.workspace, f.input, f.config);
   expect(await previewPreparedLocalTask(f.workspace, f.input, f.config)).toEqual(preview);
+  expect(preview.summary).not.toHaveProperty('reportAvailability');
   expect(preview).toMatchObject({
     status: 'preview',
     workflowId: 'aw/task/neutral/one',
@@ -2182,6 +2183,7 @@ it('uses a pinned catalog and admits only the workflow input bound to the approv
     registrationPath: f.registrationPath,
   });
   const preview = await previewPreparedLocalTask(f.workspace, prepared, f.config);
+  expect(preview.summary).not.toHaveProperty('reportAvailability');
   expect(preview.summary).toMatchObject({
     taskTemplate: {
       template: { name: 'api', version: 1 },
@@ -4000,6 +4002,43 @@ describe('host preparation', () => {
     };
   }
 
+  it.each([false, true])(
+    'binds report terms to the published consent (template %s)',
+    async (template) => {
+      const { preview, base, open, preparation, f } = await setup(template);
+      const { content } = JSON.parse(preview.publicationText) as {
+        content: {
+          kind: string;
+          summary: { reportAvailability: { daysAfterClosure: number; terms: string } };
+        };
+      };
+      expect(content.kind).toBe('host-start-preparation/2');
+      const report = content.summary.reportAvailability;
+      expect(report.daysAfterClosure).toBe(30);
+      expect(report.terms).toMatch(/30 суток.*включительно/u);
+      expect(report.terms).toContain('удаление');
+      const bytes = Buffer.from(taskHumanCanonical(content));
+      expect(base.scope.summary).toEqual({ sha256: digest(bytes), bytes: bytes.length });
+      expect(preview.approvalText).toContain(digest(bytes));
+      report.daysAfterClosure--;
+      expect(digest(taskHumanCanonical(content))).not.toBe(preview.previewDigest);
+      open().registerPreparation();
+      f.show(
+        taskHumanCanonical({
+          content,
+          previewDigest: preview.previewDigest,
+          approvalText: preview.approvalText,
+        }),
+      );
+      const source = f.agree(preview.approvalText);
+      const gate = hostStartAdmission({
+        ...base,
+        preparation: { ...preparation, consent: () => ({ source }) },
+      });
+      expect(() => gate.reserve()).toThrow('task-template-preview-publication');
+    },
+  );
+
   function localChannel() {
     const input = new PassThrough(),
       output = new PassThrough();
@@ -4471,6 +4510,51 @@ describe('host preparation', () => {
     } as unknown as Client;
     return { client, start, getHandle, history, first, runId };
   }
+
+  it.each([false, true])(
+    'keeps v1 reservations readable and revocable without renewed send rights (sent %s)',
+    async (sent) => {
+      // Reproduce the v1 publication and its digest while using the real journal,
+      // consent verification, reservation and (when applicable) send decision.
+      const humanPolicy = await import('../../src/policy/taskHuman.js');
+      const canonical = humanPolicy.taskHumanCanonical;
+      const old = vi.spyOn(humanPolicy, 'taskHumanCanonical').mockImplementation((value) => {
+        const serialized = canonical(value);
+        if (!serialized.includes('host-start-preparation/2')) return serialized;
+        const record = JSON.parse(serialized) as Record<string, unknown>;
+        const content = (record.content ?? record) as {
+          kind: string;
+          summary: { reportAvailability?: unknown };
+        };
+        if (content.kind !== 'host-start-preparation/2') return serialized;
+        content.kind = 'host-start-preparation/1';
+        delete content.summary.reportAvailability;
+        return canonical(record);
+      });
+      const t = await trialFixture(sent);
+      const { open, f, preview, inspect, revoke, nonce } = t;
+      expect(preview.publicationText).toContain('host-start-preparation/1');
+      const { client, start, runId } = trialClient(t);
+      if (sent) await t.reopen(client).send(nonce);
+      old.mockRestore();
+      expect(inspect().preview.previewDigest).not.toBe(preview.previewDigest);
+      expect(() => open().preview()).toThrow('task-dispatch-origin-conflict');
+      const refusal = sent ? 'task-dispatch-origin-unknown' : 'task-dispatch-origin-conflict';
+      expect(() => open().reserve()).toThrow(refusal);
+      await expect(t.reopen(client).send(nonce)).rejects.toThrow(refusal);
+      expect(open().status(null)).toMatchObject({ startNonce: nonce, mayHaveSent: sent });
+      const receipt = open().accept(f.agree(revoke, 'withdraw'));
+      expect(receipt).toMatchObject({ startNonce: nonce, mayHaveSent: sent });
+      expect(open().status(null).receipt).toEqual(receipt);
+      if (sent) {
+        const recorded = await t.reopen(client).record(nonce);
+        expect(recorded).toMatchObject({ runId, revoked: true });
+        expect(recorded.receipt).toBeTypeOf('string');
+        await expect(t.reopen(client).inspect(nonce)).resolves.toEqual(recorded);
+      }
+      expect(start).toHaveBeenCalledTimes(sent ? 1 : 0);
+    },
+  );
 
   it('keeps the recorded Run and dispatch warning when inspecting a missing withdrawal', async () => {
     const t = await trialFixture(false);
