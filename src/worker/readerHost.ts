@@ -914,6 +914,7 @@ export async function createReaderHost(
   return {
     identity,
     taskAdmissionsDirectory,
+    isClosing: () => closing,
     async runUntil<T>(run: () => Promise<T>, finalizer?: HostWorker): Promise<T> {
       requireContract(!started, 'reader-host-already-started');
       started = true;

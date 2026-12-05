@@ -208,13 +208,16 @@ function nativeSdkFixture(mode = 'accepted') {
           return runtime.result;
         },
       };
+      let closing = false;
       return {
         identity: 'test-host',
         taskAdmissionsDirectory: null,
+        isClosing: () => closing,
         async runUntil(run) {
           try {
             return await run();
           } finally {
+            closing = true;
             for (const entry of admitted) {
               const revision = await controls.freezeReader(entry.input, entry.permit);
               await controls.stopReader(entry.input, entry.permit, revision);

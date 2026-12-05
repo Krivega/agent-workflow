@@ -1336,6 +1336,53 @@ describe('shared reader host', () => {
     ).rejects.toThrow('reader-stop-unknown');
     expect(existsSync(join(g.root, 'host-owner'))).toBe(true);
   });
+  it('exposes closing to the losing callback while stopAll still holds the owner', async () => {
+    const f = localTaskFixture(),
+      root = join(f.root, 'task-host');
+    const stopping = deferred(),
+      resume = deferred(),
+      reader = fakeWorker();
+    sdk.create.mockResolvedValueOnce(reader);
+    const create = tasks.localTaskActivities;
+    const spy = vi.spyOn(tasks, 'localTaskActivities').mockImplementation((...args) => {
+      const service = create(...args);
+      return {
+        ...service,
+        async stopAll() {
+          stopping.resolve();
+          await resume.promise;
+          await service.stopAll();
+        },
+      };
+    });
+    try {
+      const host = await createReaderHost(
+        connection,
+        'q',
+        'w',
+        [{ registration: f.registration, rpc: f.rpc, authority: f.authority, localTasks: f.host }],
+        f.profile,
+        root,
+        5,
+      );
+      expect(host.isClosing()).toBe(false);
+      const observed = vi.fn();
+      const primary = Error('worker failed');
+      await expect(
+        host.runUntil(async () => {
+          reader.fail(primary);
+          await stopping.promise;
+          observed(host.isClosing(), existsSync(join(root, 'host-owner')));
+          resume.resolve();
+        }),
+      ).rejects.toBe(primary);
+      expect(observed).toHaveBeenCalledWith(true, true);
+      expect(host.isClosing()).toBe(true);
+    } finally {
+      resume.resolve();
+      spy.mockRestore();
+    }
+  });
   it.each(['reader', 'finalizer'])(
     'joins all runs after %s failure and preserves the first error',
     async (side) => {
