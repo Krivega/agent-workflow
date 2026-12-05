@@ -1358,7 +1358,13 @@ describe('active task Workflow interruption and draining', () => {
       heartbeat() {},
       sleep,
       cancellationSignal: new AbortController().signal,
-      info: { workflowExecution: { workflowId: 'aw/task/neutral/one', runId: 'run' } },
+      info: {
+        workflowExecution: { workflowId: 'aw/task/neutral/one', runId: 'run' },
+        taskQueue: 'q.control',
+        namespace: 'default',
+        activityNamespace: 'default',
+        workflowNamespace: 'default',
+      },
     } as unknown as Context);
     const create = vi.spyOn(Worker, 'create').mockImplementation(async () => {
       const end = deferred<void>();
@@ -1639,6 +1645,11 @@ describe('active task Workflow interruption and draining', () => {
         { phase: 'checkpoint-unknown', error: 'Error: restore-unknown' },
       ],
     });
+    expect(sdk.options.flatMap(({ taskQueue }) => taskQueue ?? [])).toEqual([
+      'q.control',
+      'q.control',
+    ]);
+    expect(sdk.prepareTaskExecution.mock.calls).toEqual([[f.input], [f.next]]);
     expect(sdk.prepareSubstantialPlanning.mock.calls.map((row) => row[0])).toEqual([
       f.input,
       f.next,

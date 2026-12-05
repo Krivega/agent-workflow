@@ -110,6 +110,7 @@ export async function createReaderHost(
   const execution = readerExecution(profile);
   profile = execution.profile;
   const { readers } = hostQueues(taskQueue, projects);
+  const primaryControl = readers.get(taskQueue)!;
   const root = privateDirectory(directory);
   const instance = randomUUID(),
     tasksEnabled = projects.some((project) => project.localTasks !== undefined);
@@ -262,7 +263,7 @@ export async function createReaderHost(
                   instance,
                   ...(continued === null ? {} : { continued }),
                   owner: taskHostPermissionOwner(root, project.registration.artifactRoot, instance),
-                  taskQueue: readers.get(taskQueue)!,
+                  taskQueue: primaryControl,
                   namespace,
                   budget(_input, previous) {
                     return captureTaskBudget(
@@ -712,8 +713,18 @@ export async function createReaderHost(
               return controls.prepareTaskExecution(input);
             context.cancellationSignal.throwIfAborted();
             assertOwner();
+            const info = context.info;
+            // SDK 1.25 falls back to the Worker namespace when the Workflow namespace is missing.
+            requireContract(
+              info.taskQueue === primaryControl &&
+                namespace.length > 0 &&
+                info.namespace === namespace &&
+                info.activityNamespace === namespace &&
+                info.workflowNamespace === namespace,
+              'task-execution-route-mismatch',
+            );
             try {
-              inspectTaskBudgetForRun(budget, context.info.workflowExecution?.runId);
+              inspectTaskBudgetForRun(budget, info.workflowExecution?.runId);
             } catch (error) {
               // Only reread a busy ledger. Never retry preparation or remove another writer's lock.
               const remaining = Math.floor(deadline - performance.now());

@@ -35,6 +35,7 @@ import type { ReviewActivities, ReviewInput } from '../../src/contracts/review.j
 import { requireScoped } from '../../src/policy/review.js';
 import * as tasks from '../../src/activities/localTask.js';
 import { localTaskFixture } from './localTaskFixture.js';
+import { taskHumanLocalFixture } from './taskHumanLocalFixture.js';
 import { substantialTaskFixture } from './substantialTaskFixture.js';
 import type { ManagedTaskInput, AnyManagedTaskInput } from '../../src/contracts/localTask.js';
 import type { LocalTaskActivities, LocalTaskControls } from '../../src/contracts/localTask.js';
@@ -53,6 +54,7 @@ import { readerExecution } from '../../src/policy/readerExecution.js';
 const sdk = vi.hoisted(() => ({
   execution: { workflowId: 'fixture', runId: 'run' } as
     { workflowId: string; runId: string } | undefined,
+  route: {} as Record<string, string | undefined>,
   abort: new AbortController(),
   sleep: vi.fn<(ms: number) => Promise<void>>(),
   create: vi.fn<(_options: WorkerOptions) => Promise<ReturnType<typeof fakeWorker>>>(),
@@ -63,7 +65,9 @@ vi.mock('@temporalio/activity', () => ({
       heartbeat() {},
       sleep: sdk.sleep,
       cancellationSignal: sdk.abort.signal,
-      info: { workflowExecution: sdk.execution, activityId: 'writer' },
+      get info() {
+        return { ...sdk.route, workflowExecution: sdk.execution, activityId: 'writer' };
+      },
     }),
   },
 }));
@@ -77,6 +81,12 @@ function fakeWorker() {
 }
 beforeEach(() => {
   vi.resetAllMocks();
+  sdk.route = {
+    taskQueue: 'q.control',
+    namespace: 'default',
+    activityNamespace: 'default',
+    workflowNamespace: 'default',
+  };
   sdk.abort = new AbortController();
   sdk.execution = { workflowId: 'fixture', runId: 'run' };
   sdk.create.mockImplementation(async () => fakeWorker());
@@ -326,6 +336,76 @@ describe('shared reader host', () => {
       publication.mockRestore();
     }
   });
+  it('binds preparation to the primary control queue and both namespaces before admission', async () => {
+    const f = await taskHumanLocalFixture(),
+      root = join(f.root, 'managed'),
+      input = f.input,
+      registration = {
+        ...f.registration,
+        taskDispatch: {
+          url: 'https://localhost/',
+          ca: '/unused',
+          cert: '/unused',
+          key: '/unused',
+          serverFingerprint: 'a'.repeat(64),
+          roleQueues: { ReviewWorkflow: 'review' },
+        },
+      },
+      host = await createReaderHost(
+        connection,
+        'test',
+        'w',
+        [{ registration, rpc: f.rpc, authority: f.authority, localTasks: f.host }],
+        f.profile,
+        root,
+        1,
+        undefined,
+        f.namespace,
+      ),
+      primary = sdk.create.mock.calls[0]![0].activities as TaskExecutionControls,
+      other = sdk.create.mock.calls[2]![0].activities as TaskExecutionControls & LocalTaskControls,
+      route = {
+        taskQueue: f.taskQueue,
+        namespace: f.namespace,
+        activityNamespace: f.namespace,
+        workflowNamespace: f.namespace,
+      },
+      admission = join(host.taskAdmissionsDirectory!, files.digest(taskAdmissionIdentity(input))),
+      gate = taskGateBinding(
+        input,
+        taskFiles(f.registration.artifactRoot).binding(f.workspace),
+        readerExecution(f.host.profile).profile,
+        f.registration.artifactRoot,
+        'unused',
+      ).directory;
+    await host.runUntil(async () => {
+      expect(sdk.create.mock.calls[2]![0].taskQueue).toBe('review.control');
+      for (const field of Object.keys(route)) {
+        for (const value of [undefined, '', field === 'taskQueue' ? 'review.control' : 'foreign']) {
+          sdk.route = { ...route, [field]: value };
+          await expect(other.prepareTaskExecution(input)).rejects.toThrow(
+            'task-execution-route-mismatch',
+          );
+          expect(existsSync(admission)).toBe(false);
+          expect(existsSync(gate)).toBe(false);
+        }
+      }
+      sdk.route = route;
+      const admitted = await primary.prepareTaskExecution(input);
+      sdk.route = { ...route, taskQueue: 'review.control' };
+      await expect(other.prepareTaskExecution(input)).rejects.toThrow(
+        'task-execution-route-mismatch',
+      );
+      await expect(other.captureTaskExecutionBudget(input, null)).resolves.toMatchObject({
+        used: 0,
+      });
+      await other.stopLocalTask(input);
+      expect(existsSync(join(gate, 'stopped.json'))).toBe(true);
+      sdk.route = route;
+      expect(await primary.prepareTaskExecution(input)).toEqual(admitted);
+    });
+    expect(f.state.starts).toBe(0);
+  });
   it('checks the live Run before preparation, including a restart, exhaustion and STOP', async () => {
     const f = substantialTaskFixture(),
       root = join(f.root, 'managed'),
@@ -351,10 +431,18 @@ describe('shared reader host', () => {
           f.profile,
           root,
           1,
+          undefined,
+          'custom',
         ),
       controls = () =>
         sdk.create.mock.calls.at(-2)![0].activities as TaskExecutionControls & LocalTaskControls,
       store = files.artifactStore(f.registration.artifactRoot);
+    sdk.route = {
+      taskQueue: 'q.control',
+      namespace: 'custom',
+      activityNamespace: 'custom',
+      workflowNamespace: 'custom',
+    };
     readerBudget(directory, 0);
     const before = captureTaskBudget(directory, store, null);
     extendTaskBudget(directory, store, before, 1, 'original');
@@ -403,6 +491,15 @@ describe('shared reader host', () => {
       writeFileSync(extension, bytes);
       const lock = join(directory, 'lock');
       mkdirSync(lock);
+      sdk.sleep.mockImplementationOnce(async () => {
+        sdk.route.taskQueue = 'other.control';
+      });
+      await expect(controls().prepareTaskExecution(input)).rejects.toThrow(
+        'task-execution-route-mismatch',
+      );
+      expect(sdk.sleep).toHaveBeenCalledTimes(1);
+      expect(existsSync(gate)).toBe(false);
+      sdk.route.taskQueue = 'q.control';
       sdk.sleep.mockRejectedValueOnce(new CancelledFailure('cancelled'));
       await expect(controls().prepareTaskExecution(input)).rejects.toBeInstanceOf(CancelledFailure);
       await expect(controls().prepareTaskExecution(input)).rejects.toThrow(
