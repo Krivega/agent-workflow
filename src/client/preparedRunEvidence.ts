@@ -1,15 +1,18 @@
 import { readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
-import type { Client } from '@temporalio/client';
+import { Client, Connection } from '@temporalio/client';
 import { defaultPayloadConverter } from '@temporalio/common';
 import proto from '@temporalio/proto';
-import { readPrivateFile } from '../adapters/artifacts/files.js';
+import { digest, readPrivateFile } from '../adapters/artifacts/files.js';
+import { parsePrivateTlsFiles, temporalClientTls } from './taskDispatch.js';
 import type { ArtifactRef } from '../contracts/preparation.js';
 import { object, requireContract, text } from '../contracts/project.js';
 import { reportAvailability, reportAvailabilityWindow } from '../policy/reportAvailability.js';
 import {
   type State,
+  type PreparedAssignment,
+  assignedInstance,
   excludeLegacy,
   runEvidenceVersion,
   fixedAssignment,
@@ -92,6 +95,45 @@ function confirmedTerms(summary: string) {
   );
 }
 
+// The reservation pins the reader's registration. The sender's certificate
+// identifies the original writer and need not grant access to the reader.
+// Resolve secrets only for a live operation so retained events stay readable.
+export function preparedReadOptions({
+  route,
+  instance,
+}: {
+  route: ReturnType<typeof reservedDispatch>['route'];
+  instance: ReturnType<typeof assignedInstance>;
+}) {
+  const options = {
+    address: route.address,
+    interceptors: [],
+    channelArgs: { 'grpc.enable_retries': 0 },
+  };
+  if (instance === undefined) return options;
+  const tls = temporalClientTls(parsePrivateTlsFiles(route.registration.temporalReadTls));
+  requireContract(digest(tls.serverRootCACertificate) === instance.caSha256, unknown);
+  return { ...options, tls };
+}
+
+export async function withPreparedReader<T>(
+  assignment: PreparedAssignment,
+  options: ReturnType<typeof preparedReadOptions>,
+  inspect: (client: Client, connection: Connection) => Promise<T>,
+) {
+  const connection = Connection.lazy(options);
+  try {
+    const client = new Client({
+      connection,
+      namespace: assignment.route.namespace,
+      identity: assignment.sender.identity,
+    });
+    return await inspect(client, connection);
+  } finally {
+    await connection.close();
+  }
+}
+
 export function recordedRun(workspace: string, projectId: string, taskId: string, receipt: string) {
   const stored = storedStartReport(workspace, projectId, taskId);
   const { directory, entry, owner, report } = stored;
@@ -142,6 +184,7 @@ export function recordedRun(workspace: string, projectId: string, taskId: string
   checkJournalFiles(directory, names);
   return {
     ...stored,
+    readRoute: { route, instance: assignedInstance(state.preparation!.version, reservation) },
     startReportAvailable,
     origin: { assignment, decision, receipt, runId: text(origin.runId) },
     root: directory + '.events',

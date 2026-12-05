@@ -1,17 +1,19 @@
 import { lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
-import { Client, Connection } from '@temporalio/client';
 import { publishFile, syncDirectory } from '../adapters/artifacts/files.js';
 import { pinPreparedTask, withTaskAssignmentLock } from '../adapters/project/taskBackend.js';
 import {
   checkRecordedEvents,
   observePreparedRun,
+  preparedReadOptions,
   readEvent,
   recordedRun,
   retainedPair,
+  withPreparedReader,
 } from '../client/preparedRunEvidence.js';
 import { runEvidenceVersion } from '../client/preparedTaskJournal.js';
+import { activePreparedRoute } from '../client/preparedTaskOrigin.js';
 import { protectedPath, stamp } from '../client/storedStartReport.js';
 import { reportAvailability } from '../policy/reportAvailability.js';
 import { requireContract } from '../contracts/project.js';
@@ -38,15 +40,16 @@ export async function capturePreparedRun(
   const load = () => recordedRun(workspace, projectId, taskId, receipt);
   const before = load();
   const { origin, home, directory, root } = before;
-  const { address, namespace, taskQueue } = origin.assignment.route;
-  const connection = Connection.lazy({
-    address,
-    interceptors: [],
-    channelArgs: { 'grpc.enable_retries': 0 },
-  });
-  try {
-    const client = new Client({ connection, namespace, identity: taskQueue });
-    return await connection.withDeadline(Date.now() + 5000, async () => {
+  function readOptions(run: ReturnType<typeof load>) {
+    if (run.readRoute.instance !== undefined) {
+      const { preparation, reservation } = run.entry.state;
+      activePreparedRoute(workspace, preparation!, reservation!);
+    }
+    return preparedReadOptions(run.readRoute);
+  }
+  const options = readOptions(before);
+  return withPreparedReader(origin.assignment, options, (client, connection) =>
+    connection.withDeadline(Date.now() + 5000, async () => {
       const pair = await observePreparedRun(client, before);
       requireContract(same(pair, await observePreparedRun(client, before)), unknown);
       return withAdmissionLock(dirname(directory), () =>
@@ -54,6 +57,7 @@ export async function capturePreparedRun(
           const current = load();
           requireContract(
             same(current.origin, origin) &&
+              same(options, readOptions(current)) &&
               current.home === home &&
               current.directory === directory,
             unknown,
@@ -105,8 +109,6 @@ export async function capturePreparedRun(
           return retainedPair(after);
         }),
       );
-    });
-  } finally {
-    await connection.close();
-  }
+    }),
+  );
 }

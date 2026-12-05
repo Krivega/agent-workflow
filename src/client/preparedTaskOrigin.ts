@@ -1,6 +1,6 @@
 import { dirname } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
-import { Client, Connection } from '@temporalio/client';
+import type { Client } from '@temporalio/client';
 import { checkRegistration } from '../policy/preparation.js';
 import { taskStartTarget } from '../policy/taskStartAdmission.js';
 import { identifier, parseProject, requireContract, text } from '../contracts/project.js';
@@ -13,17 +13,26 @@ import {
 import { dispatchFingerprint } from './taskDispatch.js';
 import { parsePreparedTaskRegistration } from './preparedTaskRegistration.js';
 import {
-  evidenceVersion,
+  assignedInstance,
+  hasPreparedOwner,
   excludeLegacy,
   fixedAssignment,
   preparedOwner,
   readPreparedHistory,
+  reservedDispatch,
   trialQueue,
   timedReceipt,
+  type Evidence,
   type PreparedAssignment,
+  type PreparedReservation,
 } from './preparedTaskJournal.js';
 import { revocationMessage } from './taskStartRevocation.js';
-import { ownerReport, verifyLiveEvents } from './preparedRunEvidence.js';
+import {
+  ownerReport,
+  preparedReadOptions,
+  verifyLiveEvents,
+  withPreparedReader,
+} from './preparedRunEvidence.js';
 import { followTaskBackendRuns } from './taskBackend.js';
 
 const unknown = 'task-dispatch-origin-unknown';
@@ -49,6 +58,33 @@ export function verifyPreparedRoot(
   );
 }
 
+// Recovery requires the current project binding even if start authority has
+// expired. Use the route in that binding and match it to the original reserve.
+export function activePreparedRoute(
+  workspace: string,
+  preparation: Evidence,
+  reservation: PreparedReservation,
+) {
+  const policy = taskBackendPolicy(workspace);
+  requireContract(policy !== null && preparation.policy.policy.home === policy.home, unknown);
+  const pinned = preparation.policy.scope.binding;
+  const active = policy.bindings?.find(
+    (row) => row.projectId === pinned.projectId && row.taskId === pinned.taskId,
+  );
+  requireContract(same(active, pinned), unknown);
+  const route = parsePreparedTaskRegistration(
+    trustedTaskBackendRegistration(policy, workspace, pinned),
+    workspace,
+  );
+  requireContract(
+    same(route, reservedDispatch(reservation).route) &&
+      /^127\.0\.0\.1:[0-9]+$/u.test(route.address) &&
+      trialQueue(route.taskQueue),
+    unknown,
+  );
+  return route;
+}
+
 // There is one immutable journal per registered task. Never use the caller's
 // receipt as a path, a start permission or a hint to the latest execution.
 function recordedOrigin(
@@ -67,18 +103,14 @@ function recordedOrigin(
     return null;
   }
   const route = typeof registration === 'function' ? registration() : registration;
-  const policy = taskBackendPolicy(workspace);
-  requireContract(
-    policy !== null && parseProject(route.registration.project).projectId === projectId,
-    unknown,
-  );
+  requireContract(parseProject(route.registration.project).projectId === projectId, unknown);
   const entry = readPreparedHistory(directory);
   const { state, names, decision, recorded, detached, consistent } = entry;
   const { preparation, binding, reservation, origin, assignment } = state;
   requireContract(
     consistent &&
       detached === null &&
-      preparation?.version === evidenceVersion &&
+      hasPreparedOwner(preparation) &&
       decision !== undefined &&
       recorded !== undefined &&
       names.indexOf(recorded) > names.indexOf(decision) &&
@@ -93,29 +125,12 @@ function recordedOrigin(
     unknown,
   );
   const owner = preparedOwner(directory, preparation);
-  requireContract(
-    owner.projectId === projectId &&
-      owner.taskId === taskId &&
-      preparation.policy.policy.home === policy.home,
-    unknown,
-  );
-  checkPreparedTask(policy.home, owner, names);
+  requireContract(owner.projectId === projectId && owner.taskId === taskId, unknown);
+  const registered = activePreparedRoute(workspace, preparation, reservation);
+  requireContract(same(route, registered), unknown);
+  const home = preparation.policy.policy.home;
+  checkPreparedTask(home, owner, names);
   const pinned = preparation.policy.scope.binding;
-  const active = policy.bindings?.find(
-    (row) => row.projectId === projectId && row.taskId === taskId,
-  );
-  requireContract(same(active, pinned), unknown);
-  const registered = parsePreparedTaskRegistration(
-    trustedTaskBackendRegistration(policy, workspace, pinned),
-    workspace,
-  );
-  requireContract(
-    same(route, registered) &&
-      same(route, reservation.dispatch.route) &&
-      /^127\.0\.0\.1:[0-9]+$/u.test(route.address) &&
-      trialQueue(route.taskQueue),
-    unknown,
-  );
   const input = reservation.dispatch.input.admission.preparation;
   checkRegistration(input, registered.registration);
   requireContract(
@@ -123,7 +138,7 @@ function recordedOrigin(
     unknown,
   );
   const root = dirname(directory);
-  excludeLegacy(policy.home, root, binding);
+  excludeLegacy(home, root, binding);
   const reserved = text(names[names.indexOf(decision) - 1]);
   const sender = {
     directory: root,
@@ -146,6 +161,7 @@ function recordedOrigin(
     directory,
     entry,
     withdrawal,
+    readRoute: { route: registered, instance: assignedInstance(preparation.version, reservation) },
     origin: { decision, receipt: recorded, runId: text(origin.runId), assignment },
   };
 }
@@ -179,25 +195,15 @@ async function observe<T>(
   const before = recordedOrigin(workspace, route, workflowId, receipt);
   if (before === null) return null;
   const { assignment } = before.origin;
-  const { address, namespace, taskQueue } = assignment.route;
-  const connection = Connection.lazy({
-    address,
-    interceptors: [],
-    channelArgs: { 'grpc.enable_retries': 0 },
-  });
-  let observation;
-  try {
-    const client = new Client({ connection, namespace, identity: taskQueue });
-    observation = await connection.withDeadline(Date.now() + 5000, () =>
-      inspect(client, before.origin),
-    );
-  } finally {
-    await connection.close();
-  }
+  const options = preparedReadOptions(before.readRoute);
+  const observation = await withPreparedReader(assignment, options, (client, connection) =>
+    connection.withDeadline(Date.now() + 5000, () => inspect(client, before.origin)),
+  );
   const current = recordedOrigin(workspace, route, workflowId, before.origin.receipt);
   requireContract(
     current !== null &&
       same(before.origin, current.origin) &&
+      same(options, preparedReadOptions(current.readRoute)) &&
       same(before.entry.names, current.entry.names.slice(0, before.entry.names.length)) &&
       (before.withdrawal === null || same(before.withdrawal, current.withdrawal)),
     unknown,
