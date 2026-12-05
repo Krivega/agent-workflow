@@ -1,4 +1,8 @@
-import { observePollers, observePollerTimes } from '../../src/worker/observePollers.js';
+import {
+  observePollerProgress,
+  observePollers,
+  observePollerTimes,
+} from '../../src/worker/observePollers.js';
 import type { TaskTemplateRouteActivities } from '../../src/contracts/taskTemplates.js';
 import { CancelledFailure, CompleteAsyncError } from '@temporalio/common';
 import type { TaskProgressAuditActivities } from '../../src/contracts/progressAudit.js';
@@ -1456,6 +1460,60 @@ describe('Temporal poller observation', () => {
       ).rejects.toThrow();
     expect(service.describeTaskQueue).not.toHaveBeenCalled();
     await expect(observePollers(service, configuration, owner)).rejects.toThrow('offline');
+  });
+
+  it('requires progress for every pair, rejects intermediate changes and bounds even a stalled RPC', async () => {
+    vi.useFakeTimers();
+    try {
+      const pairConfig = { ...configuration, pollers: configuration.pollers.slice(0, 2) };
+      const describeTaskQueue = vi.fn();
+      const connection = {
+        workflowService: { describeTaskQueue },
+        withDeadline: <T>(_: Date, run: () => Promise<T>) => run(),
+      };
+      const check = (ms = 10000) =>
+        observePollerProgress(connection, pairConfig, owner, new Date(Date.now() + ms));
+      const record = (nanos: number) => ({
+        identity,
+        lastAccessTime: { seconds: '1796000000', nanos },
+      });
+      const series = (...times: number[]) => {
+        for (const time of times)
+          describeTaskQueue.mockResolvedValueOnce({ pollers: [record(time)] });
+      };
+      series(0, 1, 2, 1, 2, 2);
+      const success = check();
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(await success).toEqual({
+        firstNs: ['1796000000000000000', '1796000000000000001'],
+        lastNs: ['1796000000000000002', '1796000000000000002'],
+      });
+      for (const pollers of [
+        [],
+        [record(2), record(2)],
+        [record(2), { identity: 'old' }],
+        [record(1)],
+      ]) {
+        series(0, 1, 2, 1);
+        describeTaskQueue.mockResolvedValueOnce({ pollers });
+        series(2);
+        const failure = expect(check()).rejects.toThrow();
+        await vi.advanceTimersByTimeAsync(4000);
+        await failure;
+        describeTaskQueue.mockReset();
+      }
+      await expect(check(0)).rejects.toThrow('deadline');
+      series(1, 1);
+      const stale = expect(check(1000)).rejects.toThrow('deadline');
+      await vi.advanceTimersByTimeAsync(2000);
+      await stale;
+      describeTaskQueue.mockReturnValue(new Promise(() => {}));
+      const stalled = expect(check()).rejects.toThrow('deadline');
+      await vi.advanceTimersByTimeAsync(10000);
+      await stalled;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('returns exact nanoseconds for one unambiguous expected poller per pair', async () => {

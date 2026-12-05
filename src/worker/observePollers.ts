@@ -30,7 +30,7 @@ interface Service {
   }): Promise<{ pollers?: Poller[] | null }>;
 }
 
-function expected(configuration: Configuration, owner: Owner) {
+export function pollerIdentity(configuration: Configuration, owner: Owner) {
   requireContract(configuration.schemaVersion === 1, 'poller-version');
   text(configuration.address);
   text(configuration.namespace);
@@ -56,7 +56,7 @@ function expected(configuration: Configuration, owner: Owner) {
 }
 
 async function read(service: Service, configuration: Configuration, owner: Owner, strict: boolean) {
-  const identity = expected(configuration, owner);
+  const identity = pollerIdentity(configuration, owner);
   const others: (Pair & { identities: string[] })[] = [];
   const matches: Poller[][] = [];
   for (const { taskQueue, type } of configuration.pollers) {
@@ -107,4 +107,60 @@ export async function observePollerTimes(
     );
     return BigInt(seconds) * 1000000000n + BigInt(nanos);
   });
+}
+
+interface ObservationConnection {
+  workflowService: Service;
+  withDeadline<T>(deadline: Date, run: () => Promise<T>): Promise<T>;
+}
+
+// The caller owns the connection and closes it even if an RPC never settles.
+export async function observePollerProgress(
+  connection: ObservationConnection,
+  configuration: Configuration,
+  owner: Owner,
+  deadline: Date,
+) {
+  const remaining = deadline.getTime() - Date.now();
+  const end = performance.now() + remaining;
+  const check = () => requireContract(performance.now() < end, 'poller-deadline');
+  check();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let pause: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('poller-deadline')), remaining);
+  });
+  const sample = () =>
+    Promise.race([
+      expired,
+      connection.withDeadline(deadline, () =>
+        observePollerTimes(connection.workflowService, configuration, owner),
+      ),
+    ]);
+  try {
+    const first = await sample();
+    let previous = first;
+    for (;;) {
+      check();
+      await Promise.race([
+        expired,
+        new Promise<void>((resolve) => {
+          pause = setTimeout(resolve, 2000);
+        }),
+      ]);
+      check();
+      const last = await sample();
+      check();
+      requireContract(
+        last.every((time, index) => time >= previous[index]!),
+        'poller-time-regressed',
+      );
+      if (last.every((time, index) => time > first[index]!))
+        return { firstNs: first.map(String), lastNs: last.map(String) };
+      previous = last;
+    }
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(pause);
+  }
 }

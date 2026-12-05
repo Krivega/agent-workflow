@@ -380,6 +380,151 @@ function checkUpdateObservation(root, temporary, configuration, owner, identity,
   }
 }
 
+function checkDispatchInstance(root, host, worker, configuration, save) {
+  const owner = { pid: 123, id: '12345678-1234-4234-8234-123456789abc' };
+  const identity = '123@aw-' + owner.id + '-' + configuration.configurationSha256;
+  const row = {
+    kind: 'worker-update-observation',
+    schemaVersion: 1,
+    archiveSha256: 'a'.repeat(64),
+    lockfileSha256: 'b'.repeat(64),
+    configuration,
+    owner,
+    identity,
+    others: [{ ...configuration.pollers[0], identities: ['прежний-偵探'] }],
+  };
+  const path = join(host, 'dispatch-instance.json');
+  const closed = join(host, 'closed');
+  const hook = join(root, 'check-instance.mjs');
+  const tls = Object.fromEntries(
+    ['ca', 'cert', 'key'].map((name) => {
+      const file = join(host, 'dispatch-' + name);
+      writeFileSync(file, name, { mode: 0o600 });
+      return [name, file];
+    }),
+  );
+  save(join(host, 'dispatch.json'), { temporalTls: tls });
+  writeFileSync(
+    hook,
+    `
+    import assert from 'node:assert/strict';
+    import { appendFileSync, writeFileSync } from 'node:fs';
+    import { Connection } from '@temporalio/client';
+    const timer = globalThis.setTimeout;
+    globalThis.setTimeout = (fn,ms,...args) => timer(fn,ms===2000?0:ms===120000 && process.env.FAIL==='hang'?250:ms,...args);
+    Connection.lazy = ({address,tls}) => {
+      assert.equal(address,'127.0.0.1:7233');
+      assert.deepEqual(tls,{serverRootCACertificate:Buffer.from('ca'),clientCertPair:{crt:Buffer.from('cert'),key:Buffer.from('key')}});
+      let i=0;
+      return {
+        withDeadline: (deadline,fn) => {assert(deadline instanceof Date); return fn()},
+        workflowService:{describeTaskQueue: async () => {
+          if(process.env.FAIL==='rpc') throw Error('private-rpc');
+          return {pollers:[{identity:${JSON.stringify(identity)},lastAccessTime:{seconds:'1796000000',nanos:Math.floor(i++/${configuration.pollers.length})}}]};
+        }},
+        close: async () => {
+          writeFileSync(${JSON.stringify(closed)},'closed');
+          if(process.env.CHANGE) appendFileSync(process.env.CHANGE,' ');
+          if(process.env.FAIL==='close') throw Error('private-close');
+          if(process.env.FAIL==='hang') await new Promise(()=>{});
+        }
+      };
+    };
+  `,
+  );
+  const line = JSON.stringify(row) + '\n';
+  const invoke = (
+    input = line,
+    env = {},
+    fd = 'pipe',
+    expected = createHash('sha256').update(input).digest('hex'),
+  ) => {
+    rmSync(closed, { force: true });
+    writeFileSync(path, input, { mode: 0o600 });
+    return spawnSync(
+      process.execPath,
+      ['--import', hook, worker, '--check-dispatch-instance', host, expected],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, ...env },
+        stdio: ['ignore', fd, 'pipe'],
+        timeout: 10000,
+      },
+    );
+  };
+  const ok = invoke();
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(readFileSync(closed, 'utf8'), 'closed');
+  assert.deepEqual(JSON.parse(ok.stdout), {
+    observationSha256: createHash('sha256').update(line).digest('hex'),
+    historicalOtherPairs: 1,
+    firstNs: configuration.pollers.map(() => '1796000000000000000'),
+    lastNs: configuration.pollers.map(() => '1796000000000000001'),
+  });
+  function failed(result) {
+    assert.deepEqual(
+      [result.status, result.stdout ?? '', result.stderr.trim()],
+      [1, '', 'dispatch-instance-unverified'],
+    );
+  }
+  failed(invoke(line, {}, 'pipe', '0'.repeat(64)));
+  for (const input of [
+    line.trim(),
+    line.replace('"pid":123', '"pid":123,"pid":123'),
+    ...[
+      { identity: identity + 'x' },
+      { owner: { ...owner, extra: true } },
+      { archiveSha256: 'bad' },
+      { others: [{ ...row.others[0], identities: [identity] }] },
+      ...[
+        { namespace: 'other' },
+        { registrationsSha256: 'c'.repeat(64) },
+        { pollers: configuration.pollers.slice(1) },
+      ].map((change) => ({ configuration: { ...configuration, ...change } })),
+    ].map((change) => JSON.stringify({ ...row, ...change }) + '\n'),
+  ]) {
+    failed(invoke(input));
+    assert.throws(() => readFileSync(closed), { code: 'ENOENT' });
+  }
+  for (const FAIL of ['rpc', 'close', 'hang']) {
+    failed(invoke(line, { FAIL }));
+    assert.equal(readFileSync(closed, 'utf8'), 'closed');
+  }
+  for (const CHANGE of [
+    path,
+    join(host, 'worker.json'),
+    join(host, 'worker-registration.json'),
+    join(host, 'dispatch.json'),
+    tls.key,
+  ]) {
+    const before = readFileSync(CHANGE);
+    failed(invoke(line, { CHANGE }));
+    assert.equal(readFileSync(closed, 'utf8'), 'closed');
+    writeFileSync(CHANGE, before);
+  }
+  const settings = join(host, 'worker.json');
+  const original = readFileSync(settings, 'utf8');
+  for (const changed of [
+    original.replace('issuer', 'other'),
+    original.replace('"issuer"', '"issuer","threadId":"issuer"'),
+  ]) {
+    writeFileSync(settings, changed);
+    failed(invoke());
+    assert.throws(() => readFileSync(closed), { code: 'ENOENT' });
+  }
+  writeFileSync(settings, original);
+  chmodSync(path, 0o644);
+  failed(invoke());
+  chmodSync(path, 0o600);
+  const fd = openSync(path, 'r');
+  try {
+    failed(invoke(line, {}, fd));
+  } finally {
+    closeSync(fd);
+  }
+  rmSync(join(host, 'dispatch.json'));
+}
+
 async function checkPackagedWorker(root, temporary, run) {
   const worker = join(root, 'examples/temporal-host/worker.mjs');
   const route = { address: '127.0.0.1:7233', namespace: 'host-test', taskQueue: 'tasks' };
@@ -458,6 +603,7 @@ async function checkPackagedWorker(root, temporary, run) {
     ),
   });
   save(workerFile, { ...config, maxTurnStarts: 1 });
+  checkDispatchInstance(root, temporary, worker, receipt, save);
   const changed = describe();
   assert.equal(changed.registrationsSha256, registrationsSha256);
   assert.notEqual(changed.configurationSha256, receipt.configurationSha256);

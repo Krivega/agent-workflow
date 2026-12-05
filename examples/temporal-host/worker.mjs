@@ -42,7 +42,8 @@ import { parseTaskStartPrincipal } from '../../dist/policy/taskStartAdmission.js
 import { openTaskResumeAuthorities, taskResumeReader } from './task-resume-reader.mjs';
 import { checkWriterInventory } from '../../dist/adapters/codex/taskWriter.js';
 import { workerConnectionOptions } from './temporal-connection.mjs';
-import { readDispatchTls } from '../../dist/client/taskDispatch.js';
+import { dispatchInstanceInputs } from './dispatch-instance.mjs';
+import { readDispatchTls, temporalClientTls } from '../../dist/client/taskDispatch.js';
 import {
   createTaskDispatchService,
   changeTaskDispatchPolicy,
@@ -68,6 +69,10 @@ function json(path) {
 }
 
 const [action, root, ...extra] = process.argv.slice(2);
+const instance =
+  action === '--check-dispatch-instance'
+    ? dispatchInstanceInputs(root, privatePath, extra[0])
+    : undefined;
 const checkingPollers = action === '--check-pollers';
 if (checkingPollers) {
   process.once('uncaughtException', () => {
@@ -79,6 +84,7 @@ assert(
   [
     '--check',
     '--check-pollers',
+    '--check-dispatch-instance',
     '--check-new-run-budget',
     '--check-writer',
     '--plist',
@@ -88,8 +94,8 @@ assert(
     '--upgrade-dispatch-policy',
     '--restore-dispatch-policy',
     '--reopen-dispatch',
-  ].includes(action) && !extra.length,
-  'Use --check|--check-pollers|--check-new-run-budget|--check-writer|--plist|--run|--dispatch|--quiesce-dispatch|--upgrade-dispatch-policy|--restore-dispatch-policy|--reopen-dispatch HOST_DIRECTORY',
+  ].includes(action) && extra.length === (instance ? 1 : 0),
+  'Use --check|--check-pollers|--check-new-run-budget|--check-writer|--plist|--run|--dispatch|--quiesce-dispatch|--upgrade-dispatch-policy|--restore-dispatch-policy|--reopen-dispatch HOST_DIRECTORY or --check-dispatch-instance HOST_DIRECTORY EXPECTED_SHA256',
 );
 // The operator fences all writers. Recheck identities and bytes to reject observable changes.
 function stoppedBudgetInputs(root) {
@@ -182,7 +188,7 @@ function fingerprintedJson(path) {
   return JSON.parse(bytes.toString('utf8'));
 }
 const fingerprint = checkingPollers || action === '--run';
-const settingsJson = fingerprint ? fingerprintedJson : (offline?.json ?? json);
+const settingsJson = fingerprint ? fingerprintedJson : (instance?.json ?? offline?.json ?? json);
 const config = settingsJson(join(root, 'worker.json'));
 const { maxTurnStarts, codexBinary, codexHome, disabledServers } = config;
 const configuredProfile = readerExecution(config.profile).profile;
@@ -263,14 +269,16 @@ for (const { route: projectRoute, registration } of entries) {
   projectIds.add(registration.project.projectId);
 }
 // Keep dispatch controls and journal recovery available when the Worker cannot start.
-const checksWorker = [
-  '--check',
-  '--check-pollers',
-  '--check-new-run-budget',
-  '--run',
-  '--check-writer',
-  '--plist',
-].includes(action);
+const checksWorker =
+  instance !== undefined ||
+  [
+    '--check',
+    '--check-pollers',
+    '--check-new-run-budget',
+    '--run',
+    '--check-writer',
+    '--plist',
+  ].includes(action);
 const queues = checksWorker ? hostQueues(route.taskQueue, entries) : undefined;
 const finalizationQueue = queues?.finalization[0];
 if (finalizationQueue !== undefined)
@@ -279,10 +287,20 @@ const registrations = fingerprint ? registrationsSha256(entries) : undefined;
 const configurationSha256 = fingerprint
   ? digest(JSON.stringify([registrations, ...inputs]))
   : undefined;
-if (!offline && action !== '--run')
+if (!instance && !offline && action !== '--run')
   for (const { grantOptions } of entries)
     if (grantOptions !== undefined) openTaskResumeAuthorities(grantOptions);
-if (offline) {
+if (instance) {
+  await instance.check(
+    {
+      schemaVersion: 1,
+      ...route,
+      pollers: queues.pollers,
+      registrationsSha256: registrationsSha256(entries),
+    },
+    entries.map(({ registration }) => registration.workspaceRoot),
+  );
+} else if (offline) {
   assert(config.resumeWritten === undefined, 'Resolve written task recovery first');
   const request = object(offline.json(join(root, 'new-run-budget.json')));
   exactFields(request, ['projectId', 'budget']);
@@ -393,13 +411,9 @@ if (offline) {
   for (const { registration } of entries)
     if (registration.taskTemplates !== undefined)
       publishTaskTemplateCatalog(registration, registration.taskTemplates);
-  const upstream = readDispatchTls(gateway.temporalTls);
   const connection = await Connection.connect({
     address: route.address,
-    tls: {
-      serverRootCACertificate: upstream.ca,
-      clientCertPair: { crt: upstream.cert, key: upstream.key },
-    },
+    tls: temporalClientTls(gateway.temporalTls),
   });
   function startAuthority(registration, threadId) {
     const approval = registration.taskTemplates?.approval;
