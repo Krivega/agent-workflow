@@ -290,7 +290,13 @@ const configurationSha256 = fingerprint
 if (!instance && !offline && action !== '--run')
   for (const { grantOptions } of entries)
     if (grantOptions !== undefined) openTaskResumeAuthorities(grantOptions);
+function dispatchApproval(registration, threadId) {
+  const approval = registration.taskTemplates?.approval;
+  if (approval !== undefined) assert.equal(threadId, approval.threadId);
+  return approval;
+}
 if (instance) {
+  for (const { registration, threadId } of entries) dispatchApproval(registration, threadId);
   await instance.check(
     {
       schemaVersion: 1,
@@ -298,7 +304,7 @@ if (instance) {
       pollers: queues.pollers,
       registrationsSha256: registrationsSha256(entries),
     },
-    entries.map(({ registration }) => registration.workspaceRoot),
+    entries,
   );
 } else if (offline) {
   assert(config.resumeWritten === undefined, 'Resolve written task recovery first');
@@ -416,11 +422,8 @@ if (instance) {
     tls: temporalClientTls(gateway.temporalTls),
   });
   function startAuthority(registration, threadId) {
-    const approval = registration.taskTemplates?.approval;
-    if (approval !== undefined) {
-      assert.equal(threadId, approval.threadId);
-      return templateStartPrincipalAuthority(approval);
-    }
+    const approval = dispatchApproval(registration, threadId);
+    if (approval !== undefined) return templateStartPrincipalAuthority(approval);
     const historical = nativeTaskSource(artifactStore(registration.artifactRoot), {
       sessionsRoot,
       chatWorkspace: registration.workspaceRoot,

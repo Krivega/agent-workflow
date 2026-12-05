@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Connection } from '@temporalio/client';
 import { digest } from '../../dist/adapters/artifacts/files.js';
+import { taskBackendHome } from '../../dist/adapters/project/taskBackend.js';
 import { text } from '../../dist/contracts/project.js';
 import { parsePrivateTlsFiles, temporalClientTls } from '../../dist/client/taskDispatch.js';
 import { pollerIdentity, observePollerProgress } from '../../dist/worker/observePollers.js';
@@ -90,11 +91,22 @@ export function dispatchInstanceInputs(root, privatePath, expected) {
   }
   return {
     json,
-    async check(local, workspaces) {
+    async check(local, entries) {
+      function directoryId(path) {
+        assert.equal(realpathSync(path), path);
+        const stat = lstatSync(path, { bigint: true });
+        assert(stat.isDirectory());
+        return [path, stat.dev, stat.ino];
+      }
       function workspaceIds() {
-        return workspaces.map((path) => {
-          assert.equal(realpathSync(path), path);
-          return stamp(path).slice(0, 2);
+        return entries.map(({ registration: { workspaceRoot }, retainedStartApproval }) => {
+          const primary = directoryId(workspaceRoot);
+          if (retainedStartApproval === undefined) return { primary };
+          const { workspace } = retainedStartApproval;
+          const retained = directoryId(workspace);
+          const backend = taskBackendHome(workspaceRoot);
+          assert.equal(taskBackendHome(workspace), backend);
+          return { primary, retained, commonGit: directoryId(dirname(backend)) };
         });
       }
       const originalWorkspaces = workspaceIds();

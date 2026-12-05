@@ -408,11 +408,12 @@ function checkDispatchInstance(root, host, worker, configuration, save) {
     hook,
     `
     import assert from 'node:assert/strict';
-    import { appendFileSync, writeFileSync } from 'node:fs';
+    import { appendFileSync, cpSync, renameSync, writeFileSync } from 'node:fs';
     import { Connection } from '@temporalio/client';
     const timer = globalThis.setTimeout;
     globalThis.setTimeout = (fn,ms,...args) => timer(fn,ms===2000?0:ms===120000 && process.env.FAIL==='hang'?250:ms,...args);
     Connection.lazy = ({address,tls}) => {
+      writeFileSync(${JSON.stringify(closed)},'opened');
       assert.equal(address,'127.0.0.1:7233');
       assert.deepEqual(tls,{serverRootCACertificate:Buffer.from('ca'),clientCertPair:{crt:Buffer.from('cert'),key:Buffer.from('key')}});
       let i=0;
@@ -420,11 +421,17 @@ function checkDispatchInstance(root, host, worker, configuration, save) {
         withDeadline: (deadline,fn) => {assert(deadline instanceof Date); return fn()},
         workflowService:{describeTaskQueue: async () => {
           if(process.env.FAIL==='rpc') throw Error('private-rpc');
-          return {pollers:[{identity:${JSON.stringify(identity)},lastAccessTime:{seconds:'1796000000',nanos:Math.floor(i++/${configuration.pollers.length})}}]};
+          return {pollers:[{identity:process.env.OBSERVED_IDENTITY ?? ${JSON.stringify(identity)},lastAccessTime:{seconds:'1796000000',nanos:Math.floor(i++/${configuration.pollers.length})}}]};
         }},
         close: async () => {
           writeFileSync(${JSON.stringify(closed)},'closed');
           if(process.env.CHANGE) appendFileSync(process.env.CHANGE,' ');
+          if(process.env.REPLACE_DIRECTORY) {
+            const path=process.env.REPLACE_DIRECTORY;
+            renameSync(path,path+'.saved');
+            cpSync(path+'.saved',path,{recursive:true});
+          }
+          if(process.env.REDIRECT_GIT) writeFileSync(process.env.REDIRECT_GIT,process.env.NEW_GIT);
           if(process.env.FAIL==='close') throw Error('private-close');
           if(process.env.FAIL==='hang') await new Promise(()=>{});
         }
@@ -522,6 +529,83 @@ function checkDispatchInstance(root, host, worker, configuration, save) {
   } finally {
     closeSync(fd);
   }
+  // Use the producer's real hashes even when both hosts share incompatible settings.
+  const parsed = JSON.parse(original);
+  const project = parsed.projects[0];
+  const initial = readFileSync(project.file);
+  const registered = JSON.parse(initial);
+  const proof = { sha256: 'a'.repeat(64), bytes: 1 };
+  function current(env = {}) {
+    const configuration = JSON.parse(
+      execFileSync(process.execPath, [worker, '--check-pollers', host]),
+    );
+    const identity = owner.pid + '@aw-' + owner.id + '-' + configuration.configurationSha256;
+    return invoke(JSON.stringify({ ...row, configuration, identity }) + '\n', {
+      ...env,
+      OBSERVED_IDENTITY: identity,
+    });
+  }
+  const approval = {
+    socket: '/socket',
+    threadId: 'different',
+    observerKey: 'a'.repeat(59) + '=',
+    publisherKey: 'b'.repeat(59) + '=',
+    journal: {
+      sessionsRoot: '/sessions',
+      path: '/sessions/log',
+      uid: 1,
+      device: 1,
+      inode: 1,
+      prefix: proof,
+    },
+  };
+  const taskTemplates = { path: 'templates', commit: 'a'.repeat(40), approval };
+  const saveCatalog = () =>
+    save(project.file, {
+      ...registered,
+      registration: { ...registered.registration, taskTemplates },
+    });
+  saveCatalog();
+  failed(current());
+  assert.throws(() => readFileSync(closed), { code: 'ENOENT' });
+  approval.threadId = project.threadId;
+  saveCatalog();
+  assert.equal(current().status, 0);
+
+  const primary = join(host, 'primary');
+  const retained = join(host, 'retained');
+  const foreign = join(host, 'foreign');
+  for (const repo of [primary, foreign]) execFileSync('git', ['init', '-q', repo]);
+  mkdirSync(retained);
+  const gitFile = join(retained, '.git');
+  const gitLink = (dir) => 'gitdir: ' + join(dir, '.git') + '\n';
+  writeFileSync(gitFile, gitLink(primary));
+  registered.registration.workspaceRoot = primary;
+  save(project.file, registered);
+  project.retainedStartApproval = {
+    workflowId: 'aw/task/' + registered.registration.project.projectId + '/task',
+    runId: '00000000-0000-0000-0000-000000000001',
+    workspace: retained,
+    principal: {
+      owner: registered.registration.owner,
+      threadId: project.threadId,
+      turnId: 'turn',
+      proof,
+      source: { locator: 'source', hash: proof.sha256 },
+    },
+  };
+  save(settings, parsed);
+  assert.equal(current().status, 0);
+  for (const directory of [retained, primary, join(primary, '.git')]) {
+    failed(current({ REPLACE_DIRECTORY: directory }));
+    assert.equal(readFileSync(closed, 'utf8'), 'closed');
+    rmSync(directory, { recursive: true });
+    renameSync(directory + '.saved', directory);
+  }
+  failed(current({ REDIRECT_GIT: gitFile, NEW_GIT: gitLink(foreign) }));
+  assert.equal(readFileSync(gitFile, 'utf8'), gitLink(foreign));
+  writeFileSync(project.file, initial);
+  writeFileSync(settings, original);
   rmSync(join(host, 'dispatch.json'));
 }
 
