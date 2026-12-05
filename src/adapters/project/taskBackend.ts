@@ -222,16 +222,23 @@ export function requireLegacyTransition(policy: TaskBackendPolicy) {
   const { home, bindings } = policy;
   const unknown = 'task-dispatch-policy-transition-unknown';
   safeParent(home);
+  const common = readdirSync(dirname(home)).map((name) => name.toLowerCase());
+  const entries = readdirSync(home);
   requireContract(
     bindings !== undefined &&
-      !present(preparationWitness(home)) &&
-      !present(join(home, 'backend-preparations')) &&
-      !present(join(home, 'backend-registrations')) &&
-      !readdirSync(home).some((name) =>
-        ['.registration-', '.backend-policy-', '.pending-'].some((prefix) =>
-          name.toLowerCase().startsWith(prefix),
-        ),
-      ) &&
+      common.filter((name) => name === basename(home)).length === 1 &&
+      !common.includes(basename(preparationWitness(home))) &&
+      !entries.some((name) => {
+        const lower = name.toLowerCase();
+        return (
+          lower === 'backend-preparations' ||
+          lower === 'backend-registrations' ||
+          (lower === 'backend-assignments' && name !== lower) ||
+          ['.registration-', '.backend-policy-', '.pending-'].some((prefix) =>
+            lower.startsWith(prefix),
+          )
+        );
+      }) &&
       !inventoryEntries(join(home, 'backend-assignments')).some((name) =>
         name.toLowerCase().startsWith('.prepared-'),
       ),
@@ -240,7 +247,8 @@ export function requireLegacyTransition(policy: TaskBackendPolicy) {
   for (const binding of bindings) {
     const parent = dirname(binding.registration.path);
     requireContract(
-      taskBackendHome(binding.workspaceRoot) === home && !present(external(parent)),
+      taskBackendHome(binding.workspaceRoot) === home &&
+        !readdirSync(parent).some((name) => name.toLowerCase() === basename(external(parent))),
       unknown,
     );
     trustedTaskBackendRegistration(policy, binding.workspaceRoot, binding);

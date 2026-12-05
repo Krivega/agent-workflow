@@ -5142,6 +5142,42 @@ describe('host preparation', () => {
     return { state, append };
   }
 
+  it.each([false, true])(
+    'keeps withdrawal and the Run receipt after null events (restored: %s)',
+    async (restore) => {
+      const f = await primaryFixture();
+      await f.capture();
+      const { state, append } = await pinnedSnapshots(f);
+      append({ ...state, events: null as unknown as NonNullable<typeof state.events> });
+      if (restore) append(state);
+      expect(await readOwnerCli(f)).toEqual({
+        status: 'unknown',
+        reason: 'task-dispatch-origin-unknown',
+        workflowId: f.mock.first.workflowId,
+        next_action: null,
+      });
+      expect(f.read()).toMatchObject({ status: 'unknown' });
+      expect(f.t.open().accept(f.t.f.agree(f.t.revoke, 'withdraw'))).toMatchObject({
+        mayHaveSent: true,
+      });
+      expect(readPreparedHistory(f.dir)).toMatchObject({
+        recorded: f.key[3],
+        consistent: true,
+        eventsConsistent: false,
+        reportConsistent: false,
+        state: { origin: state.origin },
+      });
+      await expect(f.capture()).rejects.toThrow();
+      Object.assign(f.mock.client.workflow, { getHandle: f.mock.getHandle });
+      await expect(f.sender.inspect(f.t.nonce)).resolves.toMatchObject({
+        runId: f.mock.runId,
+        revoked: true,
+        receipt: f.key[3],
+      });
+      expect(await f.readOwner()).toMatchObject({ status: 'unknown' });
+    },
+  );
+
   it('rejects a concealed closure contradiction appended during close and still accepts withdrawal', async () => {
     const f = await primaryFixture();
     await f.capture();

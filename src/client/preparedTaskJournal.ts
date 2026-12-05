@@ -235,6 +235,8 @@ function inspectHistory(directory: string, durable: boolean) {
       // and withdrawal independent of missing or conflicting report material.
       const prior = latest?.events;
       if (
+        current.events === null ||
+        prior === null ||
         (current.events !== undefined &&
           (recorded === undefined ||
             current.events.receipt !== recorded ||

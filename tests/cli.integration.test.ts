@@ -2072,7 +2072,38 @@ it('hands off the same isolated Temporal Run under a quiesced v2 policy before p
       const assignments = join(home, 'backend-assignments');
       mkdirSync(assignments, { recursive: true, mode: 0o700 });
       mkdirSync(join(assignments, 'ordinary'), { recursive: true, mode: 0o700 });
+      function refuse() {
+        expect(action).toThrow('task-dispatch-policy-transition-unknown');
+        expect(readFileSync(policy)).toEqual(current);
+        expect(existsSync(join(dispatchDirectory, 'quiesced'))).toBe(true);
+      }
+      const alias = join(home, 'BACKEND-ASSIGNMENTS');
+      renameSync(assignments, alias);
+      try {
+        refuse();
+        const trace = join(alias, '.prepared-lost');
+        symlinkSync('lost', trace);
+        try {
+          refuse();
+          if (!existsSync(assignments)) {
+            mkdirSync(assignments, { mode: 0o700 });
+            try {
+              refuse();
+            } finally {
+              rmSync(assignments, { recursive: true });
+            }
+          }
+        } finally {
+          rmSync(trace);
+        }
+      } finally {
+        renameSync(alias, assignments);
+      }
       for (const trace of [
+        join(dirname(home), 'AGENT-WORKFLOW-PREPARATIONS'),
+        join(home, 'BACKEND-PREPARATIONS'),
+        join(home, 'BACKEND-REGISTRATIONS'),
+        join(dirname(registration), '.AGENT-WORKFLOW-PREPARATIONS'),
         join(dispatchDirectory, 'START-V2-' + digest('lost') + '.stop'),
         join(dispatchDirectory, 'REGISTRATION-lost'),
         join(dispatchDirectory, '.PENDING-lost'),
@@ -2093,9 +2124,7 @@ it('hands off the same isolated Temporal Run under a quiesced v2 policy before p
         if (trace.endsWith('.INTENT.JSON')) writeFileSync(trace, '{}', { mode: 0o600 });
         else symlinkSync('lost', trace);
         try {
-          expect(action).toThrow('task-dispatch-policy-transition-unknown');
-          expect(readFileSync(policy)).toEqual(current);
-          expect(existsSync(join(dispatchDirectory, 'quiesced'))).toBe(true);
+          refuse();
         } finally {
           rmSync(trace);
         }
