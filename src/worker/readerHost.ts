@@ -84,6 +84,26 @@ import type {
   LocalTaskInput,
 } from '../contracts/localTask.js';
 
+type HostWorker = Pick<Worker, 'run' | 'shutdown' | 'getState'>;
+
+async function stopWorker(worker: HostWorker, run: Promise<void>) {
+  let state = worker.getState();
+  if (state === 'INITIALIZED') {
+    // A connection plugin can defer SDK polling or reject before it starts.
+    // The public SDK exposes getState(), but no state change subscription.
+    let finished = false;
+    const finish = () => {
+      finished = true;
+    };
+    void run.then(finish, finish);
+    while (state === 'INITIALIZED' && !finished) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      state = worker.getState();
+    }
+  }
+  if (state === 'RUNNING') worker.shutdown();
+}
+
 export interface ReaderProjectHost {
   registration: LocalProjectRegistration;
   rpc: CodexRpc;
@@ -894,10 +914,7 @@ export async function createReaderHost(
   return {
     identity,
     taskAdmissionsDirectory,
-    async runUntil<T>(
-      run: () => Promise<T>,
-      finalizer?: Pick<Worker, 'run' | 'shutdown' | 'getState'>,
-    ): Promise<T> {
+    async runUntil<T>(run: () => Promise<T>, finalizer?: HostWorker): Promise<T> {
       requireContract(!started, 'reader-host-already-started');
       started = true;
       const group = finalizer === undefined ? workers : [...workers, finalizer];
@@ -926,12 +943,9 @@ export async function createReaderHost(
       } catch (failure) {
         errors.push(failure);
       }
-      for (const worker of group.slice(0, runs.length)) {
-        try {
-          if (worker.getState() === 'RUNNING') worker.shutdown();
-        } catch (failure) {
-          errors.push(failure);
-        }
+      const stops = runs.map((run, index) => stopWorker(group[index]!, run));
+      for (const outcome of await Promise.allSettled(stops)) {
+        if (outcome.status === 'rejected') errors.push(outcome.reason);
       }
       // STOPPED precedes native finalization and connection release in the SDK.
       for (const outcome of await settled) {

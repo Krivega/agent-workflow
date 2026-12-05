@@ -1393,6 +1393,49 @@ describe('shared reader host', () => {
     ).rejects.toMatchObject({ cause: primary, errors: [primary, native] });
     expect(existsSync(join(root, 'host-owner'))).toBe(true);
   });
+  it.each(['start', 'reject'])(
+    'stops independent workers while a plugin delays startup until %s',
+    async (mode) => {
+      const delayed = fakeWorker(),
+        other = fakeWorker(),
+        gate = deferred(),
+        stopping = deferred();
+      const next = delayed.run.getMockImplementation()!;
+      delayed.run.mockImplementation(() => gate.promise.then(next));
+      other.shutdown.mockImplementation(() => {
+        other.stop();
+        stopping.resolve();
+      });
+      sdk.create.mockResolvedValueOnce(delayed).mockResolvedValueOnce(other);
+      const { host, root } = await fixture();
+      const owner = join(root, 'host-owner'),
+        primary = Error('plugin refused');
+      vi.useFakeTimers({ toFake: ['setTimeout'] });
+      try {
+        const result = host.runUntil(async () => 42);
+        const checked = Promise.allSettled([result]);
+        await stopping.promise;
+        await vi.advanceTimersToNextTimerAsync();
+        expect(delayed.getState()).toBe('INITIALIZED');
+        expect(delayed.shutdown).not.toHaveBeenCalled();
+        expect(existsSync(owner)).toBe(true);
+        if (mode === 'start') gate.resolve();
+        else gate.reject(primary);
+        await vi.advanceTimersToNextTimerAsync();
+        expect(delayed.shutdown).toHaveBeenCalledTimes(mode === 'start' ? 1 : 0);
+        expect(await checked).toEqual([
+          mode === 'start'
+            ? { status: 'fulfilled', value: 42 }
+            : { status: 'rejected', reason: primary },
+        ]);
+        expect(vi.getTimerCount()).toBe(0);
+        expect(existsSync(owner)).toBe(mode === 'reject');
+      } finally {
+        delayed.stop();
+        vi.useRealTimers();
+      }
+    },
+  );
   it('joins a draining finalizer before releasing ownership and returning the callback value', async () => {
     const { host, root } = await fixture(),
       finalizer = fakeWorker();
