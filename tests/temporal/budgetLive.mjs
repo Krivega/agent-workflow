@@ -11,6 +11,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { historyToJSON, historyFromJSON } from '@temporalio/common/proto-utils';
 import { Worker } from '@temporalio/worker';
+import { withBudgetTls } from './budgetTls.mjs';
+import { budgetPollers } from './budgetPollers.mjs';
+import { hostQueues } from '../../dist/worker/hostQueues.js';
+import { createFinalizationWorker } from '../../dist/worker/finalizationHost.js';
 import { createReaderHost } from '../../dist/worker/readerHost.js';
 import {
   captureTaskBudget,
@@ -28,21 +32,21 @@ const mismatch = 'Error: task-budget-run-mismatch';
 const wrongRoute = 'Error: task-execution-route-mismatch';
 const exhausted = 'Error: reader-model-budget-exhausted';
 
-export async function exerciseBudget({
-  environment,
-  evidence,
-  save,
-  store,
-  profile,
-  starts,
-  project,
-  input,
-}) {
+export function exerciseBudget(options) {
+  return withBudgetTls(options.environment.address, options.save, (connection, address) =>
+    exerciseHosts(options, connection, address),
+  );
+}
+async function exerciseHosts(
+  { environment, evidence, save, store, profile, starts, project, input },
+  connection,
+  address,
+) {
   const root = join(evidence, 'host'),
     directory = join(root, 'turn-credits'),
     taskQueue = 'budget-live',
     reviewQueue = 'budget-review';
-  // Only queue registration is exercised. No dispatch endpoint or TLS files are used.
+  // The dispatch endpoint is unused. Observation has its own temporary TLS credentials.
   const routedProject = {
     ...project,
     registration: {
@@ -53,7 +57,7 @@ export async function exerciseBudget({
         cert: '/unused',
         key: '/unused',
         serverFingerprint: 'a'.repeat(64),
-        roleQueues: { ReviewWorkflow: reviewQueue },
+        roleQueues: { ReviewWorkflow: reviewQueue, FinalizationWorkflow: 'budget-finalize' },
       },
     },
   };
@@ -90,7 +94,19 @@ export async function exerciseBudget({
     const reader = { preparation: { ...input.admission.preparation, taskId }, roleId: 'reviewer' };
     return { reader, key: readerKey(reader) };
   }
+  const queues = hostQueues(taskQueue, [routedProject]);
+  assert.equal(queues.pollers.length, 8);
+  const observe = budgetPollers(
+    connection,
+    address,
+    taskQueue,
+    queues.pollers,
+    routedProject.registration,
+    root,
+    save,
+  );
   async function host(limit, run) {
+    const { configuration, check } = observe(limit, profile);
     const worker = await createReaderHost(
       environment.nativeConnection,
       taskQueue,
@@ -99,10 +115,26 @@ export async function exerciseBudget({
       profile,
       root,
       limit,
+      undefined,
+      configuration.namespace,
+      configuration.configurationSha256,
     );
-    await environment.client.connection.withDeadline(Date.now() + 60000, () =>
-      worker.runUntil(run),
-    );
+    await worker.runUntil(async () => {
+      const finalizer = await createFinalizationWorker(
+        environment.nativeConnection,
+        queues.finalization[0],
+        fileURLToPath(new URL('../../dist/workflows/finalization.js', import.meta.url)),
+        routedProject.registration,
+        routedProject.authority,
+        join(root, 'finalization'),
+        configuration.namespace,
+        worker.identity,
+      );
+      await finalizer.runUntil(async () => {
+        await check(worker.identity);
+        await environment.client.connection.withDeadline(Date.now() + 60000, run);
+      });
+    });
     assert.equal(existsSync(join(root, 'host-owner')), false);
   }
   async function start(workflowId, rounds, managed = input, controlQueue) {
