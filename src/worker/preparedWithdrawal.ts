@@ -1,3 +1,4 @@
+import { createPrivateKey, X509Certificate } from 'node:crypto';
 import { dirname } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import { Connection } from '@temporalio/client';
@@ -9,9 +10,9 @@ import {
 } from '../adapters/project/taskBackend.js';
 import { parsePrivateTlsFiles, temporalClientTls } from '../client/taskDispatch.js';
 import {
-  checkRecordedEvents,
+  checkPinnedObservation,
   preparedReadOptions,
-  recordedRun,
+  recordedAssignment,
   verifyLiveEvents,
   withPreparedReader,
 } from '../client/preparedRunEvidence.js';
@@ -25,8 +26,14 @@ import { withAdmissionLock } from './taskDispatchLock.js';
 
 const unknown = 'task-dispatch-withdrawal-unknown';
 
+function clientKey({ crt, key }: ReturnType<typeof temporalClientTls>['clientCertPair']) {
+  const certificate = new X509Certificate(crt);
+  requireContract(certificate.checkPrivateKey(createPrivateKey(key)), unknown);
+  return certificate.publicKey;
+}
+
 function source(workspace: string, projectId: string, taskId: string, receipt: string) {
-  const run = recordedRun(workspace, projectId, taskId, receipt);
+  const run = recordedAssignment(workspace, projectId, taskId, receipt);
   const { entry, home, owner } = run;
   const command = preparedWithdrawal(entry.state);
   activePreparedRoute(workspace, entry.state.preparation!, entry.state.reservation!);
@@ -46,7 +53,7 @@ async function observe({ run, command, options }: Source) {
       const { events } = await handle.fetchHistory();
       const { raw } = await handle.describe();
       const pair = await verifyLiveEvents(client, run.origin, events, raw, command);
-      checkRecordedEvents(run, pair);
+      checkPinnedObservation(run, pair);
       return pair.delivery;
     }),
   );
@@ -90,8 +97,7 @@ export async function deliverPreparedWithdrawal(
     const reader = options.tls;
     requireContract(
       tls.serverRootCACertificate.equals(reader.serverRootCACertificate) &&
-        !tls.clientCertPair.crt.equals(reader.clientCertPair.crt) &&
-        !tls.clientCertPair.key.equals(reader.clientCertPair.key),
+        !clientKey(tls.clientCertPair).equals(clientKey(reader.clientCertPair)),
       unknown,
     );
     const connection = Connection.lazy({ ...options, tls });
