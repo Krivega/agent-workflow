@@ -3,6 +3,7 @@ import type { Client } from '@temporalio/client';
 import { localTaskFixture } from './localTaskFixture.js';
 import { initialArbitrationFixture } from './initialArbitrationFixture.js';
 import { LocalTaskWorkflow } from '../../src/workflows/localTask.js';
+import { PreparedLocalTaskWorkflowV1 } from '../../src/workflows/preparedLocalTask.js';
 import { startLocalTask } from '../../src/client/localTask.js';
 import { bindTaskBackendClient } from '../../src/client/taskBackend.js';
 const sdk = vi.hoisted(() => ({
@@ -22,6 +23,7 @@ const sdk = vi.hoisted(() => ({
   stopLocalTask: vi.fn(),
   executeChild: vi.fn(),
   condition: vi.fn(),
+  info: vi.fn(),
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
   cancelled: false,
 }));
@@ -39,14 +41,86 @@ vi.mock('@temporalio/workflow', () => ({
   proxyActivities: () => sdk,
   setHandler: (name: string, handler: (...args: unknown[]) => unknown) =>
     sdk.handlers.set(name, handler),
-  workflowInfo: () => ({ runId: 'run', taskQueue: 'q' }),
+  workflowInfo: sdk.info,
 }));
 beforeEach(() => {
   vi.resetAllMocks();
   sdk.handlers.clear();
+  sdk.info.mockReturnValue({ runId: 'run', taskQueue: 'q' });
   sdk.cancelled = false;
 });
 afterEach(() => vi.restoreAllMocks());
+
+describe('held prepared Run', () => {
+  const command = {
+    version: 1,
+    workflowId: 'task',
+    runId: 'original',
+    reservation: '1-' + 'a'.repeat(64),
+    startNonce: 'b'.repeat(64),
+    withdrawalSha256: 'c'.repeat(64),
+  };
+  const input = {
+    schemaVersion: 1,
+    reservation: command.reservation,
+    instance: { taskQueue: 'q', receiptSha256: 'f'.repeat(64) },
+  };
+  const info = {
+    workflowId: command.workflowId,
+    runId: command.runId,
+    firstExecutionRunId: command.runId,
+    originalExecutionRunId: command.runId,
+    taskQueue: 'fake_replay_queue-1',
+    memo: { agentWorkflowDispatch: command.startNonce },
+  };
+
+  it('holds through unrelated or malformed signals and acknowledges only the first matching request', async () => {
+    sdk.info.mockReturnValue(info);
+    sdk.condition.mockImplementationOnce((ready: () => boolean) => {
+      const receive = sdk.handlers.get('preparedWithdrawalV1')!;
+      expect(ready()).toBe(false);
+      for (const invalid of [
+        null,
+        { ...command, extra: true },
+        { ...command, workflowId: 'other' },
+        { ...command, runId: 'other' },
+        { ...command, reservation: '2-' + 'd'.repeat(64) },
+        { ...command, startNonce: 'd'.repeat(64) },
+      ])
+        receive(invalid);
+      receive(command, 'extra');
+      expect(ready()).toBe(false);
+      receive(command);
+      receive({ ...command, withdrawalSha256: 'e'.repeat(64) });
+      expect(ready()).toBe(true);
+    });
+    expect(await PreparedLocalTaskWorkflowV1(input)).toEqual({
+      status: 'held-run-ended',
+      withdrawal: command,
+    });
+    expect(sdk.prepareLocalTask).not.toHaveBeenCalled();
+    expect(sdk.executeChild).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [input, { ...info, firstExecutionRunId: 'other' }],
+    [input, { ...info, memo: undefined }],
+    [input, { ...info, originalExecutionRunId: 'other' }],
+    [{ ...input, instance: { receiptSha256: 'invalid' } }, info],
+    [{ ...input, schemaVersion: 2 }, info],
+    [{ schemaVersion: 1, reservation: command.reservation }, info],
+    [null, info],
+  ] as const)('holds on an unbound start %#', async (value, current) => {
+    sdk.info.mockReturnValue(current);
+    const waiting = new Error('still held');
+    sdk.condition.mockImplementationOnce((ready: () => boolean) => {
+      sdk.handlers.get('preparedWithdrawalV1')!(command);
+      expect(ready()).toBe(false);
+      throw waiting;
+    });
+    await expect(PreparedLocalTaskWorkflowV1(value)).rejects.toBe(waiting);
+  });
+});
 function fixture() {
   const f = localTaskFixture(),
     ref = f.proof,

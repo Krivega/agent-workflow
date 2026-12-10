@@ -16,5 +16,6 @@ export function withBudgetTls<T>(
     address: string,
     files: PrivateTlsFiles,
     reader: () => PrivateTlsFiles,
+    signal: () => PrivateTlsFiles,
   ) => Promise<T>,
 ): Promise<T>;

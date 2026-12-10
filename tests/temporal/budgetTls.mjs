@@ -72,7 +72,7 @@ function certificates(directory) {
     return files;
   }
   issue('server');
-  return { files: issue('client'), reader: () => issue('reader') };
+  return { files: issue('client'), reader: () => issue('reader'), signal: () => issue('signal') };
 }
 
 // Terminate mutually authenticated HTTP/2 only for this TestWorkflowEnvironment.
@@ -86,7 +86,7 @@ export async function withBudgetTls(target, save, run) {
   }
   let server;
   try {
-    const { files, reader } = certificates(directory);
+    const { files, reader, signal } = certificates(directory);
     const peers = [];
     server = createServer(
       {
@@ -126,7 +126,7 @@ export async function withBudgetTls(target, save, run) {
     const address = '127.0.0.1:' + server.address().port;
     const connection = Connection.lazy({ address, tls: temporalClientTls(files) });
     try {
-      const result = await run(connection, address, files, reader);
+      const result = await run(connection, address, files, reader, signal);
       assert(peers.length > 0);
       return result;
     } finally {

@@ -148,6 +148,206 @@ import { declareBackendFixture, pinBackendFixture } from '../backendPolicyFixtur
 import { preparedTaskCliFixture } from './preparedTaskCliFixture.js';
 import { tokenEvidence } from './taskTokenEvidenceFixture.js';
 import { runTemporalTaskChat } from '../../cli/temporalStart.js';
+import type { PreparedWithdrawal } from '../../src/contracts/preparedWithdrawal.js';
+
+function withdrawalEvents(withdrawal: PreparedWithdrawal) {
+  const { EventType: E } = proto.temporal.api.enums.v1;
+  const payloads = (value: unknown) => ({ payloads: [defaultPayloadConverter.toPayload(value)] });
+  return [
+    {
+      eventType: E.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+      workflowExecutionSignaledEventAttributes: {
+        signalName: 'preparedWithdrawalV1',
+        identity: 'preparedWithdrawalV1',
+        requestId: digest(JSON.stringify(withdrawal)),
+        input: payloads(withdrawal),
+      },
+    },
+    {
+      eventType: E.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
+      workflowTaskScheduledEventAttributes: {},
+    },
+    {
+      eventType: E.EVENT_TYPE_WORKFLOW_TASK_STARTED,
+      workflowTaskStartedEventAttributes: { scheduledEventId: 3 },
+    },
+    {
+      eventType: E.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
+      workflowTaskCompletedEventAttributes: { scheduledEventId: 3, startedEventId: 4 },
+    },
+    {
+      eventType: E.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+      workflowExecutionCompletedEventAttributes: {
+        workflowTaskCompletedEventId: 5,
+        result: payloads({ status: 'held-run-ended', withdrawal }),
+      },
+    },
+  ].map((event, index) =>
+    proto.temporal.api.history.v1.HistoryEvent.fromObject({
+      ...event,
+      eventId: index + 2,
+      eventTime: { seconds: 110, nanos: 0 },
+    }),
+  );
+}
+
+describe('prepared withdrawal proof', () => {
+  const command: PreparedWithdrawal = {
+    version: 1,
+    workflowId: 'aw/task/example/card',
+    runId: 'original',
+    reservation: '2-' + 'a'.repeat(64),
+    startNonce: 'b'.repeat(64),
+    withdrawalSha256: 'c'.repeat(64),
+  };
+  const { EventType: E } = proto.temporal.api.enums.v1;
+  const first = {
+    eventType: E.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+    workflowExecutionStartedEventAttributes: {},
+  };
+  function history(...events: object[]) {
+    return [first, ...events].map((event, i) =>
+      proto.temporal.api.history.v1.HistoryEvent.fromObject({ ...event, eventId: i + 1 }),
+    );
+  }
+  it('accepts only exact withdrawal commands', async () => {
+    const { isPreparedWithdrawal } = await import('../../src/contracts/preparedWithdrawal.js');
+    expect(isPreparedWithdrawal(command)).toBe(true);
+    for (const value of [
+      null,
+      false,
+      [],
+      {},
+      { ...command, extra: true },
+      { ...command, version: 2 },
+      { ...command, workflowId: '' },
+      { ...command, runId: '' },
+      { ...command, reservation: '2' },
+      { ...command, startNonce: 0 },
+      { ...command, withdrawalSha256: 'A'.repeat(64) },
+    ])
+      expect(isPreparedWithdrawal(value)).toBe(false);
+  });
+
+  it('separates receipt in history from completion by a later Workflow Task', async () => {
+    const { withdrawalDelivery } = await import('../../src/client/preparedWithdrawal.js');
+    const events = history(...withdrawalEvents(command));
+    expect(withdrawalDelivery(events.slice(0, 1), command)).toBe('absent');
+    for (let length = 2; length < events.length; length++)
+      expect(withdrawalDelivery(events.slice(0, length), command)).toBe('received');
+    expect(withdrawalDelivery(events, command)).toBe('held-run-ended');
+    expect(withdrawalDelivery(events, { ...command, runId: 'foreign' })).toBe('unknown');
+  });
+
+  it('rejects duplicate, foreign and ambiguous signals and unexpected work', async () => {
+    const { withdrawalDelivery } = await import('../../src/client/preparedWithdrawal.js');
+    const [signal, ...rest] = withdrawalEvents(command);
+    const original = signal!.workflowExecutionSignaledEventAttributes!;
+    const altered = (fields: object) => ({
+      eventType: E.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+      workflowExecutionSignaledEventAttributes: { ...original, ...fields },
+    });
+    for (const fields of [
+      { signalName: 'foreign' },
+      { identity: 'other' },
+      { requestId: '' },
+      { requestId: 'foreign' },
+      { externalWorkflowExecution: { workflowId: 'parent' } },
+      { skipGenerateWorkflowTask: true },
+      { header: { fields: { extra: {} } } },
+      { input: null },
+      { input: { payloads: [] } },
+      {
+        input: {
+          payloads: [defaultPayloadConverter.toPayload({ ...command, startNonce: 'wrong' })],
+        },
+      },
+    ])
+      expect(withdrawalDelivery(history(altered(fields), ...rest), command)).toBe('unknown');
+    const activity = {
+      eventType: E.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
+      activityTaskScheduledEventAttributes: {},
+    };
+    const events = history(signal!, ...rest);
+    for (const candidate of [
+      [],
+      events.slice(1),
+      events.slice(0, 1).concat(events.slice(2)),
+      history(first),
+      history(signal!, signal!),
+      history(activity, signal!),
+      history({ ...signal!, activityTaskScheduledEventAttributes: {} }),
+      history(signal!, { eventType: E.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW }),
+    ])
+      expect(withdrawalDelivery(candidate, command)).toBe('unknown');
+  });
+
+  it('requires the exact completion from a task that could consume the signal', async () => {
+    const { withdrawalDelivery } = await import('../../src/client/preparedWithdrawal.js');
+    const tail = withdrawalEvents(command);
+    const signal = tail[0]!,
+      scheduled = tail[1]!,
+      started = tail[2]!,
+      completed = tail[3]!,
+      end = tail[4]!;
+    const ending = (fields: object) => ({
+      eventType: E.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+      workflowExecutionCompletedEventAttributes: {
+        ...end.workflowExecutionCompletedEventAttributes!,
+        ...fields,
+      },
+    });
+    for (const fields of [
+      { workflowTaskCompletedEventId: 2 },
+      { newExecutionRunId: 'successor' },
+      { result: null },
+      { result: { payloads: [defaultPayloadConverter.toPayload(command)] } },
+    ]) {
+      expect(withdrawalDelivery(history(...tail.slice(0, -1), ending(fields)), command)).toBe(
+        'unknown',
+      );
+    }
+    const taskStarted = (scheduledEventId: number) => ({
+      eventType: E.EVENT_TYPE_WORKFLOW_TASK_STARTED,
+      workflowTaskStartedEventAttributes: { scheduledEventId },
+    });
+    const taskCompleted = (scheduledEventId: number, startedEventId: number) => ({
+      eventType: E.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
+      workflowTaskCompletedEventAttributes: { scheduledEventId, startedEventId },
+    });
+    for (const invalid of [
+      [...tail, scheduled],
+      [scheduled, scheduled],
+      [started],
+      [completed],
+      [scheduled, started],
+      [signal, scheduled, started, started],
+      [signal, scheduled, taskCompleted(3, 0)],
+      [signal, scheduled, started, taskCompleted(2, 4)],
+      [signal, scheduled, started, taskCompleted(3, 2)],
+      [scheduled, taskStarted(2), signal, taskCompleted(2, 3), end],
+      [scheduled, taskStarted(2), taskCompleted(2, 3), signal, end],
+    ])
+      expect(withdrawalDelivery(history(...invalid), command)).toBe('unknown');
+    // The sticky queue can time out while the original Worker is offline.
+    const resumed = history(
+      scheduled,
+      taskStarted(2),
+      taskCompleted(2, 3),
+      signal,
+      scheduled,
+      {
+        eventType: E.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT,
+        workflowTaskTimedOutEventAttributes: { scheduledEventId: 6 },
+      },
+      scheduled,
+      taskStarted(8),
+      taskCompleted(8, 9),
+      ending({ workflowTaskCompletedEventId: 10 }),
+    );
+    expect(withdrawalDelivery(resumed, command)).toBe('held-run-ended');
+  });
+});
 
 vi.mock(
   '@krivega/agent-workflow/task-execution',
@@ -5963,6 +6163,334 @@ describe('host preparation', () => {
     expect(start).toHaveBeenCalledOnce();
   });
 
+  function withdrawalCertificate(files: PrivateTlsFiles, reuse?: string) {
+    const key = reuse
+      ? ['-key', reuse]
+      : [
+          '-newkey',
+          'ec',
+          '-pkeyopt',
+          'ec_paramgen_curve:prime256v1',
+          '-nodes',
+          '-keyout',
+          files.key,
+        ];
+    execFileSync(
+      'openssl',
+      ['req', '-new', '-x509', ...key, '-subj', '/CN=withdrawal', '-days', '1', '-out', files.cert],
+      { stdio: 'pipe' },
+    );
+    if (reuse) writeFileSync(files.key, readFileSync(reuse, 'utf8').replaceAll('\n', '\r\n'));
+    chmodSync(files.key, 0o600);
+  }
+
+  async function withdrawalFixture(template = false) {
+    const { deliverPreparedWithdrawal } = await import('../../src/worker/preparedWithdrawal.js');
+    const t = await verifiedTrialFixture(template);
+    const mock = trialClient(t);
+    const sender = t.reopen(mock.client);
+    await sender.send(t.nonce, t.deadline());
+    const receipt = (await sender.record(t.nonce)).receipt!;
+    const key = [t.f.workspace, t.a.projectId, t.a.taskId, receipt] as const;
+    const tls = {
+      ca: t.state.temporalTls.ca,
+      cert: join(t.f.root, 'signal.pem'),
+      key: join(t.f.root, 'signal.key'),
+    };
+    const reader = t.state.entries[0]!.registration.temporalReadTls!;
+    withdrawalCertificate(tls);
+    withdrawalCertificate(reader);
+    const revoke = () => t.open().accept(t.f.agree(t.revoke, 'withdraw'));
+    const send = (files = tls) => deliverPreparedWithdrawal(...key, files);
+    type Event = proto.temporal.api.history.v1.IHistoryEvent;
+    type Signal = proto.temporal.api.workflowservice.v1.ISignalWorkflowExecutionRequest;
+    const { HistoryEvent } = proto.temporal.api.history.v1;
+    const events: Event[] = (await mock.history()).events.map((event) =>
+      HistoryEvent.fromObject(event),
+    );
+    const handle = mock.getHandle();
+    const raw = handle.describe().raw;
+    const history = vi.fn(async () => ({ events: [...events] }));
+    transport.trial.mockImplementation(() => ({
+      workflow: {
+        ...mock.client.workflow,
+        getHandle: () => ({
+          fetchHistory: history,
+          describe: () => ({
+            raw: {
+              workflowExecutionInfo: { ...raw.workflowExecutionInfo, historyLength: events.length },
+            },
+          }),
+        }),
+      },
+    }));
+    const signal = vi.fn(async (request: Signal) => {
+      events.push(
+        HistoryEvent.fromObject({
+          eventId: events.length + 1,
+          eventTime: { seconds: 101, nanos: 0 },
+          eventType: proto.temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+          workflowExecutionSignaledEventAttributes: {
+            identity: request.identity,
+            signalName: request.signalName,
+            requestId: request.requestId,
+            input: request.input,
+          },
+        }),
+      );
+    });
+    transport.lazy.mockClear().mockImplementation((options: unknown) => ({
+      options,
+      close: transport.close,
+      workflowService: { signalWorkflowExecution: signal },
+      withDeadline: async (_deadline: number, run: () => Promise<unknown>) => run(),
+    }));
+    return { t, mock, key, revoke, send, reader, tls, events, history, signal };
+  }
+
+  it('rejects withdrawal delivery with a reissued reader key or a mismatched pair before recording intent', async () => {
+    const { t, tls, reader, revoke, send, signal } = await withdrawalFixture();
+    revoke();
+    const other = { ca: tls.ca, cert: tls.cert + '.other', key: tls.key + '.other' };
+    withdrawalCertificate(other);
+    const original = readFileSync(reader.key);
+    writeFileSync(reader.key, readFileSync(other.key));
+    expect(await send()).toBe('unknown');
+    writeFileSync(reader.key, original);
+    expect(await send({ ...tls, cert: other.cert })).toBe('unknown');
+    withdrawalCertificate(tls, reader.key);
+    expect(readFileSync(tls.cert)).not.toEqual(readFileSync(reader.cert));
+    expect(readFileSync(tls.key)).not.toEqual(original);
+    expect(await send()).toBe('unknown');
+    expect(signal).not.toHaveBeenCalled();
+    expect(t.read().state.withdrawalIntent).toBeUndefined();
+  });
+
+  it.each([false, true])(
+    'allows withdrawal delivery after loss of the consent copy before capture (template %s)',
+    async (template) => {
+      const { t, revoke, send, signal, key } = await withdrawalFixture(template);
+      revoke();
+      const consent = join(historyDirectory(t.base.directory) + '.report', 'consent');
+      renameSync(consent, join(t.f.root, 'lost-consent'));
+      expect(await send()).toBe('received');
+      expect(await send()).toBe('received');
+      expect(signal).toHaveBeenCalledOnce();
+      await expect(capturePreparedRun(...key)).rejects.toThrow();
+    },
+  );
+
+  it.each([false, true])(
+    'allows withdrawal delivery after loss of the saved start event while refusing a changed live event (template %s)',
+    async (template) => {
+      const { t, revoke, send, signal, key, events } = await withdrawalFixture(template);
+      await capturePreparedRun(...key);
+      revoke();
+      const start = join(
+        historyDirectory(t.base.directory) + '.events',
+        t.read().state.events!.start.sha256,
+      );
+      renameSync(start, join(t.f.root, 'lost-start'));
+      const first = events[0]!;
+      events[0] = { ...first, taskId: first.eventId! };
+      expect(await send()).toBe('unknown');
+      expect(signal).not.toHaveBeenCalled();
+      events[0] = first;
+      expect(await send()).toBe('received');
+      expect(await send()).toBe('received');
+      expect(signal).toHaveBeenCalledOnce();
+      expect(readPreparedRetention(...key, 0).status).toBe('unknown');
+    },
+  );
+
+  it('delivers an accepted withdrawal once to the recorded Run and reconciles a lost reply', async () => {
+    const { t, mock, revoke, send, tls, reader, signal } = await withdrawalFixture();
+    expect(await send()).toBe('unknown');
+    expect(transport.lazy).not.toHaveBeenCalled();
+    revoke();
+    expect(await send(reader)).toBe('unknown');
+    expect(await send({ ...tls, key: reader.key })).toBe('unknown');
+    expect(await send({ ...tls, ca: tls.cert })).toBe('unknown');
+    expect(signal).not.toHaveBeenCalled();
+    const receive = signal.getMockImplementation()!;
+    signal.mockImplementationOnce(async (request) => {
+      expect(t.read().state.withdrawalIntent).toBeDefined();
+      await receive(request);
+      throw Error('reply lost');
+    });
+    expect(await send()).toBe('received');
+    const { state, names, decision } = t.read();
+    const command = {
+      version: 1,
+      workflowId: t.base.scope.target.workflowId,
+      runId: mock.runId,
+      reservation: names[names.indexOf(decision!) - 1],
+      startNonce: t.nonce,
+      withdrawalSha256: digest(JSON.stringify(state.receipt)),
+    };
+    expect(state.withdrawalIntent).toEqual(command);
+    expect(signal).toHaveBeenCalledWith({
+      namespace: 'default',
+      workflowExecution: { workflowId: command.workflowId, runId: mock.runId },
+      identity: 'preparedWithdrawalV1',
+      signalName: 'preparedWithdrawalV1',
+      requestId: digest(JSON.stringify(command)),
+      input: { payloads: [defaultPayloadConverter.toPayload(command)] },
+    });
+    unlinkSync(tls.key);
+    expect(await send()).toBe('received');
+    expect(signal).toHaveBeenCalledOnce();
+    expect(mock.start).toHaveBeenCalledOnce();
+  });
+
+  it('keeps an uncertain withdrawal on hold across concurrent checks and a missing signal', async () => {
+    const { t, revoke, send, signal } = await withdrawalFixture();
+    revoke();
+    signal.mockImplementation(async () => {});
+    expect(await Promise.all([send(), send()])).toEqual(['unknown', 'unknown']);
+    expect(await send()).toBe('unknown');
+    expect(signal).toHaveBeenCalledOnce();
+    expect(t.read().state.withdrawalIntent).toBeDefined();
+  });
+
+  it('rechecks withdrawal registration around both network observations', async () => {
+    const { t, revoke, send, signal, history } = await withdrawalFixture();
+    revoke();
+    const path = t.a.registration.path;
+    const read = history.getMockImplementation()!;
+    history.mockImplementationOnce(async () => {
+      renameSync(path, path + '.old');
+      return read();
+    });
+    expect(await send()).toBe('unknown');
+    expect(signal).not.toHaveBeenCalled();
+    renameSync(path + '.old', path);
+    const receive = signal.getMockImplementation()!;
+    signal.mockImplementationOnce(async (request) => {
+      await receive(request);
+      renameSync(path, path + '.old');
+    });
+    expect(await send()).toBe('unknown');
+    renameSync(path + '.old', path);
+    expect(await send()).toBe('received');
+    expect(signal).toHaveBeenCalledOnce();
+  });
+
+  it('rechecks the withdrawal delivery key after opening its channel', async () => {
+    const { t, revoke, send, signal, tls } = await withdrawalFixture();
+    revoke();
+    const open: (options: unknown) => unknown = transport.lazy.getMockImplementation()!;
+    transport.lazy.mockImplementationOnce(open).mockImplementationOnce((options) => {
+      renameSync(tls.key, tls.key + '.old');
+      return open(options);
+    });
+    expect(await send()).toBe('unknown');
+    expect(signal).not.toHaveBeenCalled();
+    expect(t.read().state.withdrawalIntent).toBeUndefined();
+  });
+
+  it('refuses withdrawal delivery after a torn intent and keeps both independent pins', async () => {
+    const { t, revoke, send, signal } = await withdrawalFixture();
+    revoke();
+    const dir = historyDirectory(t.base.directory);
+    const previous = readFileSync(dir + '.head');
+    const rename = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (to === dir + '.head') throw Error('interrupted advance');
+      realFs.renameSync(from, to);
+    });
+    expect(await send()).toBe('unknown');
+    rename.mockRestore();
+    const next = readFileSync(dir + '.head.next', 'utf8');
+    expect(readFileSync(dir + '.head')).toEqual(previous);
+    expect(await send()).toBe('unknown');
+    // Simulate rollback of the sender alone. Surviving independent pins
+    // prevent reading the older decision as a new right to signal.
+    renameSync(dir + '.head.next', dir + '.lost');
+    renameSync(join(dir, next), dir + '.lost-snapshot');
+    expect(await send()).toBe('unknown');
+    expect(signal).not.toHaveBeenCalled();
+  });
+
+  it('rejects withdrawal delivery on a foreign signal or a rewritten intent', async () => {
+    const { t, revoke, send, signal, events } = await withdrawalFixture();
+    revoke();
+    events.push(
+      proto.temporal.api.history.v1.HistoryEvent.fromObject({
+        eventId: 2,
+        eventType: proto.temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+        workflowExecutionSignaledEventAttributes: { signalName: 'other' },
+      }),
+    );
+    expect(await send()).toBe('unknown');
+    expect(signal).not.toHaveBeenCalled();
+    events.pop();
+    expect(await send()).toBe('received');
+    const { hostJournal } = await import('../../src/worker/hostStartAdmission.js');
+    const { names, state } = t.read();
+    delete state.withdrawalIntent;
+    hostJournal(historyDirectory(t.base.directory)).append(names, state, () => {}, false);
+    expect(t.read().consistent).toBe(false);
+    expect(await send()).toBe('unknown');
+    expect(signal).toHaveBeenCalledOnce();
+  });
+
+  it('rejects malformed withdrawal delivery histories without erasing the original hold', async () => {
+    const { t, revoke, send, key } = await withdrawalFixture();
+    const { hostJournal } = await import('../../src/worker/hostStartAdmission.js');
+    const dir = historyDirectory(t.base.directory);
+    // Each copy models a different corrupted tail. No primary file is removed.
+    function inspect(change: (s: ReturnType<typeof t.read>['state']) => void) {
+      const copy = mkdtempSync(join(t.f.root, 'damaged-'));
+      cpSync(dir, copy, { recursive: true });
+      for (const suffix of ['.head', '.stop'])
+        if (existsSync(dir + suffix)) cpSync(dir + suffix, copy + suffix);
+      const journal = hostJournal(copy);
+      const { state, names } = journal.read();
+      change(state);
+      journal.append(names, state, () => {}, false);
+      return journal.read();
+    }
+    const invalid = {} as PreparedWithdrawal;
+    expect(
+      inspect((s) => {
+        s.withdrawalIntent = invalid;
+      }).consistent,
+    ).toBe(false);
+    revoke();
+    expect(
+      inspect((s) => {
+        s.withdrawalIntent = invalid;
+      }).consistent,
+    ).toBe(false);
+    const ref = { bytes: 1, sha256: digest('x') };
+    const closed = {
+      version: 2 as const,
+      receipt: key[3],
+      terms: { daysAfterClosure: 30, terms: 'test' },
+      start: ref,
+      end: ref,
+      closure: { status: 2, historyLength: '6', closeTime: { seconds: '110', nanos: 0 } },
+      heldHistory: [ref],
+    };
+    expect(
+      inspect((s) => {
+        s.events = closed;
+      }).eventsConsistent,
+    ).toBe(false);
+    expect(await send()).toBe('received');
+    for (const events of [
+      { ...closed, version: 1 as const },
+      { ...closed, end: null, closure: null },
+      { ...closed, heldHistory: null as unknown as ArtifactRef[] },
+    ]) {
+      const result = inspect((s) => {
+        s.events = events;
+      });
+      expect(result.eventsConsistent).toBe(false);
+      expect(result.state.receipt).not.toBeNull();
+    }
+  });
+
   it.each([false, true])(
     'reads and captures a revoked verified Run with the reader certificate (template %s)',
     async (template) => {
@@ -5981,6 +6509,7 @@ describe('host preparation', () => {
         runId: mock.runId,
         receipt,
         revoked: true,
+        revocation: { delivery: 'unknown' },
         executionStatus: 'RUNNING',
       };
       const read = () => readPreparedLocalTask(workspace, t.config, workflowId, 'result', receipt);
@@ -7869,6 +8398,8 @@ describe('host preparation', () => {
     const sessions = new Set<http2.ServerHttp2Session>();
     const starts: string[] = [];
     const discarded: string[] = [];
+    const signals: string[] = [];
+    const discardedSignals: string[] = [];
     server.on('session', (session) => {
       sessions.add(session);
       session.once('close', () => sessions.delete(session));
@@ -7876,8 +8407,11 @@ describe('host preparation', () => {
     server.on('stream', (incoming, headers) => {
       const stream = incoming as http2.ServerHttp2Stream;
       const path = String(headers[':path']);
-      const lose = path.endsWith('/StartWorkflowExecution');
-      if (lose) starts.push(path);
+      const start = path.endsWith('/StartWorkflowExecution');
+      const signal = path.endsWith('/SignalWorkflowExecution');
+      const lose = start || signal;
+      if (start) starts.push(path);
+      if (signal) signals.push(path);
       const destination = upstream.request({ ...headers, ':authority': address });
       let trailers: http2.IncomingHttpHeaders = {};
       destination.on('response', (response) => stream.respond(response, { waitForTrailers: true }));
@@ -7886,7 +8420,7 @@ describe('host preparation', () => {
       });
       stream.on('wantTrailers', () => {
         if (lose) {
-          discarded.push(String(trailers['grpc-status']));
+          (start ? discarded : discardedSignals).push(String(trailers['grpc-status']));
           stream.sendTrailers({ 'grpc-status': '14', 'grpc-message': 'lost SDK response' });
         } else stream.sendTrailers(trailers);
       });
@@ -7901,6 +8435,8 @@ describe('host preparation', () => {
       address: '127.0.0.1:' + (server.address() as { port: number }).port,
       starts,
       discarded,
+      signals,
+      discardedSignals,
       async close() {
         upstream.destroy();
         for (const session of sessions) session.destroy();
@@ -8032,6 +8568,108 @@ describe('host preparation', () => {
   }
 
   // Explicit service profile. Ordinary unit runs must never start a server.
+  it('retains the complete held Run proof across loss of read keys and rejects a missing signal', async () => {
+    const { recordedRun } = await import('../../src/client/preparedRunEvidence.js');
+    const { preparedWithdrawal } = await import('../../src/client/preparedTaskJournal.js');
+    const { hostJournal } = await import('../../src/worker/hostStartAdmission.js');
+    const t = await verifiedTrialFixture();
+    const mock = trialClient(t);
+    const sender = t.reopen(mock.client);
+    await sender.send(t.nonce, t.deadline());
+    const receipt = (await sender.record(t.nonce)).receipt!;
+    const key = [t.f.workspace, t.a.projectId, t.a.taskId, receipt] as const;
+    await capturePreparedRun(...key);
+    t.open().accept(t.f.agree(t.revoke, 'withdraw'));
+    const run = recordedRun(...key);
+    const intent = preparedWithdrawal(run.entry.state);
+    hostJournal(run.directory).append(
+      run.entry.names,
+      { ...run.entry.state, withdrawalIntent: intent },
+      (name) => pinPreparedTask(run.home, run.owner, name, false),
+      false,
+    );
+    const events = [(await mock.history()).events[0]!, ...withdrawalEvents(intent)];
+    const description = mock.getHandle().describe();
+    const info = description.raw.workflowExecutionInfo;
+    const read = () =>
+      readPreparedLocalTask(t.f.workspace, t.config, mock.first.workflowId, 'status', receipt);
+    const reordered = [events[0]!, { ...events[2]!, eventId: 2 }, { ...events[1]!, eventId: 3 }];
+    const snapshots = [events.slice(0, 3), reordered, events.slice(0, 2), events.slice(0, 4)];
+    let history = snapshots[0]!;
+    Object.assign(mock.client.workflow, {
+      getHandle: (_id: string, runId?: string) => {
+        if (runId) history = snapshots.shift()!;
+        return {
+          fetchHistory: async () => ({ events: history }),
+          describe: async () => ({
+            ...description,
+            raw: { workflowExecutionInfo: { ...info, historyLength: history.length } },
+          }),
+        };
+      },
+    });
+    // Both histories contain the signal, but disagree about its position.
+    expect(await read()).toMatchObject({ status: 'unknown' });
+    // A later Workflow Task may extend the same signal prefix.
+    expect(await read()).toMatchObject({
+      revocation: {
+        delivery: 'received',
+        message: expect.stringContaining('Temporal записал запрет') as unknown,
+      },
+    });
+    Object.assign(mock.client.workflow, {
+      getHandle: () => ({
+        fetchHistory: async () => ({ events }),
+        describe: async () => ({
+          ...description,
+          status: { name: 'COMPLETED' },
+          raw: {
+            workflowExecutionInfo: {
+              ...info,
+              status: 2,
+              closeTime: events.at(-1)!.eventTime,
+              historyLength: events.length,
+            },
+          },
+        }),
+      }),
+    });
+    const ended = { status: 'ended', delivery: 'held-run-ended', retain: true };
+    await capturePreparedRun(...key);
+    expect(readPreparedRetention(...key, 0)).toMatchObject(ended);
+    const pinned = recordedRun(...key);
+    const signal = pinned.entry.state.events!.heldHistory![0]!;
+    await capturePreparedRun(...key);
+    expect(recordedRun(...key).entry.names).toEqual(pinned.entry.names);
+    expect(await read()).toMatchObject({
+      revocation: {
+        delivery: 'held-run-ended',
+        message: expect.stringContaining('исходный Run принял запрет и завершился') as unknown,
+      },
+    });
+    // The same start, signal and completion cannot replace a different
+    // intervening Workflow Task in the independently pinned history.
+    const task = events[2]!;
+    const originalTime = task.eventTime!;
+    task.eventTime = events[0]!.eventTime!;
+    expect(await read()).toMatchObject({ status: 'unknown' });
+    await expect(capturePreparedRun(...key)).rejects.toThrow();
+    task.eventTime = originalTime;
+    const file = join(run.root, signal.sha256);
+    renameSync(file, file + '.lost');
+    expect(await read()).toMatchObject({
+      revocation: { delivery: 'held-run-ended' },
+      report: {
+        issues: expect.arrayContaining(['Сохранённые события неполны или повреждены.']) as unknown,
+      },
+    });
+    expect(readPreparedRetention(...key, 0)).toMatchObject({ status: 'unknown', retain: true });
+    await expect(capturePreparedRun(...key)).rejects.toThrow();
+    renameSync(file + '.lost', file);
+    unlinkSync(run.readRoute.route.registration.temporalReadTls!.key);
+    expect(readPreparedRetention(...key, 0)).toMatchObject(ended);
+  });
+
   if (process.env.AW_PREPARED_TRIAL_SDK === '1') {
     it.each([false, true])(
       'reconciles a lost verified TLS dispatch through the registered read channel (template %s)',
@@ -8039,6 +8677,8 @@ describe('host preparation', () => {
         const sdk = await actualSdk;
         const { Worker } = await import('@temporalio/worker');
         const { stopWorker } = await import('../../src/worker/readerHost.js');
+        const { deliverPreparedWithdrawal } =
+          await import('../../src/worker/preparedWithdrawal.js');
         const { withBudgetTls } = await import('./budgetTls.mjs');
         const { initializeDispatchInstanceStore, dispatchInstanceStore } =
           await import('../../src/worker/dispatchInstanceStore.js');
@@ -8056,7 +8696,7 @@ describe('host preparation', () => {
             (_name, report) => {
               peers.push(...report.peers);
             },
-            async (connection, address, files, reader) => {
+            async (connection, address, files, reader, signal) => {
               const taskQueue = trialQueue();
               const route = { address, namespace: 'default', taskQueue };
               const test = await verifiedInputs(template, route, undefined, reader(), files);
@@ -8076,14 +8716,35 @@ describe('host preparation', () => {
               const store = reopenStore();
               store.select(genesis);
               const identity = polling.pollerIdentity(test.configuration, test.owner);
+              const workflowsPath = fileURLToPath(
+                new URL('./preparedDispatchWorkflow.mjs', import.meta.url),
+              );
+              let releaseControl!: () => void;
+              let controlBusy = false;
+              const gate = new Promise<void>((resolve) => {
+                releaseControl = resolve;
+              });
               const options = {
                 connection: env.nativeConnection,
                 namespace: route.namespace,
                 identity,
-                activities: { unused: async () => null },
+                activities: {
+                  async occupyControl() {
+                    controlBusy = true;
+                    await gate;
+                    controlBusy = false;
+                  },
+                },
               };
               const workers: Awaited<ReturnType<typeof Worker.create>>[] = [];
               const runs: Promise<void>[] = [];
+              async function launch(queues: Parameters<typeof Worker.create>[0]) {
+                const worker = await Worker.create(queues);
+                workers.push(worker);
+                const run = worker.run();
+                runs.push(run);
+                void run.catch(() => undefined);
+              }
               const channel = sdk.Connection.lazy({
                 address,
                 tls: dispatchClient.temporalClientTls(files),
@@ -8091,21 +8752,13 @@ describe('host preparation', () => {
                 channelArgs: { 'grpc.enable_retries': 0 },
               });
               try {
-                for (const queues of [
-                  {
-                    taskQueue,
-                    workflowsPath: fileURLToPath(
-                      new URL('./preparedDispatchWorkflow.mjs', import.meta.url),
-                    ),
-                  },
-                  { taskQueue: taskQueue + '.control' },
-                ]) {
-                  const worker = await Worker.create({ ...options, ...queues });
-                  workers.push(worker);
-                  const run = worker.run();
-                  runs.push(run);
-                  void run.catch(() => undefined);
-                }
+                await launch({ ...options, taskQueue, workflowsPath, maxCachedWorkflows: 0 });
+                await launch({
+                  ...options,
+                  taskQueue: taskQueue + '.control',
+                  maxConcurrentActivityTaskExecutions: 1,
+                  maxConcurrentActivityTaskPolls: 1,
+                });
                 await vi.waitFor(
                   async () => {
                     await connection.withDeadline(Date.now() + 3000, () =>
@@ -8210,15 +8863,70 @@ describe('host preparation', () => {
                     executionStatus: 'RUNNING',
                   });
                 }
-                await env.client.workflow
-                  .getHandle(workflowId, runId)
-                  .terminate('isolated verified read');
+                const handle = env.client.workflow.getHandle(workflowId, runId, {
+                  followRuns: false,
+                });
+                const control = await env.client.workflow.start('OccupyPreparedControl', {
+                  workflowId: 'control-' + randomUUID(),
+                  taskQueue,
+                  workflowExecutionTimeout: '2 minutes',
+                });
+                await vi.waitFor(() => expect(controlBusy).toBe(true), { timeout: 15000 });
+                await stopWorker(workers[0]!, runs[0]!);
+                await runs[0];
+                expect(workers[0]!.getState()).toBe('STOPPED');
+                const signalTls = signal();
+                const deliver = () => deliverPreparedWithdrawal(...readKey, signalTls);
+                const beforeRestart = await deliver();
+                expect(wire.discardedSignals).toEqual(['0']);
+                expect(beforeRestart).toBe('received');
+                expect(await deliver()).toBe('received');
+                expect(
+                  await readPreparedLocalTask(
+                    t.f.workspace,
+                    t.config,
+                    workflowId,
+                    'status',
+                    receipt,
+                  ),
+                ).toMatchObject({
+                  executionStatus: 'RUNNING',
+                  revocation: { delivery: 'received' },
+                });
+                await launch({
+                  ...options,
+                  identity: 'held-' + randomUUID(),
+                  taskQueue,
+                  workflowsPath,
+                });
+                await vi.waitFor(
+                  async () => {
+                    expect((await handle.describe()).status.name).toBe('COMPLETED');
+                  },
+                  { timeout: 15000, interval: 200 },
+                );
+                const busyUntilEnd = controlBusy;
+                expect(busyUntilEnd).toBe(true);
+                const delivery = await deliver();
+                expect(delivery).toBe('held-run-ended');
+                releaseControl();
+                await control.result();
+                const history = await handle.fetchHistory();
+                const workScheduled = history.events!.filter(
+                  (event) =>
+                    event.activityTaskScheduledEventAttributes ||
+                    event.startChildWorkflowExecutionInitiatedEventAttributes,
+                ).length;
+                expect(workScheduled).toBe(0);
+                await Worker.runReplayHistory({ workflowsPath }, history, workflowId);
                 await capturePreparedRun(...readKey);
-                expect(readPreparedRetention(...readKey, Date.now())).toMatchObject({
+                const retained = readPreparedRetention(...readKey, Date.now());
+                expect(retained).toMatchObject({
                   status: 'ended',
                   runId,
                   receipt,
                   retain: true,
+                  delivery: 'held-run-ended',
                 });
                 expect(
                   await readPreparedLocalTask(
@@ -8233,7 +8941,8 @@ describe('host preparation', () => {
                   runId,
                   receipt,
                   revoked: true,
-                  executionStatus: 'TERMINATED',
+                  executionStatus: 'COMPLETED',
+                  revocation: { delivery: 'held-run-ended' },
                 });
 
                 const cli = await promisify(execFile)(
@@ -8264,12 +8973,25 @@ describe('host preparation', () => {
                   runId,
                   receipt,
                   revoked: true,
-                  executionStatus: 'TERMINATED',
+                  executionStatus: 'COMPLETED',
+                  revocation: { delivery: 'held-run-ended' },
                 });
+                expect(await deliver()).toBe('held-run-ended');
+                expect(wire.signals).toHaveLength(1);
+                expect(wire.starts).toHaveLength(1);
                 console.info(
                   JSON.stringify({
                     verifiedDispatch: {
                       template,
+                      beforeRestart,
+                      delivery,
+                      retainedDelivery: 'delivery' in retained ? retained.delivery : null,
+                      signals: wire.signals.length,
+                      discardedSignals: wire.discardedSignals,
+                      replayed: true,
+                      controlBusy: busyUntilEnd,
+                      historyEvents: history.events!.map((event) => event.eventType),
+                      workScheduled,
                       recoveryRole: recorded.recovery!.role,
                       startRestored: rights().some((right) => right.start),
                       cliExit: cli.code,
@@ -8285,6 +9007,7 @@ describe('host preparation', () => {
                   }),
                 );
               } finally {
+                releaseControl();
                 const stops = await Promise.allSettled(
                   runs.map((run, index) => stopWorker(workers[index]!, run)),
                 );
@@ -8298,7 +9021,7 @@ describe('host preparation', () => {
             },
           );
           expect(peers.every((peer) => peer.authorized && peer.protocol === 'h2')).toBe(true);
-          expect(new Set(peers.map((peer) => peer.client)).size).toBe(2);
+          expect(new Set(peers.map((peer) => peer.client)).size).toBe(3);
           console.info(JSON.stringify({ verifiedTlsPeers: peers.length }));
         } finally {
           try {
