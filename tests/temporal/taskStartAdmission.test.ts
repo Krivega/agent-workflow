@@ -11189,6 +11189,52 @@ describe('host preparation', () => {
   }
 
   describe('first verified admission', () => {
+    it('blocks registration on a dangling quiescence marker', async () => {
+      const t = await setup(false);
+      const gate = t.open();
+      symlinkSync('missing', join(t.base.directory, 'quiesced'));
+      expect(() => gate.registerPreparation()).toThrow('task-dispatch-quiesced');
+    });
+
+    it.each(['before', 'budget'])('blocks a dangling quiescence marker (%s)', async (when) => {
+      const t = await firstAdmissionFixture();
+      const begin = vi.fn();
+      const stop = () => symlinkSync('missing', join(t.base.directory, 'quiesced'));
+      if (when === 'before') stop();
+      else {
+        const observe = t.budget.binding.observe;
+        t.budget.binding.observe = (record) => {
+          observe(record);
+          stop();
+        };
+      }
+      await expect(
+        t.openFirst().admitFirstVerified(t.receipt, t.deadline(), begin),
+      ).rejects.toThrow('task-dispatch-quiesced');
+      if (when === 'before') expect(t.authorizeFirst).not.toHaveBeenCalled();
+      expect(begin).not.toHaveBeenCalled();
+      expect(t.read().state.firstAdmission).toBeUndefined();
+    });
+
+    it('honors a quiescence marker appearing during publication and keeps the decision spent', async () => {
+      const t = await firstAdmissionFixture();
+      const begin = vi.fn();
+      const admit = () => t.openFirst().admitFirstVerified(t.receipt, t.deadline(), begin);
+      const marker = join(t.base.directory, 'quiesced');
+      const directory = historyDirectory(t.base.directory);
+      const publish = artifactFiles.publishFile;
+      vi.spyOn(artifactFiles, 'publishFile').mockImplementation((path, ...args) => {
+        const result = publish(path, ...args);
+        if (dirname(path) === directory) symlinkSync('missing', marker);
+        return result;
+      });
+      await expect(admit()).rejects.toThrow('task-dispatch-quiesced');
+      expect(t.read().state.firstAdmission?.runId).toBe(t.runId);
+      unlinkSync(marker);
+      await expect(admit()).rejects.toThrow('task-dispatch-events-unknown');
+      expect(begin).not.toHaveBeenCalled();
+    });
+
     it.each([false, true])(
       'admits once on the pinned Run after reopening (%s)',
       async (template) => {
