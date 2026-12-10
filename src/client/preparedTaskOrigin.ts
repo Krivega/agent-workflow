@@ -19,6 +19,7 @@ import {
   fixedAssignment,
   preparedOwner,
   readPreparedHistory,
+  reportedDelivery,
   reservedDispatch,
   trialQueue,
   timedReceipt,
@@ -169,9 +170,8 @@ function recordedOrigin(
 
 type Recorded = NonNullable<ReturnType<typeof recordedOrigin>>;
 
-type Intent = ReturnType<typeof checkedWithdrawalIntent>;
-
-async function readLive(client: Client, origin: Recorded['origin'], intent: Intent) {
+async function readLive(client: Client, { origin, entry }: Recorded) {
+  const intent = checkedWithdrawalIntent(entry.state);
   async function once() {
     const { description, events } = await verifyPreparedRoot(
       client,
@@ -179,7 +179,14 @@ async function readLive(client: Client, origin: Recorded['origin'], intent: Inte
       origin.runId,
       false,
     );
-    const pair = await verifyLiveEvents(client, origin, events, description.raw, intent);
+    const pair = await verifyLiveEvents(
+      client,
+      origin,
+      events,
+      description.raw,
+      intent,
+      entry.state.firstAdmission,
+    );
     requireContract(pair.status === description.status.name, unknown);
     return pair;
   }
@@ -193,7 +200,7 @@ async function observe<T>(
   route: Route,
   workflowId: string,
   receipt: string | undefined,
-  inspect: (client: Client, origin: Recorded['origin'], intent: Intent) => Promise<T>,
+  inspect: (client: Client, recorded: Recorded) => Promise<T>,
 ) {
   const before = recordedOrigin(workspace, route, workflowId, receipt);
   if (before === null) return null;
@@ -201,12 +208,13 @@ async function observe<T>(
   const intent = checkedWithdrawalIntent(before.entry.state);
   const options = preparedReadOptions(before.readRoute);
   const observation = await withPreparedReader(assignment, options, (client, connection) =>
-    connection.withDeadline(Date.now() + 5000, () => inspect(client, before.origin, intent)),
+    connection.withDeadline(Date.now() + 5000, () => inspect(client, before)),
   );
   const current = recordedOrigin(workspace, route, workflowId, before.origin.receipt);
   requireContract(
     current !== null &&
       same(before.origin, current.origin) &&
+      same(before.entry.state.firstAdmission, current.entry.state.firstAdmission) &&
       same(intent, checkedWithdrawalIntent(current.entry.state)) &&
       same(options, preparedReadOptions(current.readRoute)) &&
       same(before.entry.names, current.entry.names.slice(0, before.entry.names.length)) &&
@@ -229,7 +237,7 @@ export async function selectPreparedTaskOrigin(
       route,
       workflowId,
       receipt,
-      async (client, origin) =>
+      async (client, { origin }) =>
         (await verifyPreparedRoot(client, origin.assignment, origin.runId)).description.status.name,
     );
     return selected === null
@@ -260,7 +268,10 @@ export async function readWithPreparedOrigin<T>(
       if (requiresLegacyInput) return unavailable;
       const { origin, withdrawal, directory, entry, observation } = selected;
       const timed = withdrawal === null ? null : timedReceipt(directory + '.time', withdrawal);
-      const delivery = observation.delivery === 'absent' ? 'unknown' : observation.delivery;
+      const delivery = reportedDelivery(
+        entry.state,
+        observation.delivery === 'absent' ? 'unknown' : observation.delivery,
+      );
       const progress = origin.assignment.instance ? ({ delivery } as const) : {};
       return {
         status: 'incomplete',
@@ -269,6 +280,7 @@ export async function readWithPreparedOrigin<T>(
         receipt: origin.receipt,
         runId: origin.runId,
         executionStatus: observation.status,
+        ...(entry.state.firstAdmission && { firstAdmission: 'recorded' as const }),
         report: ownerReport(directory, entry, observation, Date.now()),
         revoked: timed !== null,
         revocation:

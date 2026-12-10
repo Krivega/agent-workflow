@@ -1,4 +1,4 @@
-import { readdirSync } from 'node:fs';
+import { lstatSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import { Client, Connection } from '@temporalio/client';
@@ -21,6 +21,7 @@ import {
   assignedInstance,
   excludeLegacy,
   runEvidenceVersion,
+  reportedDelivery,
   fixedAssignment,
   trialQueue,
   reservedDispatch,
@@ -362,9 +363,10 @@ async function excludeRelatedRuns(
       unknown,
     );
   }
+  return raw;
 }
 
-export async function observePreparedRun(client: Client, run: ReturnType<typeof recordedRun>) {
+async function observeHistory(client: Client, run: ReturnType<typeof recordedRun>) {
   const { origin } = run;
   const { assignment, runId } = origin;
   const { workflowId } = assignment.options;
@@ -377,9 +379,70 @@ export async function observePreparedRun(client: Client, run: ReturnType<typeof 
     events,
     raw,
     checkedWithdrawalIntent(run.entry.state),
+    run.entry.state.firstAdmission,
   );
   checkRecordedEvents(run, pair);
+  return { pair, events };
+}
+
+export async function observePreparedRun(client: Client, run: ReturnType<typeof recordedRun>) {
+  const { pair } = await observeHistory(client, run);
   return pair;
+}
+
+function firstAdmissionPrefix(events: Event[]) {
+  requireContract(withdrawalDelivery(events, undefined) === 'absent', unknown);
+  const bytes = proto.temporal.api.history.v1.History.encode({ events }).finish();
+  return { lastEventId: events.length, sha256: digest(bytes) };
+}
+
+function checkAdmissionPrefix(events: readonly Event[], admission: State['firstAdmission']) {
+  if (!admission) return;
+  const { history } = admission;
+  requireContract(
+    same(firstAdmissionPrefix(events.slice(0, history.lastEventId)), history),
+    unknown,
+  );
+}
+
+// Recheck under the admission locks. An uncommitted observation could contain
+// contradictory evidence, even when the start event still matches.
+export function checkFirstAdmissionArchive(run: ReturnType<typeof recordedRun>) {
+  const { state } = run.entry;
+  requireContract(
+    run.readRoute.instance !== undefined &&
+      run.startReportAvailable &&
+      state.receipt === null &&
+      state.firstAdmission === undefined,
+    unknown,
+  );
+  if (state.events === undefined) {
+    requireContract(!lstatSync(run.root, { throwIfNoEntry: false }), unknown);
+  } else {
+    requireContract(retainedPair(run).end === null, unknown);
+  }
+}
+
+// This proves only the observed prefix. The host excludes concurrent writers
+// and rechecks the local pins and authority before consuming the first grant.
+export async function verifyFirstAdmissionHistory(
+  run: ReturnType<typeof recordedRun>,
+  deadline: Date,
+) {
+  checkFirstAdmissionArchive(run);
+  const options = preparedReadOptions(run.readRoute);
+  return withPreparedReader(run.origin.assignment, options, (client, connection) =>
+    connection.withDeadline(deadline, async () => {
+      async function read() {
+        const { pair, events } = await observeHistory(client, run);
+        requireContract(pair.status === 'RUNNING' && !pair.pendingWork && events != null, unknown);
+        return firstAdmissionPrefix(events);
+      }
+      const history = await read();
+      requireContract(same(history, await read()), unknown);
+      return history;
+    }),
+  );
 }
 
 export async function verifyLiveEvents(
@@ -387,7 +450,8 @@ export async function verifyLiveEvents(
   origin: Origin,
   events: readonly Event[] | null | undefined,
   raw: proto.temporal.api.workflowservice.v1.IDescribeWorkflowExecutionResponse,
-  expected?: PreparedWithdrawal,
+  expected: PreparedWithdrawal | undefined,
+  admission: State['firstAdmission'],
 ) {
   const { assignment, runId } = origin;
   const { workflowId } = assignment.options;
@@ -406,6 +470,7 @@ export async function verifyLiveEvents(
     unknown,
   );
   requireUnresetHistory(events);
+  checkAdmissionPrefix(events, admission);
   const open = info.status === S.WORKFLOW_EXECUTION_STATUS_RUNNING;
   const first = events[0]!,
     last = open ? null : events.at(-1)!;
@@ -418,10 +483,19 @@ export async function verifyLiveEvents(
         : info.status === end.code && same(timestamp(info.closeTime), end.time)),
     unknown,
   );
-  await excludeRelatedRuns(client, origin, info);
+  const latest = await excludeRelatedRuns(client, origin, info);
+  const pendingWork = [raw, latest].some((description) =>
+    [
+      description.pendingActivities,
+      description.pendingChildren,
+      description.pendingNexusOperations,
+      description.callbacks,
+    ].some((items) => items != null && items.length !== 0),
+  );
   const delivery = expected ? withdrawalDelivery(events, expected) : ('absent' as const);
   return {
     delivery,
+    pendingWork,
     // Two observations may span more Workflow Tasks. They must still
     // agree on the entire prefix that established receipt of the signal.
     receivedPrefix:
@@ -522,6 +596,7 @@ export function retainedPair(
   requireContract(intent && last, unknown);
   const events = [first, ...refs.heldHistory.map((ref) => readEvent(root, ref)), last];
   requireUnresetHistory(events);
+  checkAdmissionPrefix(events, entry.state.firstAdmission);
   requireContract(withdrawalDelivery(events, intent) === 'held-run-ended', unknown);
   return { ...verified, delivery: 'held-run-ended' as const };
 }
@@ -609,6 +684,7 @@ export function readPreparedRetention(
     const { began, end, delivery } = retainedPair(run);
     const identity = {
       startReportAvailable: run.startReportAvailable,
+      ...(run.entry.state.firstAdmission && { firstAdmission: 'recorded' as const }),
       receipt,
       decision: run.origin.decision,
       runId: run.origin.runId,
@@ -620,7 +696,7 @@ export function readPreparedRetention(
       ...hold,
       ...identity,
       status: 'ended',
-      ...(delivery && { delivery }),
+      ...(delivery && { delivery: reportedDelivery(run.entry.state, delivery) }),
       end,
       minimumWindow: minimumWindow(end.time, nowMs),
     } as const;

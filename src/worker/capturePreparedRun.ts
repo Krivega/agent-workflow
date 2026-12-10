@@ -57,6 +57,7 @@ export async function capturePreparedRun(
           const current = load();
           requireContract(
             same(current.origin, origin) &&
+              same(current.entry.state.firstAdmission, before.entry.state.firstAdmission) &&
               same(current.entry.state.withdrawalIntent, before.entry.state.withdrawalIntent) &&
               same(options, readOptions(current)) &&
               current.home === home &&

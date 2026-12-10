@@ -16,7 +16,11 @@ import {
   verifyLiveEvents,
   withPreparedReader,
 } from '../client/preparedRunEvidence.js';
-import { preparedWithdrawal, preparedWithdrawalRequestId } from '../client/preparedTaskJournal.js';
+import {
+  preparedWithdrawal,
+  preparedWithdrawalRequestId,
+  reportedDelivery,
+} from '../client/preparedTaskJournal.js';
 import { activePreparedRoute } from '../client/preparedTaskOrigin.js';
 import type { PrivateTlsFiles } from '../contracts/preparation.js';
 import { preparedWithdrawalSignal } from '../contracts/preparedWithdrawal.js';
@@ -52,7 +56,14 @@ async function observe({ run, command, options }: Source) {
       });
       const { events } = await handle.fetchHistory();
       const { raw } = await handle.describe();
-      const pair = await verifyLiveEvents(client, run.origin, events, raw, command);
+      const pair = await verifyLiveEvents(
+        client,
+        run.origin,
+        events,
+        raw,
+        command,
+        run.entry.state.firstAdmission,
+      );
       checkPinnedObservation(run, pair);
       return pair.delivery;
     }),
@@ -88,7 +99,10 @@ export async function deliverPreparedWithdrawal(
     async function reconcile(snapshot: Source) {
       const observed = await observe(snapshot);
       recheck(snapshot.run.entry.names);
-      return observed === 'absent' ? ('unknown' as const) : observed;
+      return reportedDelivery(
+        snapshot.run.entry.state,
+        observed === 'absent' ? 'unknown' : observed,
+      );
     }
     if (entry.state.withdrawalIntent !== undefined) return await reconcile(before);
     requireContract((await observe(before)) === 'absent', unknown);

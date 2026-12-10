@@ -56,11 +56,12 @@ function matchesSignal(event: Event, expected: PreparedWithdrawal) {
 }
 
 // The caller verifies the exact root, complete history and server description.
-// Only Workflow Tasks may surround the one signal. A result can acknowledge it
+// Without an expected signal only Workflow Tasks are allowed. Otherwise
+// only Workflow Tasks may surround the one signal. A result can acknowledge it
 // only if the task that produced the result started after the signal.
 export function withdrawalDelivery(
   events: readonly Event[],
-  expected: PreparedWithdrawal,
+  expected: PreparedWithdrawal | undefined,
 ): 'unknown' | 'absent' | 'received' | 'held-run-ended' {
   if (events[0]?.eventType !== E.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED) return 'unknown';
   let received = 0;
@@ -77,6 +78,7 @@ export function withdrawalDelivery(
         break;
       case E.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED:
         if (
+          expected === undefined ||
           received ||
           !onlyAttributes(event, 'workflowExecutionSignaledEventAttributes') ||
           !matchesSignal(event, expected)
