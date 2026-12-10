@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync } from 'node:fs';
+import { lstatSync, mkdirSync, renameSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import type {
@@ -207,6 +207,12 @@ export function hostStartAdmission(settings: {
   const journal = hostJournal(directory);
   const { timing } = journal;
   const preview = revocationPreview(binding);
+  function requireOpen() {
+    requireContract(
+      lstatSync(join(root, 'quiesced'), { throwIfNoEntry: false }) === undefined,
+      'task-dispatch-quiesced',
+    );
+  }
   function locked<T>(run: () => T) {
     return withAdmissionLock(root, run);
   }
@@ -426,7 +432,7 @@ export function hostStartAdmission(settings: {
       conflict,
     );
     requireContract(state.mayHaveSent === (firstRunId !== undefined), unknown);
-    requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');
+    requireOpen();
     const observed = current(state);
     const snapshot = { ...observed.snapshot };
     const admission = controlRef(
@@ -490,7 +496,7 @@ export function hostStartAdmission(settings: {
       );
       if (checked !== undefined) checkRetainedReport(directory, entry);
       requireContract(same(current(state).snapshot, snapshot), unknown);
-      requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');
+      requireOpen();
       return { admission, dispatch, preview: checked?.preview, instance };
     };
   }
@@ -691,7 +697,7 @@ export function hostStartAdmission(settings: {
     return enrolling((checkLock) => {
       if (journal.exists()) refresh('start', true);
       else {
-        requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');
+        requireOpen();
         const checked = inspect();
         const observed = source.read(transcript);
         const initial = checked === undefined ? undefined : evidence(checked, version);
@@ -842,13 +848,16 @@ export function hostStartAdmission(settings: {
           const names = [...entry.names];
           if (!same(previous, state.preparation)) names.push(append(names, state));
           const firstAdmission = { receipt, runId, history, budget, progress: instance!.progress };
-          checkBudget();
-          verify.timely();
+          function checkHandoff() {
+            checkBudget();
+            requireOpen();
+            verify.timely();
+          }
+          checkHandoff();
           append(names, { ...state, firstAdmission });
           // A lost reply or failure after publication leaves a spent decision.
           // Only the synchronous start of the handoff is protected by the locks.
-          checkBudget();
-          verify.timely();
+          checkHandoff();
           return begin(firstAdmission);
         });
       });
