@@ -10,7 +10,7 @@ import {
 import { join } from 'node:path';
 import { requireContract } from '../../contracts/project.js';
 
-export function withBudgetLock(root: string, action: (check: () => void) => void) {
+export function withBudgetLock<T>(root: string, action: (check: () => void) => T): T {
   const parent = lstatSync(root, { bigint: true });
   const lock = join(root, 'lock');
   mkdirSync(lock, { mode: 0o700 });
@@ -31,7 +31,7 @@ export function withBudgetLock(root: string, action: (check: () => void) => void
     }
     try {
       check();
-      action(check);
+      return action(check);
     } finally {
       check();
       rmdirSync(lock);

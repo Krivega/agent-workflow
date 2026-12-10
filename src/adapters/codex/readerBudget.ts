@@ -6,8 +6,9 @@ import {
   lstatSync,
   openSync,
   readdirSync,
+  realpathSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import {
   digest,
@@ -36,10 +37,16 @@ export function readerBudget(directory: string, limit: number) {
   return openReaderBudget(directory, limit).consume;
 }
 
-export function openReaderBudget(directory: string, limit: number) {
+export function openReaderBudget(
+  directory: string,
+  limit: number,
+  options: { existingOnly?: boolean } = {},
+) {
   requireContract(Number.isSafeInteger(limit) && limit >= 0, 'reader-model-budget-invalid');
-  const root = privateDirectory(directory);
+  const root = options.existingOnly ? resolve(directory) : privateDirectory(directory);
   const stat = lstatSync(root, { bigint: true });
+  if (options.existingOnly)
+    requireContract(stat.isDirectory() && realpathSync(root) === root, 'unsafe-directory');
   function checkRoot() {
     const current = lstatSync(root, { bigint: true });
     requireContract(
@@ -53,7 +60,8 @@ export function openReaderBudget(directory: string, limit: number) {
   const extension = budgetExtensions(root).at(-1);
   if (extension === undefined) {
     try {
-      if (!existsSync(join(root, 'limit'))) publishFile(join(root, 'limit'), bytes);
+      if (!options.existingOnly && !existsSync(join(root, 'limit')))
+        publishFile(join(root, 'limit'), bytes);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }

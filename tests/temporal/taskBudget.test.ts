@@ -60,6 +60,29 @@ function snapshot(directory: string): unknown[] {
     });
 }
 describe('readonly model budget verification', () => {
+  it('reopens the existing budget without initializing missing evidence or following redirects', () => {
+    const f = fixture();
+    const reopen = (path = f.directory) => openReaderBudget(path, 3, { existingOnly: true });
+    const before = snapshot(f.directory);
+    expect(inspectTaskBudgetForRun(reopen().binding, 'original')).toEqual({
+      limit: 3,
+      used: 1,
+      remaining: 2,
+    });
+    expect(snapshot(f.directory)).toEqual(before);
+    const redirect = join(f.root, 'redirect');
+    fs.symlinkSync(f.directory, redirect);
+    expect(() => reopen(redirect)).toThrow('unsafe-directory');
+    expect(() => reopen(join(f.directory, 'limit'))).toThrow();
+    unlinkSync(join(f.directory, 'limit'));
+    const damaged = snapshot(f.directory);
+    expect(() => reopen()).toThrow();
+    expect(snapshot(f.directory)).toEqual(damaged);
+    const missing = join(f.root, 'missing');
+    expect(() => reopen(missing)).toThrow();
+    expect(fs.existsSync(missing)).toBe(false);
+  });
+
   it('holds a pending capture before trying to read a retained manifest', () => {
     const f = fixture(),
       read = vi.spyOn(f.store, 'read');

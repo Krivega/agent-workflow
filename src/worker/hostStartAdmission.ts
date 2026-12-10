@@ -7,6 +7,7 @@ import type {
   NativeTaskPrimarySource,
 } from '../adapters/codex/nativeTaskSource.js';
 import {
+  artifactStore,
   digest,
   privateDirectory,
   publishFile,
@@ -23,7 +24,13 @@ import {
   parsePrivateTlsFiles,
 } from '../adapters/project/taskDispatchTransport.js';
 import { activePreparedRoute } from '../client/preparedTaskOrigin.js';
-import { preparedReadOptions, withPreparedReader } from '../client/preparedRunEvidence.js';
+import {
+  checkFirstAdmissionArchive,
+  preparedReadOptions,
+  recordedRun,
+  verifyFirstAdmissionHistory,
+  withPreparedReader,
+} from '../client/preparedRunEvidence.js';
 import { answerRevocation, type RevocationPipes } from '../client/taskStartRevocationDelivery.js';
 import { exactFields, identifier, object, requireContract, text } from '../contracts/project.js';
 import { controlRef } from '../policy/readerControl.js';
@@ -78,6 +85,7 @@ import {
   type TrialSender,
 } from './taskDispatchStart.js';
 import { checkRegisteredTasks } from './hostTaskRegistration.js';
+import { withFirstTaskBudget, type FirstTaskBudget } from './taskBudget.js';
 import { checkDispatchInstance, type DispatchInstanceState } from './dispatchInstance.js';
 import {
   hasHostPreparation,
@@ -166,6 +174,12 @@ export function hostStartAdmission(settings: {
   preparation?: HostPreparation;
   currentInstance?(): DispatchInstanceState;
   authorize(binding: Binding, current: Journal): ArtifactRef;
+  // Only for the original held Run. The host must independently establish
+  // exclusive ownership, no earlier action through any route, unspent consent
+  // and current action authority. Keep these and the budget witness stable
+  // through the synchronous handoff under the locks.
+  authorizeFirst?(binding: Binding, current: Journal, runId: string): ArtifactRef;
+  firstBudget?(runId: string): FirstTaskBudget;
   // Only a host that can establish comparable clocks may convert source time.
   sourceTimeMs?(created: number): number;
 }) {
@@ -404,18 +418,22 @@ export function hostStartAdmission(settings: {
     requireContract(preparation && currentInstance, conflict);
     return checkDispatchInstance({ directory: root, current: currentInstance }, deadline);
   }
-  function check(entry: ReturnType<typeof load>, verify?: Verify) {
+  function check(entry: ReturnType<typeof load>, verify?: Verify, firstRunId?: string) {
     const { state } = entry;
     requireContract(state.receipt === null, revoked);
     requireContract(
       supported(state) && (verify !== undefined) === (currentInstance !== undefined),
       conflict,
     );
-    requireContract(!state.mayHaveSent, unknown);
+    requireContract(state.mayHaveSent === (firstRunId !== undefined), unknown);
     requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');
     const observed = current(state);
     const snapshot = { ...observed.snapshot };
-    const admission = controlRef(authorize(structuredClone(binding), observed));
+    const admission = controlRef(
+      firstRunId === undefined
+        ? authorize(structuredClone(binding), observed)
+        : settings.authorizeFirst!(structuredClone(binding), observed, firstRunId),
+    );
     // Resolve the trusted sender and instance before the final policy, card,
     // consent and transcript checks. Only a first reservation needs a
     // preliminary inspection to find the route for the instance check.
@@ -784,6 +802,56 @@ export function hostStartAdmission(settings: {
     reserve: () => reserve(),
     async reserveVerified(deadline: Date) {
       return reserve(await observe(deadline));
+    },
+    async admitFirstVerified<T>(
+      receipt: string,
+      deadline: Date,
+      begin: (first: NonNullable<State['firstAdmission']>) => T,
+    ) {
+      const { firstBudget } = settings;
+      requireContract(settings.authorizeFirst && firstBudget, unknown);
+      const read = () => recordedRun(binding.workspace, target.projectId, target.taskId, receipt);
+      const run = read();
+      requireContract(run.directory === directory, conflict);
+      checkFirstAdmissionArchive(run);
+      const { runId } = run.origin;
+      const options = preparedReadOptions(run.readRoute);
+      const verify = await observe(deadline);
+      const history = await verifyFirstAdmissionHistory(run, deadline);
+      return assigning(() => {
+        const entry = checkedHead(run.entry.names);
+        const { state } = entry;
+        const previous = state.preparation;
+        const finish = check(entry, verify, runId);
+        const budgetSource = firstBudget(runId);
+        const store = artifactStore(run.readRoute.route.registration.artifactRoot, {
+          existingOnly: true,
+        });
+        return withFirstTaskBudget(budgetSource, runId, store, (budget, checkBudget) => {
+          // Even the budget binding has an observer supplied by the host.
+          // Finish the source, consent and policy checks after that callback.
+          const { instance } = finish();
+          const current = read();
+          requireContract(
+            same(current.entry.names, entry.names) &&
+              same(current.origin, run.origin) &&
+              same(preparedReadOptions(current.readRoute), options),
+            unknown,
+          );
+          checkFirstAdmissionArchive(current);
+          const names = [...entry.names];
+          if (!same(previous, state.preparation)) names.push(append(names, state));
+          const firstAdmission = { receipt, runId, history, budget, progress: instance!.progress };
+          checkBudget();
+          verify.timely();
+          append(names, { ...state, firstAdmission });
+          // A lost reply or failure after publication leaves a spent decision.
+          // Only the synchronous start of the handoff is protected by the locks.
+          checkBudget();
+          verify.timely();
+          return begin(firstAdmission);
+        });
+      });
     },
     send<T>(
       startNonce: string,

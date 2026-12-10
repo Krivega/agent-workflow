@@ -13,6 +13,7 @@ import {
 } from '../adapters/codex/budgetLedger.js';
 import { withBudgetLock } from '../adapters/codex/budgetLock.js';
 import { publishFile } from '../adapters/artifacts/files.js';
+import { controlRef } from '../policy/readerControl.js';
 
 export { TaskBudgetBusy, type TaskBudgetRecord } from '../adapters/codex/budgetLedger.js';
 /** Validates one current ledger image and its retained prefix without publishing an artifact. */
@@ -90,11 +91,55 @@ export function inspectTaskBudgetForRun(
   requireContract(runId !== undefined, 'task-budget-run-required');
   identifier(runId);
   const image = ledgerImage(host.directory, null, 'running');
-  const { record, chain } = image;
-  host.observe(record);
+  host.observe(image.record);
+  return runningBalance(host.limit, runId, image);
+}
+
+function runningBalance(limit: number, runId: string, image: ReturnType<typeof ledgerImage>) {
+  const { chain } = image;
   requireContract(chain.length === 0 || chain.at(-1)!.runId === runId, 'task-budget-run-mismatch');
   verifyExtensions(image);
-  return compatibleBalance(image, host.limit);
+  return compatibleBalance(image, limit);
+}
+
+export type FirstTaskBudget = {
+  binding: ReturnType<typeof openReaderBudget>['binding'];
+  previous: ArtifactRef;
+  required: number;
+};
+
+// The trusted host independently retains the current manifest. Accepting
+// just a shorter prefix could hide lost debits after reopening the ledger.
+export function withFirstTaskBudget<T>(
+  { binding, previous, required }: FirstTaskBudget,
+  runId: string,
+  store: ReturnType<typeof artifactStore>,
+  decide: (
+    budget: { limit: number; used: number; required: number; manifest: ArtifactRef },
+    check: () => void,
+  ) => T,
+) {
+  const manifest = controlRef(previous);
+  const { directory } = binding;
+  return withBudgetLock(directory, (check) => {
+    function current() {
+      const image = ledgerImage(directory, null, 'locked');
+      requireContract(
+        store.read(manifest).equals(Buffer.from(JSON.stringify(image.record))),
+        'task-budget-current-mismatch',
+      );
+      check();
+      return image;
+    }
+    binding.observe(current().record);
+    // The observer owns its argument. Derive the balance from fresh bytes.
+    const { limit, used, remaining } = runningBalance(binding.limit, runId, current());
+    requireContract(
+      Number.isSafeInteger(required) && required > 0 && required <= remaining,
+      'reader-model-budget-exhausted',
+    );
+    return decide({ limit, used, required, manifest }, current);
+  });
 }
 
 export function captureTaskBudget(
