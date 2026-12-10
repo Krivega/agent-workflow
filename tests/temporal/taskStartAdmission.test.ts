@@ -8205,6 +8205,28 @@ describe('host preparation', () => {
     expect(quiesceTaskDispatch(root).status).toBe('unknown');
   });
 
+  it('retries the directory sync before confirming a previously linked stop', async () => {
+    const t = await setup(false);
+    const root = t.base.directory;
+    const marker = join(root, 'quiesced');
+    const sync = vi.spyOn(fs, 'fsyncSync').mockImplementation((fd) => {
+      const current = realFs.fstatSync(fd);
+      const target = lstatSync(root);
+      if (current.dev === target.dev && current.ino === target.ino)
+        throw new Error('stop directory sync failed');
+      realFs.fsyncSync(fd);
+    });
+    try {
+      expect(() => quiesceTaskDispatch(root)).toThrow('stop directory sync failed');
+      const linked = lstatSync(marker);
+      expect(() => quiesceTaskDispatch(root)).toThrow('stop directory sync failed');
+      expect(lstatSync(marker).ino).toBe(linked.ino);
+    } finally {
+      sync.mockRestore();
+    }
+    expect(quiesceTaskDispatch(root)).toEqual({ status: 'quiesced', pending: [] });
+  });
+
   it('requires the original quiescence marker before confirming a policy stop', async () => {
     const t = await setup(false);
     const root = t.base.directory;

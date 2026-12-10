@@ -189,9 +189,15 @@ function permits(right: Rights, operation: 'start' | 'terminate' | TaskDispatchC
 const quiescenceMarker = Buffer.from('task-dispatch-quiesced/1\n');
 
 function confirmedQuiescence(root: string) {
-  return (
-    hasQuiescenceMarker(root) && readPrivateFile(join(root, 'quiesced')).equals(quiescenceMarker)
-  );
+  if (
+    !hasQuiescenceMarker(root) ||
+    !readPrivateFile(join(root, 'quiesced')).equals(quiescenceMarker)
+  )
+    return false;
+  // Publication may have linked the marker before the directory sync failed.
+  // Every positive observation must also make that name durable.
+  syncDirectory(root);
+  return true;
 }
 
 export function quiesceTaskDispatch(directory: string) {
