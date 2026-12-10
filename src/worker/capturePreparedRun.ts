@@ -57,6 +57,7 @@ export async function capturePreparedRun(
           const current = load();
           requireContract(
             same(current.origin, origin) &&
+              same(current.entry.state.withdrawalIntent, before.entry.state.withdrawalIntent) &&
               same(options, readOptions(current)) &&
               current.home === home &&
               current.directory === directory,
@@ -75,6 +76,7 @@ export async function capturePreparedRun(
           // reconciliation. Check the complete inventory before adding bytes.
           const expected = new Set([stamp(pair.start).sha256]);
           if (pair.end !== null) expected.add(stamp(pair.end).sha256);
+          for (const bytes of pair.heldHistory ?? []) expected.add(stamp(bytes).sha256);
           requireContract(
             readdirSync(root).every((name) => expected.has(name)),
             unknown,
@@ -86,11 +88,14 @@ export async function capturePreparedRun(
             closure: pair.closure,
             start: publish(root, pair.start),
             end: pair.end === null ? null : publish(root, pair.end),
+            ...(pair.heldHistory && {
+              heldHistory: pair.heldHistory.map((bytes) => publish(root, bytes)),
+            }),
           } as const;
           syncDirectory(root);
           // An interrupted publish can leave exact bytes. Adopt them only after
           // both live checks. Never ignore extra files or repair lost pinned ones.
-          requireContract(readdirSync(root).length === (events.end === null ? 1 : 2), unknown);
+          requireContract(readdirSync(root).length === expected.size, unknown);
           if (!same(prior, events)) {
             hostJournal(directory).append(
               names,

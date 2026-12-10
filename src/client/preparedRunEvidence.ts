@@ -2,11 +2,17 @@ import { readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import { Client, Connection } from '@temporalio/client';
-import { defaultPayloadConverter } from '@temporalio/common';
 import proto from '@temporalio/proto';
 import { digest, readPrivateFile } from '../adapters/artifacts/files.js';
 import { parsePrivateTlsFiles, temporalClientTls } from './taskDispatch.js';
 import type { ArtifactRef } from '../contracts/preparation.js';
+import type { PreparedWithdrawal } from '../contracts/preparedWithdrawal.js';
+import {
+  checkedWithdrawalIntent,
+  matches,
+  onlyAttributes,
+  withdrawalDelivery,
+} from './preparedWithdrawal.js';
 import { object, requireContract, text } from '../contracts/project.js';
 import { reportAvailability, reportAvailabilityWindow } from '../policy/reportAvailability.js';
 import {
@@ -29,7 +35,6 @@ import {
 
 const unknown = 'task-dispatch-events-unknown';
 const { HistoryEvent } = proto.temporal.api.history.v1;
-const { Payload } = proto.temporal.api.common.v1;
 const { EventType: E, WorkflowExecutionStatus: S, RetryState: R } = proto.temporal.api.enums.v1;
 type Event = Parameters<typeof HistoryEvent.encode>[0];
 const endings = [
@@ -191,24 +196,6 @@ export function recordedRun(workspace: string, projectId: string, taskId: string
   };
 }
 type Origin = ReturnType<typeof recordedRun>['origin'];
-
-function matches(payload: Parameters<typeof Payload.encode>[0] | undefined, value: unknown) {
-  return (
-    payload !== undefined &&
-    Buffer.from(Payload.encode(payload).finish()).equals(
-      Payload.encode(defaultPayloadConverter.toPayload(value)).finish(),
-    )
-  );
-}
-
-function onlyAttributes(event: Event, key: string) {
-  return same(
-    Object.keys(event).filter(
-      (name) => name.endsWith('EventAttributes') && Reflect.get(event, name) != null,
-    ),
-    [key],
-  );
-}
 
 function verifyPair(origin: Origin, first: Event, last: Event | null) {
   const { assignment, runId } = origin;
@@ -372,7 +359,13 @@ export async function observePreparedRun(client: Client, run: ReturnType<typeof 
   const handle = client.workflow.getHandle(workflowId, runId, { followRuns: false });
   const { events } = await handle.fetchHistory();
   const { raw } = await handle.describe();
-  const pair = await verifyLiveEvents(client, origin, events, raw);
+  const pair = await verifyLiveEvents(
+    client,
+    origin,
+    events,
+    raw,
+    checkedWithdrawalIntent(run.entry.state),
+  );
   checkRecordedEvents(run, pair);
   return pair;
 }
@@ -382,6 +375,7 @@ export async function verifyLiveEvents(
   origin: Origin,
   events: readonly Event[] | null | undefined,
   raw: proto.temporal.api.workflowservice.v1.IDescribeWorkflowExecutionResponse,
+  expected?: PreparedWithdrawal,
 ) {
   const { assignment, runId } = origin;
   const { workflowId } = assignment.options;
@@ -413,7 +407,10 @@ export async function verifyLiveEvents(
     unknown,
   );
   await excludeRelatedRuns(client, origin, info);
+  const delivery = expected ? withdrawalDelivery(events, expected) : ('absent' as const);
   return {
+    delivery,
+    heldHistory: delivery === 'held-run-ended' ? events.slice(1, -1).map(encode) : undefined,
     status: end?.status ?? ('RUNNING' as const),
     start: encode(first),
     end: last === null ? null : encode(last),
@@ -441,14 +438,17 @@ export function readEvent(root: string, ref: ArtifactRef) {
 
 type LivePair = Awaited<ReturnType<typeof verifyLiveEvents>>;
 
+function eventRefs(refs: NonNullable<State['events']>) {
+  return [refs.start, ...(refs.heldHistory ?? []), ...(refs.end === null ? [] : [refs.end])];
+}
+
 // A live observation may add the end but can never replace a pinned prefix.
 // Check again under the writer locks since another capture may have advanced.
 export function checkRecordedEvents(run: ReturnType<typeof recordedRun>, pair: LivePair) {
   const prior = run.entry.state.events;
   if (prior === undefined) return;
   protectedPath(run.root, 'report');
-  readEvent(run.root, prior.start);
-  if (prior.end !== null) readEvent(run.root, prior.end);
+  for (const ref of eventRefs(prior)) readEvent(run.root, ref);
   requireContract(prior.version === runEvidenceVersion, unknown);
   matchPinned(prior, pair);
 }
@@ -459,25 +459,25 @@ function matchPinned(prior: NonNullable<State['events']>, pair: LivePair) {
       (prior.end === null
         ? prior.closure === null
         : pair.end !== null &&
+          same(prior.heldHistory, pair.heldHistory?.map(stamp)) &&
           same(prior.end, stamp(pair.end)) &&
           same(prior.closure, pair.closure)),
     unknown,
   );
 }
 
-export function retainedPair(run: ReturnType<typeof recordedRun>) {
+export function retainedPair(
+  run: ReturnType<typeof recordedRun>,
+): ReturnType<typeof verifyPair> & { delivery?: 'held-run-ended' } {
   const { entry, origin, root } = run;
   const refs = entry.state.events;
   requireContract(refs?.version === runEvidenceVersion && refs.receipt === origin.receipt, unknown);
   protectedPath(root, 'report');
-  const names = [refs.start.sha256];
-  if (refs.end !== null) names.push(refs.end.sha256);
+  const names = eventRefs(refs).map((ref) => ref.sha256);
   requireContract(same(readdirSync(root).sort(), names.sort()), unknown);
-  const verified = verifyPair(
-    origin,
-    readEvent(root, refs.start),
-    refs.end === null ? null : readEvent(root, refs.end),
-  );
+  const first = readEvent(root, refs.start);
+  const last = refs.end === null ? null : readEvent(root, refs.end);
+  const verified = verifyPair(origin, first, last);
   const { end } = verified;
   requireContract(
     same(
@@ -486,7 +486,13 @@ export function retainedPair(run: ReturnType<typeof recordedRun>) {
     ),
     unknown,
   );
-  return verified;
+  if (!refs.heldHistory) return verified;
+  const intent = checkedWithdrawalIntent(entry.state);
+  requireContract(intent && last, unknown);
+  const events = [first, ...refs.heldHistory.map((ref) => readEvent(root, ref)), last];
+  requireUnresetHistory(events);
+  requireContract(withdrawalDelivery(events, intent) === 'held-run-ended', unknown);
+  return { ...verified, delivery: 'held-run-ended' as const };
 }
 
 function minimumWindow(time: { seconds: string; nanos: number }, nowMs: number) {
@@ -532,9 +538,9 @@ export function ownerReport(
     try {
       const root = directory + '.events';
       protectedPath(root, 'report');
-      readEvent(root, prior.start);
-      if (prior.end !== null) readEvent(root, prior.end);
-      requireContract(readdirSync(root).length === (prior.end === null ? 1 : 2), unknown);
+      const refs = eventRefs(prior);
+      for (const ref of refs) readEvent(root, ref);
+      requireContract(readdirSync(root).length === refs.length, unknown);
     } catch {
       issues.push('Сохранённые события неполны или повреждены.');
     }
@@ -569,7 +575,7 @@ export function readPreparedRetention(
   const hold = { retain: true, guarantee: reportAvailabilityWindow(null, nowMs) } as const;
   try {
     const run = recordedRun(workspace, projectId, taskId, receipt);
-    const { began, end } = retainedPair(run);
+    const { began, end, delivery } = retainedPair(run);
     const identity = {
       startReportAvailable: run.startReportAvailable,
       receipt,
@@ -583,6 +589,7 @@ export function readPreparedRetention(
       ...hold,
       ...identity,
       status: 'ended',
+      ...(delivery && { delivery }),
       end,
       minimumWindow: minimumWindow(end.time, nowMs),
     } as const;
