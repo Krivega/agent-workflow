@@ -21,7 +21,6 @@ import {
   assignedInstance,
   excludeLegacy,
   runEvidenceVersion,
-  reportedDelivery,
   fixedAssignment,
   trialQueue,
   reservedDispatch,
@@ -445,6 +444,11 @@ export async function verifyFirstAdmissionHistory(
   );
 }
 
+// A Workflow completion cannot exclude a host action after durable admission.
+function endedDelivery(admission: State['firstAdmission']) {
+  return admission ? ('run-ended-after-admission' as const) : ('held-run-ended' as const);
+}
+
 export async function verifyLiveEvents(
   client: Client,
   origin: Origin,
@@ -494,7 +498,7 @@ export async function verifyLiveEvents(
   );
   const delivery = expected ? withdrawalDelivery(events, expected) : ('absent' as const);
   return {
-    delivery,
+    delivery: delivery === 'held-run-ended' ? endedDelivery(admission) : delivery,
     pendingWork,
     // Two observations may span more Workflow Tasks. They must still
     // agree on the entire prefix that established receipt of the signal.
@@ -571,9 +575,10 @@ function matchPinned(prior: NonNullable<State['events']>, pair: LivePair) {
   );
 }
 
-export function retainedPair(
-  run: ReturnType<typeof recordedRun>,
-): ReturnType<typeof verifyPair> & { delivery?: 'held-run-ended' } {
+export function retainedPair(run: ReturnType<typeof recordedRun>): ReturnType<typeof verifyPair> & {
+  firstAdmission?: 'recorded';
+  delivery?: ReturnType<typeof endedDelivery>;
+} {
   const { entry, origin, root } = run;
   const refs = entry.state.events;
   requireContract(refs?.version === runEvidenceVersion && refs.receipt === origin.receipt, unknown);
@@ -582,7 +587,10 @@ export function retainedPair(
   requireContract(same(readdirSync(root).sort(), names.sort()), unknown);
   const first = readEvent(root, refs.start);
   const last = refs.end === null ? null : readEvent(root, refs.end);
-  const verified = verifyPair(origin, first, last);
+  const verified = {
+    ...verifyPair(origin, first, last),
+    ...(entry.state.firstAdmission && { firstAdmission: 'recorded' as const }),
+  };
   const { end } = verified;
   requireContract(
     same(
@@ -598,7 +606,7 @@ export function retainedPair(
   requireUnresetHistory(events);
   checkAdmissionPrefix(events, entry.state.firstAdmission);
   requireContract(withdrawalDelivery(events, intent) === 'held-run-ended', unknown);
-  return { ...verified, delivery: 'held-run-ended' as const };
+  return { ...verified, delivery: endedDelivery(entry.state.firstAdmission) };
 }
 
 function minimumWindow(time: { seconds: string; nanos: number }, nowMs: number) {
@@ -681,10 +689,10 @@ export function readPreparedRetention(
   const hold = { retain: true, guarantee: reportAvailabilityWindow(null, nowMs) } as const;
   try {
     const run = recordedRun(workspace, projectId, taskId, receipt);
-    const { began, end, delivery } = retainedPair(run);
+    const { began, end, delivery, firstAdmission } = retainedPair(run);
     const identity = {
       startReportAvailable: run.startReportAvailable,
-      ...(run.entry.state.firstAdmission && { firstAdmission: 'recorded' as const }),
+      ...(firstAdmission && { firstAdmission }),
       receipt,
       decision: run.origin.decision,
       runId: run.origin.runId,
@@ -696,7 +704,7 @@ export function readPreparedRetention(
       ...hold,
       ...identity,
       status: 'ended',
-      ...(delivery && { delivery: reportedDelivery(run.entry.state, delivery) }),
+      ...(delivery && { delivery }),
       end,
       minimumWindow: minimumWindow(end.time, nowMs),
     } as const;

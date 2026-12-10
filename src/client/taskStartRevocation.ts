@@ -29,7 +29,7 @@ export function revocationMessage(
     delayMs: number | null;
     mayHaveSent: boolean | null;
     startNonce: string | null;
-    delivery?: 'unknown' | 'received' | 'held-run-ended';
+    delivery?: 'unknown' | 'received' | 'held-run-ended' | 'run-ended-after-admission';
   } | null,
   waitedMs: number | null,
   pendingAction = 'Запуск ещё возможен.',
@@ -46,6 +46,11 @@ export function revocationMessage(
   if (receipt === null)
     return `Приём отзыва хостом не подтверждён. Длительность ожидания ${delay}. ${pendingAction}`;
   const accepted = `Хост принял отзыв. Задержка до приёма ${delay}. `;
+  if (receipt.delivery === 'run-ended-after-admission')
+    return (
+      accepted +
+      'Исходный Run принял запрет и завершился. Хост уже записал первый допуск. Сверьте начало действия и остановку каждого исполнителя без повтора.'
+    );
   if (receipt.delivery === 'held-run-ended')
     return (
       accepted +

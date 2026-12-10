@@ -17,6 +17,7 @@ import type { ArtifactRef } from '../contracts/preparation.js';
 import { isPreparedWithdrawal, type PreparedWithdrawal } from '../contracts/preparedWithdrawal.js';
 import { exactFields, identifier, object, requireContract, text } from '../contracts/project.js';
 import { dispatchFingerprint } from '../adapters/project/taskDispatchTransport.js';
+import { controlRef } from '../policy/readerControl.js';
 import type { StartScope } from './taskStartRevocation.js';
 import type { preparedTaskInput } from './taskStartPreview.js';
 import type { parsePreparedTaskRegistration } from './preparedTaskRegistration.js';
@@ -85,6 +86,13 @@ export type StartReport = {
 // v1 did not rule out Reset in extended descriptions and task failures.
 export const runEvidenceVersion = 2;
 export type State = {
+  firstAdmission?: {
+    receipt: string;
+    runId: string;
+    history: { lastEventId: number; sha256: string };
+    budget: { limit: number; used: number; required: number; manifest: ArtifactRef };
+    progress: PollProgress;
+  };
   withdrawalIntent?: PreparedWithdrawal;
   events?: {
     version: 1 | typeof runEvidenceVersion;
@@ -312,6 +320,56 @@ export function preparedWithdrawalRequestId(command: PreparedWithdrawal) {
   return digest(JSON.stringify(command));
 }
 
+function validProgress({ firstNs, lastNs }: PollProgress, count: number) {
+  const timestamp = (value: string) => typeof value === 'string' && /^\d{1,21}$/u.test(value);
+  return (
+    count > 0 &&
+    Array.isArray(firstNs) &&
+    Array.isArray(lastNs) &&
+    firstNs.length === count &&
+    lastNs.length === count &&
+    firstNs.every(
+      (start, i) => timestamp(start) && timestamp(lastNs[i]!) && BigInt(start) < BigInt(lastNs[i]!),
+    )
+  );
+}
+
+function validFirstAdmission(previous: State | undefined, current: State, recorded?: string) {
+  if (current.firstAdmission === undefined || previous?.firstAdmission !== undefined)
+    return same(previous?.firstAdmission, current.firstAdmission);
+  const { firstAdmission, ...rest } = current;
+  try {
+    if (!same(previous, rest) || current.receipt !== null || !recorded) return false;
+    const { history, budget, progress } = firstAdmission;
+    const { lastEventId, sha256 } = history;
+    const { limit, used, required, manifest } = budget;
+    const { firstNs, lastNs } = progress;
+    return (
+      current.preparation!.version === verifiedEvidenceVersion &&
+      current.assignment!.kind === 'prepared-task-assignment/2' &&
+      current.events?.end == null &&
+      Number.isSafeInteger(lastEventId) &&
+      lastEventId > 0 &&
+      typeof sha256 === 'string' &&
+      /^[a-f0-9]{64}$/u.test(sha256) &&
+      [limit, used, required].every(Number.isSafeInteger) &&
+      used >= 0 &&
+      required > 0 &&
+      required <= limit - used &&
+      validProgress(progress, current.dispatchProgress!.firstNs.length) &&
+      same(firstAdmission, {
+        receipt: recorded,
+        runId: current.origin!.runId,
+        history: { lastEventId, sha256 },
+        budget: { limit, used, required, manifest: controlRef(manifest) },
+        progress: { firstNs, lastNs },
+      })
+    );
+  } catch {
+    return false;
+  }
+}
+
 // The first intent consumes the only send. It must extend an already
 // recorded origin and withdrawal without changing any other evidence.
 function validIntent(previous: State | undefined, current: State) {
@@ -401,6 +459,7 @@ function inspectHistory(directory: string, durable: boolean) {
       requireContract(snapshot.previous === (names[index - 1] ?? null), unknown);
       const current = snapshot.state as State;
       if (!validIntent(latest, current)) consistent = false;
+      if (!validFirstAdmission(latest, current, recorded)) consistent = false;
       // A damaged tail may omit or redirect the owner. Withdrawal still
       // needs the original destinations and their independent snapshot pins.
       if (index === 0) enrollment = current.preparation;

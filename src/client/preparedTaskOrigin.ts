@@ -19,7 +19,6 @@ import {
   fixedAssignment,
   preparedOwner,
   readPreparedHistory,
-  reportedDelivery,
   reservedDispatch,
   trialQueue,
   timedReceipt,
@@ -268,10 +267,7 @@ export async function readWithPreparedOrigin<T>(
       if (requiresLegacyInput) return unavailable;
       const { origin, withdrawal, directory, entry, observation } = selected;
       const timed = withdrawal === null ? null : timedReceipt(directory + '.time', withdrawal);
-      const delivery = reportedDelivery(
-        entry.state,
-        observation.delivery === 'absent' ? 'unknown' : observation.delivery,
-      );
+      const delivery = observation.delivery === 'absent' ? 'unknown' : observation.delivery;
       const progress = origin.assignment.instance ? ({ delivery } as const) : {};
       return {
         status: 'incomplete',
