@@ -14,6 +14,7 @@ import {
   type scopedTaskPolicy,
 } from '../adapters/project/taskBackend.js';
 import type { ArtifactRef } from '../contracts/preparation.js';
+import { isPreparedWithdrawal, type PreparedWithdrawal } from '../contracts/preparedWithdrawal.js';
 import { exactFields, identifier, object, requireContract, text } from '../contracts/project.js';
 import { dispatchFingerprint } from '../adapters/project/taskDispatchTransport.js';
 import type { StartScope } from './taskStartRevocation.js';
@@ -84,12 +85,14 @@ export type StartReport = {
 // v1 did not rule out Reset in extended descriptions and task failures.
 export const runEvidenceVersion = 2;
 export type State = {
+  withdrawalIntent?: PreparedWithdrawal;
   events?: {
     version: 1 | typeof runEvidenceVersion;
     receipt: string;
     terms: { daysAfterClosure: number; terms: string };
     start: ArtifactRef;
     end: ArtifactRef | null;
+    heldHistory?: ArtifactRef[];
     closure: {
       status: number;
       historyLength: string;
@@ -279,6 +282,50 @@ export function fixedAssignment(
 
 export type PreparedAssignment = ReturnType<typeof fixedAssignment>;
 
+export function preparedWithdrawal(state: State): PreparedWithdrawal {
+  const { assignment, reservation, binding, receipt, origin } = state;
+  requireContract(
+    state.preparation?.version === verifiedEvidenceVersion &&
+      assignment?.kind === 'prepared-task-assignment/2' &&
+      origin !== undefined &&
+      reservation !== null &&
+      receipt !== null &&
+      receipt.mayHaveSent === true &&
+      receipt.startNonce === reservation.startNonce &&
+      same(receipt.binding, binding) &&
+      same(receipt.admission, reservation.admission),
+    conflict,
+  );
+  const command: PreparedWithdrawal = {
+    version: 1,
+    workflowId: binding.target.workflowId,
+    runId: origin.runId,
+    reservation: text(object(assignment.options.args[0]).reservation),
+    startNonce: reservation.startNonce,
+    withdrawalSha256: digest(JSON.stringify(receipt)),
+  };
+  requireContract(isPreparedWithdrawal(command), conflict);
+  return command;
+}
+
+export function preparedWithdrawalRequestId(command: PreparedWithdrawal) {
+  return digest(JSON.stringify(command));
+}
+
+// The first intent consumes the only send. It must extend an already
+// recorded origin and withdrawal without changing any other evidence.
+function validIntent(previous: State | undefined, current: State) {
+  if (previous?.withdrawalIntent !== undefined)
+    return same(previous.withdrawalIntent, current.withdrawalIntent);
+  if (current.withdrawalIntent === undefined) return true;
+  try {
+    const { withdrawalIntent, ...rest } = current;
+    return same(previous, rest) && same(withdrawalIntent, preparedWithdrawal(current));
+  } catch {
+    return false;
+  }
+}
+
 export function preparedOwner(directory: string, evidence: Evidence) {
   const { binding: task } = evidence.policy.scope;
   return {
@@ -353,6 +400,7 @@ function inspectHistory(directory: string, durable: boolean) {
       const snapshot = object(JSON.parse(bytes.toString()) as unknown);
       requireContract(snapshot.previous === (names[index - 1] ?? null), unknown);
       const current = snapshot.state as State;
+      if (!validIntent(latest, current)) consistent = false;
       // A damaged tail may omit or redirect the owner. Withdrawal still
       // needs the original destinations and their independent snapshot pins.
       if (index === 0) enrollment = current.preparation;
@@ -376,6 +424,11 @@ function inspectHistory(directory: string, durable: boolean) {
         prior === null ||
         (current.events !== undefined &&
           (recorded === undefined ||
+            (current.events.heldHistory !== undefined &&
+              (current.events.version !== runEvidenceVersion ||
+                current.events.end === null ||
+                current.withdrawalIntent === undefined ||
+                !Array.isArray(current.events.heldHistory))) ||
             current.events.receipt !== recorded ||
             current.events.end === undefined ||
             current.events.closure === undefined ||
