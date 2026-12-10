@@ -8393,7 +8393,6 @@ describe('host preparation', () => {
   // Count each wire request before forwarding. Suppress the successful payload
   // and return retryable UNAVAILABLE to the SDK only after the server commits.
   async function lostReplyBoundary(address: string) {
-    const upstream = http2.connect('http://' + address);
     const server = http2.createServer();
     const sessions = new Set<http2.ServerHttp2Session>();
     const starts: string[] = [];
@@ -8412,9 +8411,19 @@ describe('host preparation', () => {
       const lose = start || signal;
       if (start) starts.push(path);
       if (signal) signals.push(path);
+      // The server may retire a session while another host process restarts.
+      // Give each RPC its own session and forward it exactly once.
+      const upstream = http2.connect('http://' + address);
+      const fail = () => stream.close(http2.constants.NGHTTP2_INTERNAL_ERROR);
+      upstream.on('error', fail);
+      stream.on('error', () => upstream.destroy());
+      stream.once('close', () => upstream.destroy());
       const destination = upstream.request({ ...headers, ':authority': address });
       let trailers: http2.IncomingHttpHeaders = {};
-      destination.on('response', (response) => stream.respond(response, { waitForTrailers: true }));
+      destination.on('response', (response) => {
+        if (!stream.closed && !stream.destroyed)
+          stream.respond(response, { waitForTrailers: true });
+      });
       destination.on('trailers', (value) => {
         trailers = value;
       });
@@ -8424,7 +8433,7 @@ describe('host preparation', () => {
           stream.sendTrailers({ 'grpc-status': '14', 'grpc-message': 'lost SDK response' });
         } else stream.sendTrailers(trailers);
       });
-      destination.on('error', (error) => stream.destroy(error));
+      destination.on('error', fail);
       stream.pipe(destination);
       if (lose) destination.resume().on('end', () => stream.end());
       else destination.pipe(stream);
@@ -8438,7 +8447,6 @@ describe('host preparation', () => {
       signals,
       discardedSignals,
       async close() {
-        upstream.destroy();
         for (const session of sessions) session.destroy();
         server.close();
         await once(server, 'close');
@@ -8873,6 +8881,41 @@ describe('host preparation', () => {
   );
 
   if (process.env.AW_PREPARED_TRIAL_SDK === '1') {
+    it('forwards a later request once after the trial server retires its session', async () => {
+      const received: string[] = [];
+      const server = http2.createServer();
+      server.on('stream', (incoming, headers) => {
+        const stream = incoming as http2.ServerHttp2Stream;
+        received.push(String(headers[':path']));
+        stream.respond({ ':status': 200 }, { waitForTrailers: true });
+        stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+        stream.session!.goaway();
+        stream.end();
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = '127.0.0.1:' + (server.address() as { port: number }).port;
+      const wire = await lostReplyBoundary(address);
+      const client = http2.connect('http://' + wire.address);
+      try {
+        for (const path of ['/StartWorkflowExecution', '/SignalWorkflowExecution']) {
+          const request = client.request({ ':path': path });
+          const trailers = once(request, 'trailers');
+          request.end();
+          request.resume();
+          expect((await trailers)[0]).toMatchObject({ 'grpc-status': '14' });
+        }
+        expect(received).toEqual(['/StartWorkflowExecution', '/SignalWorkflowExecution']);
+        expect(wire.discarded).toEqual(['0']);
+        expect(wire.discardedSignals).toEqual(['0']);
+      } finally {
+        client.destroy();
+        await wire.close();
+        server.close();
+        await once(server, 'close');
+      }
+    }, 5000);
+
     function readTrialCli(
       t: Awaited<ReturnType<typeof verifiedInputs>>,
       receipt: string,
@@ -8957,19 +9000,22 @@ describe('host preparation', () => {
           },
         );
       const read = () => readPreparedHistory(historyDirectory(paths.directory));
+      async function expectExit(mode: string, code: number) {
+        const failure = await invoke(mode).then(
+          () => {
+            throw new Error('expected host exit during ' + mode);
+          },
+          (error: { code: number; stderr: string }) => error,
+        );
+        expect(failure.code, failure.stderr).toBe(code);
+        return failure.stderr;
+      }
       const original = read();
-      await expect(invoke('interrupt')).rejects.toMatchObject({ code: 73 });
+      await expectExit('interrupt', 73);
       expect(read().names).toEqual(original.names);
       expect(existsSync(file + '.actions')).toBe(false);
       unlinkSync(join(copy, 'limit'));
-      const missing = await invoke('missing-limit').then(
-        () => {
-          throw new Error('opened damaged budget');
-        },
-        (error: { code: number; stderr: string }) => error,
-      );
-      expect(missing.code).toBe(1);
-      expect(missing.stderr).toMatch(/ENOENT.*damaged-credits\/limit/u);
+      expect(await expectExit('missing-limit', 1)).toMatch(/ENOENT.*damaged-credits\/limit/u);
       expect(existsSync(join(copy, 'limit'))).toBe(false);
       expect(read().names).toEqual(original.names);
       expect(existsSync(file + '.actions')).toBe(false);
@@ -8979,7 +9025,7 @@ describe('host preparation', () => {
       expect(staleDenied).toBe('task-template-approval-superseded');
       expect(read().state.firstAdmission).toBeUndefined();
       expect(existsSync(file + '.actions')).toBe(false);
-      await expect(invoke('lose')).rejects.toMatchObject({ code: 74 });
+      await expectExit('lose', 74);
       const first = read().state.firstAdmission;
       expect(first).toMatchObject({
         receipt,
