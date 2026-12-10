@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { lstatSync, mkdirSync, renameSync } from 'node:fs';
+import { mkdirSync, renameSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import type {
@@ -89,6 +89,7 @@ import { withFirstTaskBudget, type FirstTaskBudget } from './taskBudget.js';
 import { checkDispatchInstance, type DispatchInstanceState } from './dispatchInstance.js';
 import {
   hasHostPreparation,
+  hasQuiescenceMarker,
   hostPreparationDirectory,
   withAdmissionLock,
   withPolicyAdmissionLock,
@@ -208,10 +209,7 @@ export function hostStartAdmission(settings: {
   const { timing } = journal;
   const preview = revocationPreview(binding);
   function requireOpen() {
-    requireContract(
-      lstatSync(join(root, 'quiesced'), { throwIfNoEntry: false }) === undefined,
-      'task-dispatch-quiesced',
-    );
+    requireContract(!hasQuiescenceMarker(root), 'task-dispatch-quiesced');
   }
   function locked<T>(run: () => T) {
     return withAdmissionLock(root, run);

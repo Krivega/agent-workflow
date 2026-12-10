@@ -2701,6 +2701,13 @@ it('checks the signed template at the host before reservation and again before t
     body: { error: 'task-chat-temporal-preview-changed' },
   });
   expect(existsSync(join(f.home, 'backend-assignments'))).toBe(false);
+  const sender = join(f.root, 'dispatch-journal');
+  const closed = join(sender, 'quiesced');
+  const quiesced = { status: 403, body: { error: 'task-dispatch-quiesced' } };
+  symlinkSync('missing', closed);
+  expect(await reserve(input)).toEqual(quiesced);
+  expect(existsSync(join(f.home, 'backend-assignments'))).toBe(false);
+  unlinkSync(closed);
   expect((await reserve(input)).status).toBe(200);
 
   const workflowId = 'aw/task/neutral/one';
@@ -2742,9 +2749,13 @@ it('checks the signed template at the host before reservation and again before t
   ).toEqual({ status: 403, body: { error: 'task-template-input-binding' } });
   const grant = await dispatch('/issue-start', payload);
   expect(grant.status).toBe(200);
+  symlinkSync('missing', closed);
+  expect(await dispatch('/issue-start', payload)).toEqual(quiesced);
+  expect(await dispatch('/start', { ...payload, grant: grant.body })).toEqual(quiesced);
+  expect(transport.start).not.toHaveBeenCalled();
+  unlinkSync(closed);
   // A surviving sender record must also stop old grants and the early
   // recovery branch, even if the assignment-side inventory was rolled back.
-  const sender = join(f.root, 'dispatch-journal');
   const marker = join(sender, 'start-v2-' + digest(JSON.stringify(['neutral', 'one'])) + '.stop');
   writeFileSync(marker, 'retained prohibition');
   const denied = { status: 403, body: { error: 'task-dispatch-refused' } };
@@ -2843,10 +2854,13 @@ it('checks the signed template at the host before reservation and again before t
       body: { request, runId },
     });
   };
+  symlinkSync('missing', closed);
   await recover();
   const recorded = readFileSync(receipt);
   unlinkSync(receipt);
   await recover();
+  expect(transport.start).toHaveBeenCalledOnce();
+  unlinkSync(closed);
   expect(readFileSync(receipt)).toEqual(recorded);
   transport.lazy.mockReturnValue(connection);
   writeFileSync(planPath, Buffer.concat([plan, Buffer.from('\n')]));
@@ -8189,6 +8203,20 @@ describe('host preparation', () => {
     expect(quiesceTaskDispatch(root)).toEqual({ status: 'quiesced', pending: [] });
     unlinkSync(join(root, stem + '.run.json'));
     expect(quiesceTaskDispatch(root).status).toBe('unknown');
+  });
+
+  it('requires the original quiescence marker before confirming a policy stop', async () => {
+    const t = await setup(false);
+    const root = t.base.directory;
+    const marker = join(root, 'quiesced');
+    expect(quiesceTaskDispatch(root).status).toBe('quiesced');
+    renameSync(marker, marker + '.saved');
+    symlinkSync(marker + '.saved', marker);
+    expect(() => quiesceTaskDispatch(root)).toThrow();
+    unlinkSync(marker);
+    writeFileSync(marker, 'damaged');
+    expect(() => quiesceTaskDispatch(root)).toThrow();
+    expect(readFileSync(marker, 'utf8')).toBe('damaged');
   });
 
   it('requires the independent inventory before creating a preparation on read-only common Git', async () => {

@@ -79,6 +79,7 @@ import { takeTaskRecoveryLock } from '../adapters/project/taskPermissionLock.js'
 import { assertNoUnretiredDispatchReader } from './taskDispatchReaders.js';
 import {
   hasHostPreparation,
+  hasQuiescenceMarker,
   hostPreparationDirectory,
   takeAdmissionLock,
   withAdmissionLock,
@@ -185,11 +186,20 @@ function permits(right: Rights, operation: 'start' | 'terminate' | TaskDispatchC
   return allowed?.includes(operation.name) === true;
 }
 
+const quiescenceMarker = Buffer.from('task-dispatch-quiesced/1\n');
+
+function confirmedQuiescence(root: string) {
+  return (
+    hasQuiescenceMarker(root) && readPrivateFile(join(root, 'quiesced')).equals(quiescenceMarker)
+  );
+}
+
 export function quiesceTaskDispatch(directory: string) {
   const root = privateDirectory(directory);
   return withAdmissionLock(root, () => {
     const closed = join(root, 'quiesced');
-    if (!existsSync(closed)) publishFile(closed, Buffer.from('task-dispatch-quiesced/1\n'));
+    if (!hasQuiescenceMarker(root)) publishFile(closed, quiescenceMarker);
+    requireContract(confirmedQuiescence(root), 'task-dispatch-not-quiesced');
     const pending = pendingDispatches(root);
     return { status: pending.length === 0 ? 'quiesced' : 'unknown', pending } as const;
   });
@@ -248,7 +258,7 @@ export function reopenTaskDispatch(directory: string, workspace: string, expecte
       'task-dispatch-policy-transition-unknown',
     );
     const marker = join(root, 'quiesced');
-    requireContract(existsSync(marker), 'task-dispatch-not-quiesced');
+    requireContract(confirmedQuiescence(root), 'task-dispatch-not-quiesced');
     checkLock();
     renameSync(marker, join(root, 'opened-' + randomBytes(16).toString('hex')));
     syncDirectory(root);
@@ -288,7 +298,7 @@ export function changeTaskDispatchPolicy(settings: {
   const root = privateDirectory(settings.dispatchDirectory);
   return withPolicyAdmissionLock(root, settings.workspace, (checkLock) => {
     requireContract(
-      existsSync(join(root, 'quiesced')) && pendingDispatches(root).length === 0,
+      confirmedQuiescence(root) && pendingDispatches(root).length === 0,
       'task-dispatch-policy-transition-unknown',
     );
     const lock = takeTaskRecoveryLock(join(settings.workerDirectory, 'host-recovery-lock'));
@@ -622,7 +632,7 @@ export function createTaskDispatchService(settings: {
   }
   function requireAdmission(requested: Start) {
     requireContract(
-      !existsSync(join(root, 'quiesced')) || existsSync(file(requested) + '.intent.json'),
+      !hasQuiescenceMarker(root) || existsSync(file(requested) + '.intent.json'),
       'task-dispatch-quiesced',
     );
   }
@@ -821,7 +831,7 @@ export function createTaskDispatchService(settings: {
       const { registration, authority } = entry;
       const card = relativePath(data.card);
       const assertOpen = () => {
-        requireContract(!existsSync(join(root, 'quiesced')) && allowed(), 'task-dispatch-quiesced');
+        requireContract(!hasQuiescenceMarker(root) && allowed(), 'task-dispatch-quiesced');
         const active = taskBackendPolicy(registration.workspaceRoot);
         requireContract(active?.bindings !== undefined, 'task-dispatch-policy-required');
         const trusted = object(
@@ -954,7 +964,7 @@ export function createTaskDispatchService(settings: {
         compatibleOrigin(registration, requested);
         const existing = readIntent(path, requested);
         if (existing?.mayHaveSent) return existing;
-        requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');
+        requireContract(!hasQuiescenceMarker(root), 'task-dispatch-quiesced');
         if (local !== undefined && localTaskQueues === 'readerHost') {
           requireContract(
             policy.get(requested.target.projectId)!.registration === registration,
