@@ -8567,113 +8567,478 @@ describe('host preparation', () => {
     });
   }
 
-  // Explicit service profile. Ordinary unit runs must never start a server.
-  it('retains the complete held Run proof across loss of read keys and rejects a missing signal', async () => {
-    const { recordedRun } = await import('../../src/client/preparedRunEvidence.js');
-    const { preparedWithdrawal } = await import('../../src/client/preparedTaskJournal.js');
-    const { hostJournal } = await import('../../src/worker/hostStartAdmission.js');
+  it('proves only a stable open original history before first admission', async () => {
+    const { recordedRun, verifyFirstAdmissionHistory } =
+      await import('../../src/client/preparedRunEvidence.js');
     const t = await verifiedTrialFixture();
     const mock = trialClient(t);
     const sender = t.reopen(mock.client);
     await sender.send(t.nonce, t.deadline());
     const receipt = (await sender.record(t.nonce)).receipt!;
     const key = [t.f.workspace, t.a.projectId, t.a.taskId, receipt] as const;
-    await capturePreparedRun(...key);
-    t.open().accept(t.f.agree(t.revoke, 'withdraw'));
-    const run = recordedRun(...key);
-    const intent = preparedWithdrawal(run.entry.state);
-    hostJournal(run.directory).append(
-      run.entry.names,
-      { ...run.entry.state, withdrawalIntent: intent },
-      (name) => pinPreparedTask(run.home, run.owner, name, false),
-      false,
-    );
-    const events = [(await mock.history()).events[0]!, ...withdrawalEvents(intent)];
-    const description = mock.getHandle().describe();
-    const info = description.raw.workflowExecutionInfo;
-    const read = () =>
-      readPreparedLocalTask(t.f.workspace, t.config, mock.first.workflowId, 'status', receipt);
-    const reordered = [events[0]!, { ...events[2]!, eventId: 2 }, { ...events[1]!, eventId: 3 }];
-    const snapshots = [events.slice(0, 3), reordered, events.slice(0, 2), events.slice(0, 4)];
-    let history = snapshots[0]!;
-    Object.assign(mock.client.workflow, {
-      getHandle: (_id: string, runId?: string) => {
-        if (runId) history = snapshots.shift()!;
-        return {
-          fetchHistory: async () => ({ events: history }),
-          describe: async () => ({
-            ...description,
-            raw: { workflowExecutionInfo: { ...info, historyLength: history.length } },
-          }),
-        };
-      },
-    });
-    // Both histories contain the signal, but disagree about its position.
-    expect(await read()).toMatchObject({ status: 'unknown' });
-    // A later Workflow Task may extend the same signal prefix.
-    expect(await read()).toMatchObject({
-      revocation: {
-        delivery: 'received',
-        message: expect.stringContaining('Temporal записал запрет') as unknown,
-      },
-    });
+    const prove = () => verifyFirstAdmissionHistory(recordedRun(...key), t.deadline());
+    const { History, HistoryEvent } = proto.temporal.api.history.v1;
+    const { EventType: E } = proto.temporal.api.enums.v1;
+    const first = (await mock.history()).events[0]!;
+    const scheduled = {
+      eventId: 2,
+      eventType: E.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
+      workflowTaskScheduledEventAttributes: {},
+    };
+    const started = {
+      eventId: 3,
+      eventType: E.EVENT_TYPE_WORKFLOW_TASK_STARTED,
+      workflowTaskStartedEventAttributes: { scheduledEventId: 2 },
+    };
+    const completed = {
+      eventId: 4,
+      eventType: E.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
+      workflowTaskCompletedEventAttributes: { scheduledEventId: 2, startedEventId: 3 },
+    };
+    const clean = [first, scheduled, started, completed].map((e) => HistoryEvent.fromObject(e));
+    const proof = {
+      lastEventId: 4,
+      sha256: digest(History.encode({ events: clean }).finish()),
+    };
+    const description = mock.getHandle().describe().raw;
+    const info = description.workflowExecutionInfo;
+    let events = clean;
+    const afterRead = vi.fn();
     Object.assign(mock.client.workflow, {
       getHandle: () => ({
-        fetchHistory: async () => ({ events }),
-        describe: async () => ({
-          ...description,
-          status: { name: 'COMPLETED' },
+        fetchHistory: async () => {
+          const current = events;
+          afterRead();
+          return { events: current };
+        },
+        describe: () => ({
           raw: {
-            workflowExecutionInfo: {
-              ...info,
-              status: 2,
-              closeTime: events.at(-1)!.eventTime,
-              historyLength: events.length,
-            },
+            ...description,
+            workflowExecutionInfo: { ...info, historyLength: events.length },
           },
         }),
       }),
     });
-    const ended = { status: 'ended', delivery: 'held-run-ended', retain: true };
+    await expect(prove()).resolves.toEqual(proof);
     await capturePreparedRun(...key);
-    expect(readPreparedRetention(...key, 0)).toMatchObject(ended);
-    const pinned = recordedRun(...key);
-    const signal = pinned.entry.state.events!.heldHistory![0]!;
-    await capturePreparedRun(...key);
-    expect(recordedRun(...key).entry.names).toEqual(pinned.entry.names);
-    expect(await read()).toMatchObject({
-      revocation: {
-        delivery: 'held-run-ended',
-        message: expect.stringContaining('исходный Run принял запрет и завершился') as unknown,
+    await expect(prove()).resolves.toEqual(proof);
+    for (const extra of [
+      { eventType: E.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED, activityTaskScheduledEventAttributes: {} },
+      {
+        eventType: E.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+        workflowExecutionSignaledEventAttributes: {},
       },
+      { ...started, workflowTaskStartedEventAttributes: { scheduledEventId: 9 } },
+      { ...scheduled, eventId: 3 },
+      { ...scheduled, markerRecordedEventAttributes: {} },
+    ]) {
+      events = [clean[0]!, HistoryEvent.fromObject({ eventId: 2, ...extra })];
+      await expect(prove()).rejects.toThrow();
+    }
+    events = clean;
+    Object.assign(description, { workflowExtendedInfo: { resetRunId: 'other' } });
+    await expect(prove()).rejects.toThrow();
+    Reflect.deleteProperty(description, 'workflowExtendedInfo');
+    for (const key of [
+      'pendingActivities',
+      'pendingChildren',
+      'pendingNexusOperations',
+      'callbacks',
+    ]) {
+      Object.assign(description, { [key]: [{}] });
+      await expect(prove()).rejects.toThrow();
+      Reflect.deleteProperty(description, key);
+    }
+    const changed = [...clean];
+    changed[1] = HistoryEvent.fromObject({ ...scheduled, version: 1 });
+    afterRead.mockImplementationOnce(() => {
+      events = changed;
     });
-    // The same start, signal and completion cannot replace a different
-    // intervening Workflow Task in the independently pinned history.
-    const task = events[2]!;
-    const originalTime = task.eventTime!;
-    task.eventTime = events[0]!.eventTime!;
-    expect(await read()).toMatchObject({ status: 'unknown' });
-    await expect(capturePreparedRun(...key)).rejects.toThrow();
-    task.eventTime = originalTime;
-    const file = join(run.root, signal.sha256);
+    await expect(prove()).rejects.toThrow();
+    expect((await prove()).sha256).not.toBe(proof.sha256);
+    const run = recordedRun(...key);
+    const file = join(run.root, run.entry.state.events!.start.sha256);
     renameSync(file, file + '.lost');
-    expect(await read()).toMatchObject({
-      revocation: { delivery: 'held-run-ended' },
-      report: {
-        issues: expect.arrayContaining(['Сохранённые события неполны или повреждены.']) as unknown,
-      },
-    });
-    expect(readPreparedRetention(...key, 0)).toMatchObject({ status: 'unknown', retain: true });
-    await expect(capturePreparedRun(...key)).rejects.toThrow();
+    await expect(prove()).rejects.toThrow();
     renameSync(file + '.lost', file);
-    unlinkSync(run.readRoute.route.registration.temporalReadTls!.key);
-    expect(readPreparedRetention(...key, 0)).toMatchObject(ended);
+
+    // Admission races capture. Its independently published proof covers a
+    // different intermediate event even though the recorded start agrees.
+    const { hostJournal } = await import('../../src/worker/hostStartAdmission.js');
+    const firstAdmission = {
+      ...firstProof(receipt, run.origin.runId, proof.sha256),
+      history: proof,
+    };
+    afterRead.mockImplementationOnce(() => {
+      hostJournal(run.directory).append(
+        run.entry.names,
+        { ...run.entry.state, firstAdmission },
+        (name) => pinPreparedTask(run.home, run.owner, name, false),
+        false,
+      );
+    });
+    await expect(capturePreparedRun(...key)).rejects.toThrow();
+    await expect(capturePreparedRun(...key)).rejects.toThrow();
+    events = clean.slice(0, 3);
+    await expect(capturePreparedRun(...key)).rejects.toThrow();
+    events = clean;
+    await capturePreparedRun(...key);
+    await expect(prove()).rejects.toThrow();
   });
 
+  function firstProof(receipt: string, runId: string, sha256: string) {
+    return {
+      receipt,
+      runId,
+      history: { lastEventId: 1, sha256 },
+      budget: { limit: 2, used: 1, required: 1, manifest: { bytes: 1, sha256: digest('budget') } },
+      progress: { firstNs: ['1', '2', '3'], lastNs: ['2', '3', '4'] },
+    };
+  }
+
+  it('rejects a damaged, replaced or erased first admission in the sender chain', async () => {
+    const { t, key, revoke } = await withdrawalFixture();
+    const { hostJournal } = await import('../../src/worker/hostStartAdmission.js');
+    const dir = historyDirectory(t.base.directory);
+    const proof = firstProof(key[3], t.read().state.origin!.runId, digest('history'));
+    function copy() {
+      const path = mkdtempSync(join(t.f.root, 'first-'));
+      cpSync(dir, path, { recursive: true });
+      for (const suffix of ['.head', '.stop'])
+        if (existsSync(dir + suffix)) cpSync(dir + suffix, path + suffix);
+      const journal = hostJournal(path);
+      return (first?: unknown, changed = false) => {
+        const { names, state } = journal.read();
+        if (changed) state.transcript += '.other';
+        journal.append(names, { ...state, firstAdmission: first } as typeof state, () => {}, false);
+        return journal.read().consistent;
+      };
+    }
+    for (const invalid of [
+      null,
+      { ...proof, extra: true },
+      { ...proof, receipt: 'foreign' },
+      { ...proof, runId: 'foreign' },
+      { ...proof, history: { ...proof.history, lastEventId: 0 } },
+      { ...proof, history: { ...proof.history, sha256: 'invalid' } },
+      ...[{ limit: 1.5 }, { used: -1 }, { required: 0 }, { required: 2 }, { manifest: {} }].map(
+        (change) => ({ ...proof, budget: { ...proof.budget, ...change } }),
+      ),
+      ...[
+        { firstNs: [] },
+        { lastNs: [] },
+        { firstNs: ['x', '2', '3'] },
+        { lastNs: ['1', '2', '3'] },
+      ].map((change) => ({ ...proof, progress: { ...proof.progress, ...change } })),
+    ])
+      expect(copy()(invalid)).toBe(false);
+    expect(copy()(proof, true)).toBe(false);
+    const append = copy();
+    expect(append(proof)).toBe(true);
+    expect(append(proof)).toBe(true);
+    expect(append()).toBe(false);
+    const replace = copy();
+    expect(replace(proof)).toBe(true);
+    expect(replace({ ...proof, history: { ...proof.history, lastEventId: 2 } })).toBe(false);
+    revoke();
+    expect(copy()(proof)).toBe(false);
+  });
+
+  it.each([false, true])(
+    'retains the complete held Run proof across loss of read keys and rejects a missing signal, admitted=%s',
+    async (admitted) => {
+      const { recordedRun } = await import('../../src/client/preparedRunEvidence.js');
+      const { preparedWithdrawal } = await import('../../src/client/preparedTaskJournal.js');
+      const { hostJournal } = await import('../../src/worker/hostStartAdmission.js');
+      const t = await verifiedTrialFixture();
+      const mock = trialClient(t);
+      const sender = t.reopen(mock.client);
+      await sender.send(t.nonce, t.deadline());
+      const receipt = (await sender.record(t.nonce)).receipt!;
+      const key = [t.f.workspace, t.a.projectId, t.a.taskId, receipt] as const;
+      await capturePreparedRun(...key);
+      if (admitted) {
+        const before = recordedRun(...key);
+        const { History } = proto.temporal.api.history.v1;
+        const history = History.encode(History.fromObject(await mock.history())).finish();
+        const firstAdmission = firstProof(
+          receipt,
+          before.origin.runId,
+          digest(Buffer.from(history)),
+        );
+        hostJournal(before.directory).append(
+          before.entry.names,
+          { ...before.entry.state, firstAdmission },
+          (name) => pinPreparedTask(before.home, before.owner, name, false),
+          false,
+        );
+      }
+      t.open().accept(t.f.agree(t.revoke, 'withdraw'));
+      const run = recordedRun(...key);
+      const intent = preparedWithdrawal(run.entry.state);
+      hostJournal(run.directory).append(
+        run.entry.names,
+        { ...run.entry.state, withdrawalIntent: intent },
+        (name) => pinPreparedTask(run.home, run.owner, name, false),
+        false,
+      );
+      const events = [(await mock.history()).events[0]!, ...withdrawalEvents(intent)];
+      const description = mock.getHandle().describe();
+      const info = description.raw.workflowExecutionInfo;
+      const read = () =>
+        readPreparedLocalTask(t.f.workspace, t.config, mock.first.workflowId, 'status', receipt);
+      const reordered = [events[0]!, { ...events[2]!, eventId: 2 }, { ...events[1]!, eventId: 3 }];
+      const snapshots = [events.slice(0, 3), reordered, events.slice(0, 2), events.slice(0, 4)];
+      let history = snapshots[0]!;
+      Object.assign(mock.client.workflow, {
+        getHandle: (_id: string, runId?: string) => {
+          if (runId) history = snapshots.shift()!;
+          return {
+            fetchHistory: async () => ({ events: history }),
+            describe: async () => ({
+              ...description,
+              raw: { workflowExecutionInfo: { ...info, historyLength: history.length } },
+            }),
+          };
+        },
+      });
+      // Both histories contain the signal, but disagree about its position.
+      expect(await read()).toMatchObject({ status: 'unknown' });
+      // A later Workflow Task may extend the same signal prefix.
+      expect(await read()).toMatchObject({
+        revocation: {
+          delivery: 'received',
+          message: expect.stringContaining('Temporal записал запрет') as unknown,
+        },
+      });
+      Object.assign(mock.client.workflow, {
+        getHandle: () => ({
+          fetchHistory: async () => ({ events }),
+          describe: async () => ({
+            ...description,
+            status: { name: 'COMPLETED' },
+            raw: {
+              workflowExecutionInfo: {
+                ...info,
+                status: 2,
+                closeTime: events.at(-1)!.eventTime,
+                historyLength: events.length,
+              },
+            },
+          }),
+        }),
+      });
+      const delivery = admitted ? 'run-ended-after-admission' : 'held-run-ended';
+      const admission = admitted ? { firstAdmission: 'recorded' } : {};
+      const ended = { status: 'ended', delivery, retain: true, ...admission };
+      expect(await capturePreparedRun(...key)).toMatchObject({ delivery, ...admission });
+      expect(readPreparedRetention(...key, 0)).toMatchObject(ended);
+      const pinned = recordedRun(...key);
+      const signal = pinned.entry.state.events!.heldHistory![0]!;
+      await capturePreparedRun(...key);
+      expect(recordedRun(...key).entry.names).toEqual(pinned.entry.names);
+      expect(await read()).toMatchObject({
+        ...admission,
+        revocation: {
+          delivery,
+          message: expect.stringContaining(
+            admitted ? 'первый допуск' : 'исходный Run принял запрет и завершился',
+          ) as unknown,
+        },
+      });
+      // The same start, signal and completion cannot replace a different
+      // intervening Workflow Task in the independently pinned history.
+      const task = events[2]!;
+      const originalTime = task.eventTime!;
+      task.eventTime = events[0]!.eventTime!;
+      expect(await read()).toMatchObject({ status: 'unknown' });
+      await expect(capturePreparedRun(...key)).rejects.toThrow();
+      task.eventTime = originalTime;
+      const file = join(run.root, signal.sha256);
+      renameSync(file, file + '.lost');
+      expect(await read()).toMatchObject({
+        revocation: { delivery },
+        report: {
+          issues: expect.arrayContaining([
+            'Сохранённые события неполны или повреждены.',
+          ]) as unknown,
+        },
+      });
+      expect(readPreparedRetention(...key, 0)).toMatchObject({ status: 'unknown', retain: true });
+      await expect(capturePreparedRun(...key)).rejects.toThrow();
+      renameSync(file + '.lost', file);
+      unlinkSync(run.readRoute.route.registration.temporalReadTls!.key);
+      expect(readPreparedRetention(...key, 0)).toMatchObject(ended);
+    },
+  );
+
   if (process.env.AW_PREPARED_TRIAL_SDK === '1') {
-    it.each([false, true])(
-      'reconciles a lost verified TLS dispatch through the registered read channel (template %s)',
-      async (template) => {
+    function readTrialCli(
+      t: Awaited<ReturnType<typeof verifiedInputs>>,
+      receipt: string,
+      action: 'status' | 'result',
+    ) {
+      return promisify(execFile)(
+        process.execPath,
+        [
+          fileURLToPath(new URL('../../cli/entry.mjs', import.meta.url)),
+          'task-chat',
+          action,
+          '--workflow-id',
+          t.base.scope.target.workflowId,
+          '--temporal-registration',
+          t.a.registration.path,
+          '--start-receipt',
+          receipt,
+        ],
+        {
+          cwd: t.f.workspace,
+          timeout: 15000,
+          env: { ...process.env, CODEX_HOME: t.f.root, CODEX_THREAD_ID: t.f.threadId },
+        },
+      ).then(
+        ({ stdout }) => ({ code: 0, stdout }),
+        ({ code, stdout }: { code: number; stdout: string }) => ({ code, stdout }),
+      );
+    }
+
+    async function exerciseFirstAdmission(
+      test: Awaited<ReturnType<typeof verifiedInputs>>,
+      paths: { directory: string; store: string; witness: string; genesis: string },
+      stale: ReturnType<typeof test.f.agree>,
+      runId: string,
+      receipt: string,
+    ) {
+      const { openReaderBudget } = await import('../../src/adapters/codex/readerBudget.js');
+      const { captureTaskBudget } = await import('../../src/worker/taskBudget.js');
+      const credits = join(test.f.root, 'first-credits');
+      const { binding } = openReaderBudget(credits, 1);
+      const previous = captureTaskBudget(binding, test.f.store, null).manifest;
+      // The destructive case has its own directory identity and witness.
+      // Keep that copy damaged throughout the successful original path.
+      const copy = join(test.f.root, 'damaged-credits');
+      cpSync(credits, copy, { recursive: true });
+      const damaged = {
+        credits: copy,
+        previous: captureTaskBudget(copy, test.f.store, null).manifest,
+      };
+      const file = join(test.f.root, 'first.json');
+      const consent = test.preparation.consent();
+      writeFileSync(
+        file,
+        JSON.stringify({
+          issuer: test.base.source.issuer,
+          transcript: test.base.transcript,
+          scope: test.base.scope,
+          artifactRoot: test.f.config.registration.artifactRoot,
+          paths,
+          authority: test.state,
+          actor: test.host.authenticatedActor(),
+          admission: test.f.input.startAdmission,
+          value: test.value,
+          consent,
+          stale: { ...consent, source: stale },
+          runId,
+          receipt,
+          credits,
+          previous,
+          damaged,
+        }),
+        { mode: 0o600 },
+      );
+      const invoke = (mode: string) =>
+        promisify(execFile)(
+          process.execPath,
+          ['--import', 'tsx', 'tests/temporal/preparedFirstAdmissionTrial.mjs', file, mode],
+          {
+            cwd: fileURLToPath(new URL('../../', import.meta.url)),
+            timeout: 130000,
+            env: { ...process.env, CODEX_THREAD_ID: test.f.threadId },
+          },
+        );
+      const read = () => readPreparedHistory(historyDirectory(paths.directory));
+      const original = read();
+      await expect(invoke('interrupt')).rejects.toMatchObject({ code: 73 });
+      expect(read().names).toEqual(original.names);
+      expect(existsSync(file + '.actions')).toBe(false);
+      unlinkSync(join(copy, 'limit'));
+      const missing = await invoke('missing-limit').then(
+        () => {
+          throw new Error('opened damaged budget');
+        },
+        (error: { code: number; stderr: string }) => error,
+      );
+      expect(missing.code).toBe(1);
+      expect(missing.stderr).toMatch(/ENOENT.*damaged-credits\/limit/u);
+      expect(existsSync(join(copy, 'limit'))).toBe(false);
+      expect(read().names).toEqual(original.names);
+      expect(existsSync(file + '.actions')).toBe(false);
+      const { denied: staleDenied } = JSON.parse((await invoke('stale')).stdout) as {
+        denied: string;
+      };
+      expect(staleDenied).toBe('task-template-approval-superseded');
+      expect(read().state.firstAdmission).toBeUndefined();
+      expect(existsSync(file + '.actions')).toBe(false);
+      await expect(invoke('lose')).rejects.toMatchObject({ code: 74 });
+      const first = read().state.firstAdmission;
+      expect(first).toMatchObject({
+        receipt,
+        runId,
+        budget: { limit: 1, used: 0, required: 1, manifest: previous },
+      });
+      expect(first!.history.lastEventId).toBeGreaterThan(0);
+      expect(first!.history.sha256).toMatch(/^[a-f0-9]{64}$/u);
+      const { denied: repeatDenied } = JSON.parse((await invoke('repeat')).stdout) as {
+        denied: string;
+      };
+      expect(repeatDenied).toBe('task-dispatch-events-unknown');
+      expect(read().state.firstAdmission).toEqual(first);
+      const actions = readFileSync(file + '.actions', 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as unknown);
+      expect(actions).toEqual([first]);
+      const processes = readFileSync(file + '.processes', 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { mode: string; pid: number });
+      expect(processes.map(({ mode }) => mode)).toEqual([
+        'interrupt',
+        'missing-limit',
+        'stale',
+        'lose',
+        'repeat',
+      ]);
+      return {
+        processes,
+        interrupted: 73,
+        missingLimitRecreated: existsSync(join(copy, 'limit')),
+        staleDenied,
+        lostReply: 74,
+        repeatDenied,
+        actions: actions.length,
+        first,
+      };
+    }
+
+    it.each(
+      [false, true].flatMap((template) => [
+        {
+          template,
+          first: false,
+          title: 'reconciles a lost verified TLS dispatch through the registered read channel',
+        },
+        {
+          template,
+          first: true,
+          title: 'recovers verified first admission across host exits and delivers withdrawal',
+        },
+      ]),
+    )(
+      '$title (template $template)',
+      async ({ template, first }) => {
+        const expectedDelivery = first ? 'run-ended-after-admission' : 'held-run-ended';
+        const admissionStatus = first ? { firstAdmission: 'recorded' } : {};
         const sdk = await actualSdk;
         const { Worker } = await import('@temporalio/worker');
         const { stopWorker } = await import('../../src/worker/readerHost.js');
@@ -8780,6 +9145,12 @@ describe('host preparation', () => {
                 };
                 const admission = hostStartAdmission(enrolled);
                 const { revoke } = admission.registerVerifiedPreparation();
+                const stale = first
+                  ? test.f.agree(
+                      'Подтверждаю запуск задачи ' + test.a.taskId + ' ' + digest('old preview'),
+                      'old-approval',
+                    )
+                  : undefined;
                 await test.approve();
                 const nonce = await admission.reserveVerified(deadline());
                 const { service, fingerprint, rights } = await trialService(test, template);
@@ -8802,45 +9173,84 @@ describe('host preparation', () => {
                 expect(decision.mayHaveSent).toBe(true);
                 expect(decision.assignment?.instance?.receiptSha256).toBe(pin.receiptSha256);
                 expect(wire.discarded).toEqual(['0']);
-                rights.mockReturnValue([]);
-                // The authenticated Worker operator has no recovery assignment.
-                await expect(sender().recover(nonce)).rejects.toThrow(/unknown/);
-                test.state.operators = [];
-                expect(() => reopenStore().current()).toThrow();
-                const withdrawal = test.open().accept(test.f.agree(revoke, 'withdraw'));
-                expect(withdrawal).toMatchObject({ mayHaveSent: true, independentHold: true });
-                await expect(sender().send(nonce, deadline())).rejects.toThrow();
-                const found = await sender().inspect(nonce);
-                expect(found).toMatchObject({ revoked: true, receipt: null });
-                await expect(sender().record(nonce)).rejects.toThrow(/unknown/);
                 const recoveryRole = template ? 'operator' : 'owner';
-                auth.actor.mockReturnValue(template ? 'delegate' : test.state.policyOwner);
-                if (template) auth.decision.recoveryOperators.push('delegate');
-                auth.decision.decisionId = 'assigned';
-                auth.current.mockReturnValueOnce(auth.decision).mockReturnValueOnce({
-                  ...auth.decision,
-                  decisionId: 'revoked',
-                  policyOwner: 'other',
-                  recoveryOperators: [],
-                });
-                await expect(sender().recover(nonce)).rejects.toThrow(/unknown/);
-                expect(
-                  readPreparedHistory(historyDirectory(directory)).state.origin,
-                ).toBeUndefined();
-                auth.decision.decisionId = 'renewed';
-                const recorded = await sender().recover(nonce);
-                expect(recorded).toMatchObject({
-                  runId: found.runId,
-                  recovery: {
-                    role: recoveryRole,
-                    actor: auth.actor(),
-                    decision: { decisionId: auth.decision.decisionId },
-                  },
-                });
-                expect(await sender().recover(nonce)).toEqual(recorded);
-                expect(await sender().inspect(nonce)).toEqual(recorded);
-                await expect(sender().record(nonce)).rejects.toThrow(/unknown/);
-                expect(rights()).toEqual([]);
+                async function recoverAfterWithdrawal() {
+                  rights.mockReturnValue([]);
+                  // The authenticated Worker operator has no recovery assignment.
+                  await expect(sender().recover(nonce)).rejects.toThrow(/unknown/);
+                  test.state.operators = [];
+                  expect(() => reopenStore().current()).toThrow();
+                  const withdrawal = test.open().accept(test.f.agree(revoke, 'withdraw'));
+                  expect(withdrawal).toMatchObject({ mayHaveSent: true, independentHold: true });
+                  await expect(sender().send(nonce, deadline())).rejects.toThrow();
+                  const found = await sender().inspect(nonce);
+                  expect(found).toMatchObject({ revoked: true, receipt: null });
+                  await expect(sender().record(nonce)).rejects.toThrow(/unknown/);
+                  auth.actor.mockReturnValue(template ? 'delegate' : test.state.policyOwner);
+                  if (template) auth.decision.recoveryOperators.push('delegate');
+                  auth.decision.decisionId = 'assigned';
+                  auth.current.mockReturnValueOnce(auth.decision).mockReturnValueOnce({
+                    ...auth.decision,
+                    decisionId: 'revoked',
+                    policyOwner: 'other',
+                    recoveryOperators: [],
+                  });
+                  await expect(sender().recover(nonce)).rejects.toThrow(/unknown/);
+                  expect(
+                    readPreparedHistory(historyDirectory(directory)).state.origin,
+                  ).toBeUndefined();
+                  auth.decision.decisionId = 'renewed';
+                  const recorded = await sender().recover(nonce);
+                  expect(recorded).toMatchObject({
+                    runId: found.runId,
+                    recovery: {
+                      role: recoveryRole,
+                      actor: auth.actor(),
+                      decision: { decisionId: auth.decision.decisionId },
+                    },
+                  });
+                  expect(await sender().recover(nonce)).toEqual(recorded);
+                  expect(await sender().inspect(nonce)).toEqual(recorded);
+                  await expect(sender().record(nonce)).rejects.toThrow(/unknown/);
+                  expect(rights()).toEqual([]);
+                  return { recorded, withdrawal, admissionFacts: undefined };
+                }
+                async function withdrawAfterAdmission() {
+                  const recorded = await sender().record(nonce);
+                  const admissionFacts = await exerciseFirstAdmission(
+                    test,
+                    { ...paths, genesis },
+                    stale!,
+                    recorded.runId,
+                    recorded.receipt!,
+                  );
+                  const status = await readPreparedLocalTask(
+                    test.f.workspace,
+                    template ? test.f.config : test.f.ordinaryConfig,
+                    test.base.scope.target.workflowId,
+                    'status',
+                    recorded.receipt!,
+                  );
+                  const expected = {
+                    status: 'incomplete',
+                    runId: recorded.runId,
+                    receipt: recorded.receipt,
+                    revoked: false,
+                    executionStatus: 'RUNNING',
+                    firstAdmission: 'recorded',
+                  };
+                  expect(status).toMatchObject(expected);
+                  const cli = await readTrialCli(test, recorded.receipt!, 'status');
+                  expect(cli.code, cli.stdout).toBe(1);
+                  expect(JSON.parse(cli.stdout)).toMatchObject(expected);
+                  const withdrawal = test.open().accept(test.f.agree(revoke, 'withdraw'));
+                  expect(withdrawal).toMatchObject({ mayHaveSent: true, independentHold: true });
+                  await expect(sender().send(nonce, deadline())).rejects.toThrow();
+                  return { recorded, withdrawal, admissionFacts };
+                }
+                const { recorded, withdrawal, admissionFacts } = first
+                  ? await withdrawAfterAdmission()
+                  : await recoverAfterWithdrawal();
                 expect(wire.starts).toHaveLength(1);
                 const { runId } = recorded;
                 const receipt = recorded.receipt!;
@@ -8849,6 +9259,7 @@ describe('host preparation', () => {
                 const readKey = [t.f.workspace, t.a.projectId, t.a.taskId, receipt] as const;
                 await capturePreparedRun(...readKey);
                 expect(readPreparedRetention(...readKey, Date.now())).toMatchObject({
+                  ...admissionStatus,
                   status: 'started',
                   runId,
                   receipt,
@@ -8908,7 +9319,7 @@ describe('host preparation', () => {
                 const busyUntilEnd = controlBusy;
                 expect(busyUntilEnd).toBe(true);
                 const delivery = await deliver();
-                expect(delivery).toBe('held-run-ended');
+                expect(delivery).toBe(expectedDelivery);
                 releaseControl();
                 await control.result();
                 const history = await handle.fetchHistory();
@@ -8922,11 +9333,12 @@ describe('host preparation', () => {
                 await capturePreparedRun(...readKey);
                 const retained = readPreparedRetention(...readKey, Date.now());
                 expect(retained).toMatchObject({
+                  ...admissionStatus,
                   status: 'ended',
                   runId,
                   receipt,
                   retain: true,
-                  delivery: 'held-run-ended',
+                  delivery: expectedDelivery,
                 });
                 expect(
                   await readPreparedLocalTask(
@@ -8942,46 +9354,27 @@ describe('host preparation', () => {
                   receipt,
                   revoked: true,
                   executionStatus: 'COMPLETED',
-                  revocation: { delivery: 'held-run-ended' },
+                  revocation: { delivery: expectedDelivery },
+                  ...admissionStatus,
                 });
 
-                const cli = await promisify(execFile)(
-                  process.execPath,
-                  [
-                    fileURLToPath(new URL('../../cli/entry.mjs', import.meta.url)),
-                    'task-chat',
-                    'result',
-                    '--workflow-id',
-                    workflowId,
-                    '--temporal-registration',
-                    t.a.registration.path,
-                    '--start-receipt',
-                    receipt,
-                  ],
-                  {
-                    cwd: t.f.workspace,
-                    timeout: 15000,
-                    env: { ...process.env, CODEX_HOME: t.f.root, CODEX_THREAD_ID: t.f.threadId },
-                  },
-                ).then(
-                  ({ stdout }) => ({ code: 0, stdout }),
-                  ({ code, stdout }: { code: number; stdout: string }) => ({ code, stdout }),
-                );
+                const cli = await readTrialCli(t, receipt, 'result');
                 expect(cli.code, cli.stdout).toBe(1);
                 expect(JSON.parse(cli.stdout)).toMatchObject({
+                  ...admissionStatus,
                   status: 'incomplete',
                   runId,
                   receipt,
                   revoked: true,
                   executionStatus: 'COMPLETED',
-                  revocation: { delivery: 'held-run-ended' },
+                  revocation: { delivery: expectedDelivery },
                 });
-                expect(await deliver()).toBe('held-run-ended');
+                expect(await deliver()).toBe(expectedDelivery);
                 expect(wire.signals).toHaveLength(1);
                 expect(wire.starts).toHaveLength(1);
                 console.info(
                   JSON.stringify({
-                    verifiedDispatch: {
+                    [first ? 'verifiedFirstAdmission' : 'verifiedDispatch']: {
                       template,
                       beforeRestart,
                       delivery,
@@ -8992,8 +9385,10 @@ describe('host preparation', () => {
                       controlBusy: busyUntilEnd,
                       historyEvents: history.events!.map((event) => event.eventType),
                       workScheduled,
-                      recoveryRole: recorded.recovery!.role,
-                      startRestored: rights().some((right) => right.start),
+                      ...(admissionFacts ?? {
+                        recoveryRole: recorded.recovery!.role,
+                        startRestored: rights().some((right) => right.start),
+                      }),
                       cliExit: cli.code,
                       runId,
                       receipt,
@@ -9016,13 +9411,17 @@ describe('host preparation', () => {
                 expect(stops.every((result) => result.status === 'fulfilled')).toBe(true);
                 expect(results.every((result) => result.status === 'fulfilled')).toBe(true);
                 expect(workers.every((worker) => worker.getState() === 'STOPPED')).toBe(true);
-                console.info(JSON.stringify({ stopped: workers.length }));
+                console.info(
+                  JSON.stringify({ [first ? 'firstStopped' : 'stopped']: workers.length }),
+                );
               }
             },
           );
           expect(peers.every((peer) => peer.authorized && peer.protocol === 'h2')).toBe(true);
           expect(new Set(peers.map((peer) => peer.client)).size).toBe(3);
-          console.info(JSON.stringify({ verifiedTlsPeers: peers.length }));
+          console.info(
+            JSON.stringify({ [first ? 'firstTlsPeers' : 'verifiedTlsPeers']: peers.length }),
+          );
         } finally {
           try {
             await boundary?.close();
@@ -9031,7 +9430,7 @@ describe('host preparation', () => {
           }
         }
       },
-      450000,
+      900000,
     );
 
     it('captures primary events through real termination and reopens offline', async () => {
@@ -10706,5 +11105,223 @@ describe('host preparation', () => {
     expect(() => open().reserve()).toThrow('task-chat-temporal-preview-changed');
     f.agree('Отмена', 'later');
     expect(() => open().reserve()).toThrow('task-template-approval-superseded');
+  });
+
+  async function firstAdmissionFixture(template = false) {
+    const { openReaderBudget } = await import('../../src/adapters/codex/readerBudget.js');
+    const { captureTaskBudget } = await import('../../src/worker/taskBudget.js');
+    const t = await verifiedTrialFixture(template);
+    const wire = trialClient(t);
+    const sender = t.reopen(wire.client);
+    await sender.send(t.nonce, t.deadline());
+    const receipt = (await sender.record(t.nonce)).receipt!;
+    const ledger = openReaderBudget(join(t.f.root, 'turn-credits'), 2);
+    const snapshot = () => captureTaskBudget(ledger.binding, t.f.store, null).manifest;
+    const budget = { binding: ledger.binding, previous: snapshot(), required: 1 };
+    const firstBudget = vi.fn(() => budget);
+    const authorizeFirst = vi.fn(() => t.f.input.startAdmission);
+    const settings = {
+      ...t.base,
+      preparation: t.preparation,
+      currentInstance: t.current,
+      authorizeFirst,
+      firstBudget,
+    };
+    const openFirst = () => hostStartAdmission(settings);
+    return {
+      ...t,
+      ...wire,
+      receipt,
+      ledger,
+      snapshot,
+      budget,
+      settings,
+      firstBudget,
+      authorizeFirst,
+      openFirst,
+    };
+  }
+
+  describe('first verified admission', () => {
+    it.each([false, true])(
+      'admits once on the pinned Run after reopening (%s)',
+      async (template) => {
+        const t = await firstAdmissionFixture(template);
+        t.authorize.mockImplementation(() => {
+          throw new Error('the start grant was withdrawn');
+        });
+        t.add();
+        const begin = vi.fn(
+          (first: NonNullable<ReturnType<typeof t.read>['state']['firstAdmission']>) => {
+            expect(existsSync(join(t.base.directory, 'admission-lock'))).toBe(true);
+            expect(existsSync(join(t.budget.binding.directory, 'lock'))).toBe(true);
+            expect(t.read().state.firstAdmission).toEqual(first);
+            expect(first).toMatchObject({
+              receipt: t.receipt,
+              runId: t.runId,
+              history: { lastEventId: 1 },
+              budget: { limit: 2, used: 0, required: 1, manifest: t.budget.previous },
+            });
+            expect(first.history.sha256).toMatch(/^[0-9a-f]{64}$/u);
+            return 'accepted';
+          },
+        );
+        const admit = () => t.openFirst().admitFirstVerified(t.receipt, t.deadline(), begin);
+        expect(await admit()).toBe('accepted');
+        expect(t.authorizeFirst).toHaveBeenCalledWith(
+          t.read().state.binding,
+          expect.anything(),
+          t.runId,
+        );
+        expect(t.firstBudget).toHaveBeenCalledWith(t.runId);
+        await expect(admit()).rejects.toThrow();
+        expect(begin).toHaveBeenCalledOnce();
+        expect(t.start).toHaveBeenCalledOnce();
+      },
+    );
+
+    it('requires both independent host decisions and the pinned receipt', async () => {
+      const t = await firstAdmissionFixture();
+      const begin = vi.fn();
+      const admit = (gate = t.openFirst(), receipt = t.receipt) =>
+        gate.admitFirstVerified(receipt, t.deadline(), begin);
+      const { authorizeFirst, firstBudget, ...base } = t.settings;
+      await expect(admit(hostStartAdmission({ ...base, firstBudget }))).rejects.toThrow();
+      await expect(admit(hostStartAdmission({ ...base, authorizeFirst }))).rejects.toThrow();
+      await expect(admit(undefined, 'foreign')).rejects.toThrow();
+      t.authorizeFirst.mockReturnValueOnce(t.base.scope.summary);
+      await expect(admit()).rejects.toThrow();
+      t.state.operators = [];
+      await expect(admit()).rejects.toThrow();
+      expect(begin).not.toHaveBeenCalled();
+      expect(t.read().state.firstAdmission).toBeUndefined();
+    });
+
+    it('holds on exhausted, stale, unconfirmed or insufficient budget', async () => {
+      const t = await firstAdmissionFixture();
+      const begin = vi.fn();
+      const admit = () => t.openFirst().admitFirstVerified(t.receipt, t.deadline(), begin);
+      for (const required of [0, 0.1, 3]) {
+        t.budget.required = required;
+        await expect(admit()).rejects.toThrow();
+      }
+      t.budget.required = 1;
+      t.ledger.consume(digest('one'), digest('first'));
+      await expect(admit()).rejects.toThrow();
+      t.budget.previous = t.snapshot();
+      t.ledger.consume(digest('two'), digest('second'));
+      t.budget.previous = t.snapshot();
+      await expect(admit()).rejects.toThrow();
+      unlinkSync(join(t.budget.binding.directory, '1.credit'));
+      await expect(admit()).rejects.toThrow();
+      expect(begin).not.toHaveBeenCalled();
+      expect(t.read().state.firstAdmission).toBeUndefined();
+    });
+
+    it('refuses superseded consent', async () => {
+      const t = await firstAdmissionFixture(true);
+      const begin = vi.fn();
+      const admit = () => t.openFirst().admitFirstVerified(t.receipt, t.deadline(), begin);
+      t.f.agree('Другой запрос', 'later');
+      await expect(admit()).rejects.toThrow('task-template-approval-superseded');
+      expect(begin).not.toHaveBeenCalled();
+      expect(t.read().state.firstAdmission).toBeUndefined();
+    });
+
+    it('refuses a withdrawal received while reading history', async () => {
+      const t = await firstAdmissionFixture();
+      const begin = vi.fn();
+      const observed = await t.history();
+      t.history.mockImplementationOnce(async () => {
+        t.open().accept(t.f.agree(t.revoke, 'withdraw'));
+        return observed;
+      });
+      await expect(
+        t.openFirst().admitFirstVerified(t.receipt, t.deadline(), begin),
+      ).rejects.toThrow('task-dispatch-origin-unknown');
+      expect(t.read().state.receipt).not.toBeNull();
+      expect(begin).not.toHaveBeenCalled();
+      expect(t.read().state.firstAdmission).toBeUndefined();
+    });
+
+    it('computes available credits from the retained image even if the observer mutates its copy', async () => {
+      const t = await firstAdmissionFixture();
+      t.ledger.consume(digest('one'), digest('first'));
+      t.budget.previous = t.snapshot();
+      t.budget.required = 2;
+      const observe = t.budget.binding.observe;
+      t.budget.binding.observe = (record) => {
+        observe(record);
+        record.credits.length = 0;
+      };
+      const begin = vi.fn();
+      await expect(
+        t.openFirst().admitFirstVerified(t.receipt, t.deadline(), begin),
+      ).rejects.toThrow('reader-model-budget-exhausted');
+      expect(begin).not.toHaveBeenCalled();
+      expect(t.read().state.firstAdmission).toBeUndefined();
+    });
+
+    it('rechecks consent after observing the budget', async () => {
+      const t = await firstAdmissionFixture();
+      const begin = vi.fn();
+      const admit = () => t.openFirst().admitFirstVerified(t.receipt, t.deadline(), begin);
+      const observe = t.budget.binding.observe;
+      t.budget.binding.observe = (record) => {
+        observe(record);
+        t.f.agree('Другой запрос', 'later');
+      };
+      await expect(admit()).rejects.toThrow();
+      expect(begin).not.toHaveBeenCalled();
+      expect(t.read().state.firstAdmission).toBeUndefined();
+    });
+
+    it('rechecks the ledger after authority callbacks', async () => {
+      const t = await firstAdmissionFixture();
+      const begin = vi.fn();
+      const admit = () => t.openFirst().admitFirstVerified(t.receipt, t.deadline(), begin);
+      const consent = t.preparation.consent;
+      t.preparation.consent = () => {
+        unlinkSync(join(t.budget.binding.directory, 'limit'));
+        return consent();
+      };
+      await expect(admit()).rejects.toThrow();
+      expect(begin).not.toHaveBeenCalled();
+      expect(t.read().state.firstAdmission).toBeUndefined();
+    });
+
+    it('holds after an independent pin survives interruption before the sender write', async () => {
+      const t = await firstAdmissionFixture();
+      const begin = vi.fn();
+      const admit = () => t.openFirst().admitFirstVerified(t.receipt, t.deadline(), begin);
+      const directory = historyDirectory(t.base.directory);
+      const publish = artifactFiles.publishFile;
+      const interrupted = vi
+        .spyOn(artifactFiles, 'publishFile')
+        .mockImplementation((path, ...args) => {
+          if (dirname(path) === directory) throw new Error('sender interrupted');
+          return publish(path, ...args);
+        });
+      await expect(admit()).rejects.toThrow('sender interrupted');
+      interrupted.mockRestore();
+      expect(t.read().state.firstAdmission).toBeUndefined();
+      await expect(admit()).rejects.toThrow();
+      expect(begin).not.toHaveBeenCalled();
+    });
+
+    it('preserves the first decision when its reply is lost and refuses competing callers', async () => {
+      const t = await firstAdmissionFixture();
+      const begin = vi.fn(() => {
+        throw new Error('lost reply');
+      });
+      const admit = () => t.openFirst().admitFirstVerified(t.receipt, t.deadline(), begin);
+      const results = await Promise.allSettled([admit(), admit()]);
+      expect(results.map((result) => result.status)).toEqual(['rejected', 'rejected']);
+      expect(t.read().state.firstAdmission?.runId).toBe(t.runId);
+      await expect(admit()).rejects.toThrow();
+      expect(begin).toHaveBeenCalledOnce();
+      expect(t.open().accept(t.f.agree(t.revoke, 'withdraw')).independentHold).toBe(true);
+      expect(t.read().state.firstAdmission?.runId).toBe(t.runId);
+    });
   });
 });
