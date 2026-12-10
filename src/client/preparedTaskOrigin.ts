@@ -27,6 +27,7 @@ import {
   type PreparedReservation,
 } from './preparedTaskJournal.js';
 import { revocationMessage } from './taskStartRevocation.js';
+import { checkedWithdrawalIntent } from './preparedWithdrawal.js';
 import {
   ownerReport,
   preparedReadOptions,
@@ -168,7 +169,9 @@ function recordedOrigin(
 
 type Recorded = NonNullable<ReturnType<typeof recordedOrigin>>;
 
-async function readLive(client: Client, origin: Recorded['origin']) {
+type Intent = ReturnType<typeof checkedWithdrawalIntent>;
+
+async function readLive(client: Client, origin: Recorded['origin'], intent: Intent) {
   async function once() {
     const { description, events } = await verifyPreparedRoot(
       client,
@@ -176,7 +179,7 @@ async function readLive(client: Client, origin: Recorded['origin']) {
       origin.runId,
       false,
     );
-    const pair = await verifyLiveEvents(client, origin, events, description.raw);
+    const pair = await verifyLiveEvents(client, origin, events, description.raw, intent);
     requireContract(pair.status === description.status.name, unknown);
     return pair;
   }
@@ -190,19 +193,21 @@ async function observe<T>(
   route: Route,
   workflowId: string,
   receipt: string | undefined,
-  inspect: (client: Client, origin: Recorded['origin']) => Promise<T>,
+  inspect: (client: Client, origin: Recorded['origin'], intent: Intent) => Promise<T>,
 ) {
   const before = recordedOrigin(workspace, route, workflowId, receipt);
   if (before === null) return null;
   const { assignment } = before.origin;
+  const intent = checkedWithdrawalIntent(before.entry.state);
   const options = preparedReadOptions(before.readRoute);
   const observation = await withPreparedReader(assignment, options, (client, connection) =>
-    connection.withDeadline(Date.now() + 5000, () => inspect(client, before.origin)),
+    connection.withDeadline(Date.now() + 5000, () => inspect(client, before.origin, intent)),
   );
   const current = recordedOrigin(workspace, route, workflowId, before.origin.receipt);
   requireContract(
     current !== null &&
       same(before.origin, current.origin) &&
+      same(intent, checkedWithdrawalIntent(current.entry.state)) &&
       same(options, preparedReadOptions(current.readRoute)) &&
       same(before.entry.names, current.entry.names.slice(0, before.entry.names.length)) &&
       (before.withdrawal === null || same(before.withdrawal, current.withdrawal)),
@@ -255,6 +260,8 @@ export async function readWithPreparedOrigin<T>(
       if (requiresLegacyInput) return unavailable;
       const { origin, withdrawal, directory, entry, observation } = selected;
       const timed = withdrawal === null ? null : timedReceipt(directory + '.time', withdrawal);
+      const delivery = observation.delivery === 'absent' ? 'unknown' : observation.delivery;
+      const progress = origin.assignment.instance ? ({ delivery } as const) : {};
       return {
         status: 'incomplete',
         reason: 'task-prepared-state-incomplete',
@@ -270,7 +277,8 @@ export async function readWithPreparedOrigin<T>(
             : {
                 acceptedAtMs: timed.acceptedAtMs,
                 delayMs: timed.delayMs,
-                message: revocationMessage(timed, null),
+                ...progress,
+                message: revocationMessage({ ...timed, ...progress }, null),
               },
       } as const;
     }

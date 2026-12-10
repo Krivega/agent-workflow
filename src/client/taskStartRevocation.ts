@@ -29,6 +29,7 @@ export function revocationMessage(
     delayMs: number | null;
     mayHaveSent: boolean | null;
     startNonce: string | null;
+    delivery?: 'unknown' | 'received' | 'held-run-ended';
   } | null,
   waitedMs: number | null,
   pendingAction = 'Запуск ещё возможен.',
@@ -44,6 +45,22 @@ export function revocationMessage(
           : 'неизвестна, нет сопоставимых отметок времени сообщения и приёма';
   if (receipt === null)
     return `Приём отзыва хостом не подтверждён. Длительность ожидания ${delay}. ${pendingAction}`;
+  const accepted = `Хост принял отзыв. Задержка до приёма ${delay}. `;
+  if (receipt.delivery === 'held-run-ended')
+    return (
+      accepted +
+      'По истории Temporal исходный Run принял запрет и завершился до первого действия. Запрет сохраняется. Остановку других исполнителей проверьте отдельно.'
+    );
+  if (receipt.delivery === 'received')
+    return (
+      accepted +
+      'Temporal записал запрет в историю исходного Run. Завершение Run и остановка исполнителей пока не подтверждены.'
+    );
+  if (receipt.delivery === 'unknown')
+    return (
+      accepted +
+      'Доставка запрета в исходный Run и остановка исполнителей пока не подтверждены. Сверьте историю и журнал отправителя без повторного запуска.'
+    );
   const action =
     receipt.mayHaveSent === null
       ? 'Хост запретил новые действия. Неизвестно, была ли допущена отправка. Сверьте исход без повтора' +
@@ -52,5 +69,5 @@ export function revocationMessage(
       : receipt.mayHaveSent
         ? `Хост запретил новые действия. Сверьте исход отправки ${receipt.startNonce} без повтора и передайте запрет исполнителям. Остановка не подтверждена.`
         : 'Запуск запрещён. Отправка не допущена.';
-  return `Хост принял отзыв. Задержка до приёма ${delay}. ${action}`;
+  return accepted + action;
 }

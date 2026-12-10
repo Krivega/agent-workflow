@@ -1,0 +1,144 @@
+import { isDeepStrictEqual as same } from 'node:util';
+import { defaultPayloadConverter } from '@temporalio/common';
+import proto from '@temporalio/proto';
+import { requireContract } from '../contracts/project.js';
+import {
+  preparedWithdrawalSignal,
+  type PreparedWithdrawal,
+} from '../contracts/preparedWithdrawal.js';
+import {
+  preparedWithdrawal,
+  preparedWithdrawalRequestId,
+  type State,
+} from './preparedTaskJournal.js';
+
+const { Payload } = proto.temporal.api.common.v1;
+const { EventType: E } = proto.temporal.api.enums.v1;
+type Event = proto.temporal.api.history.v1.IHistoryEvent;
+
+export function checkedWithdrawalIntent(state: State) {
+  if (state.withdrawalIntent === undefined) return undefined;
+  const expected = preparedWithdrawal(state);
+  requireContract(same(expected, state.withdrawalIntent), 'task-dispatch-events-unknown');
+  return expected;
+}
+
+export function matches(payload: Parameters<typeof Payload.encode>[0] | undefined, value: unknown) {
+  return (
+    payload !== undefined &&
+    Buffer.from(Payload.encode(payload).finish()).equals(
+      Payload.encode(defaultPayloadConverter.toPayload(value)).finish(),
+    )
+  );
+}
+
+export function onlyAttributes(event: Event, key: string) {
+  return same(
+    Object.keys(event).filter(
+      (name) => name.endsWith('EventAttributes') && Reflect.get(event, name) != null,
+    ),
+    [key],
+  );
+}
+
+function matchesSignal(event: Event, expected: PreparedWithdrawal) {
+  const signal = event.workflowExecutionSignaledEventAttributes;
+  return (
+    signal?.signalName === preparedWithdrawalSignal &&
+    signal.identity === preparedWithdrawalSignal &&
+    signal.requestId === preparedWithdrawalRequestId(expected) &&
+    !signal.externalWorkflowExecution &&
+    !signal.skipGenerateWorkflowTask &&
+    Object.keys(signal.header?.fields ?? {}).length === 0 &&
+    signal.input?.payloads?.length === 1 &&
+    matches(signal.input.payloads[0], expected)
+  );
+}
+
+// The caller verifies the exact root, complete history and server description.
+// Only Workflow Tasks may surround the one signal. A result can acknowledge it
+// only if the task that produced the result started after the signal.
+export function withdrawalDelivery(
+  events: readonly Event[],
+  expected: PreparedWithdrawal,
+): 'unknown' | 'absent' | 'received' | 'held-run-ended' {
+  if (events[0]?.eventType !== E.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED) return 'unknown';
+  let received = 0;
+  let scheduled = 0;
+  let started = 0;
+  let acknowledgedTask = 0;
+  for (const [index, event] of events.entries()) {
+    const id = index + 1;
+    if (String(event.eventId) !== String(id)) return 'unknown';
+    switch (event.eventType) {
+      case E.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED:
+        if (id !== 1 || !onlyAttributes(event, 'workflowExecutionStartedEventAttributes'))
+          return 'unknown';
+        break;
+      case E.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED:
+        if (
+          received ||
+          !onlyAttributes(event, 'workflowExecutionSignaledEventAttributes') ||
+          !matchesSignal(event, expected)
+        )
+          return 'unknown';
+        received = id;
+        break;
+      case E.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED:
+        if (scheduled || !onlyAttributes(event, 'workflowTaskScheduledEventAttributes'))
+          return 'unknown';
+        scheduled = id;
+        break;
+      case E.EVENT_TYPE_WORKFLOW_TASK_STARTED:
+        if (
+          !scheduled ||
+          started ||
+          !onlyAttributes(event, 'workflowTaskStartedEventAttributes') ||
+          String(event.workflowTaskStartedEventAttributes!.scheduledEventId) !== String(scheduled)
+        )
+          return 'unknown';
+        started = id;
+        break;
+      case E.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT:
+      case E.EVENT_TYPE_WORKFLOW_TASK_COMPLETED: {
+        const completed = event.eventType === E.EVENT_TYPE_WORKFLOW_TASK_COMPLETED;
+        const key = completed
+          ? 'workflowTaskCompletedEventAttributes'
+          : 'workflowTaskTimedOutEventAttributes';
+        if (!scheduled || !onlyAttributes(event, key)) return 'unknown';
+        const task = event[key]!;
+        if (
+          String(task.scheduledEventId) !== String(scheduled) ||
+          String(task.startedEventId) !== String(started) ||
+          (completed && !started)
+        )
+          return 'unknown';
+        // A signal recorded during an already running task must be processed
+        // by a later task. The first event after completion is the only one
+        // that can close this held Run without intervening commands.
+        if (completed && received && started > received) acknowledgedTask = id;
+        scheduled = 0;
+        started = 0;
+        break;
+      }
+      case E.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED: {
+        const end = event.workflowExecutionCompletedEventAttributes;
+        if (
+          id !== events.length ||
+          !acknowledgedTask ||
+          acknowledgedTask !== id - 1 ||
+          !onlyAttributes(event, 'workflowExecutionCompletedEventAttributes') ||
+          String(end!.workflowTaskCompletedEventId) !== String(acknowledgedTask) ||
+          !!end!.newExecutionRunId ||
+          end!.result?.payloads?.length !== 1 ||
+          !matches(end!.result.payloads[0], { status: 'held-run-ended', withdrawal: expected })
+        )
+          return 'unknown';
+        return 'held-run-ended';
+      }
+      default:
+        return 'unknown';
+    }
+  }
+  return received ? 'received' : 'absent';
+}
