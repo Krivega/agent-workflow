@@ -139,26 +139,22 @@ export async function withPreparedReader<T>(
   }
 }
 
-export function recordedRun(workspace: string, projectId: string, taskId: string, receipt: string) {
+// Delivery needs the original assignment and its independent pins even
+// when a local copy of the owner's report has been lost.
+export function recordedAssignment(
+  workspace: string,
+  projectId: string,
+  taskId: string,
+  receipt: string,
+) {
   const stored = storedStartReport(workspace, projectId, taskId);
-  const { directory, entry, owner, report } = stored;
+  const { directory, entry, owner } = stored;
   const { state, names, decision, recorded } = entry;
   const { assignment, reservation, origin, binding } = state;
   checkReportParent(directory);
   excludeLegacy(stored.home, dirname(directory), binding);
-  // After first capture the independently pinned terms survive loss of the
-  // report texts. Surface that loss separately from execution provenance.
-  let startReportAvailable = true;
-  try {
-    startReportAvailable = confirmedTerms(report().summary);
-  } catch {
-    startReportAvailable = false;
-  }
   requireContract(
-    (state.events === undefined
-      ? startReportAvailable
-      : same(state.events.terms, reportAvailability)) &&
-      entry.detached === null &&
+    entry.detached === null &&
       owner.projectId === projectId &&
       owner.taskId === taskId &&
       binding.target.workflowId === 'aw/task/' + projectId + '/' + taskId &&
@@ -190,10 +186,26 @@ export function recordedRun(workspace: string, projectId: string, taskId: string
   return {
     ...stored,
     readRoute: { route, instance: assignedInstance(state.preparation!.version, reservation) },
-    startReportAvailable,
     origin: { assignment, decision, receipt, runId: text(origin.runId) },
     root: directory + '.events',
   };
+}
+export function recordedRun(workspace: string, projectId: string, taskId: string, receipt: string) {
+  const run = recordedAssignment(workspace, projectId, taskId, receipt);
+  const { events } = run.entry.state;
+  // After first capture the independently pinned terms survive loss of the
+  // report texts. Surface that loss separately from execution provenance.
+  let startReportAvailable = true;
+  try {
+    startReportAvailable = confirmedTerms(run.report().summary);
+  } catch {
+    startReportAvailable = false;
+  }
+  requireContract(
+    events === undefined ? startReportAvailable : same(events.terms, reportAvailability),
+    unknown,
+  );
+  return { ...run, startReportAvailable };
 }
 type Origin = ReturnType<typeof recordedRun>['origin'];
 
@@ -410,6 +422,19 @@ export async function verifyLiveEvents(
   const delivery = expected ? withdrawalDelivery(events, expected) : ('absent' as const);
   return {
     delivery,
+    // Two observations may span more Workflow Tasks. They must still
+    // agree on the entire prefix that established receipt of the signal.
+    receivedPrefix:
+      delivery === 'received'
+        ? events
+            .slice(
+              0,
+              events.findIndex(
+                (event) => event.eventType === E.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+              ) + 1,
+            )
+            .map(encode)
+        : undefined,
     heldHistory: delivery === 'held-run-ended' ? events.slice(1, -1).map(encode) : undefined,
     status: end?.status ?? ('RUNNING' as const),
     start: encode(first),
@@ -442,15 +467,21 @@ function eventRefs(refs: NonNullable<State['events']>) {
   return [refs.start, ...(refs.heldHistory ?? []), ...(refs.end === null ? [] : [refs.end])];
 }
 
-// A live observation may add the end but can never replace a pinned prefix.
-// Check again under the writer locks since another capture may have advanced.
+// Live history must agree with the pins even when the archive is unavailable.
+export function checkPinnedObservation(run: ReturnType<typeof recordedAssignment>, pair: LivePair) {
+  const prior = run.entry.state.events;
+  if (prior === undefined) return;
+  requireContract(prior.version === runEvidenceVersion, unknown);
+  matchPinned(prior, pair);
+}
+
+// Capture also requires all previously committed local bytes.
 export function checkRecordedEvents(run: ReturnType<typeof recordedRun>, pair: LivePair) {
+  checkPinnedObservation(run, pair);
   const prior = run.entry.state.events;
   if (prior === undefined) return;
   protectedPath(run.root, 'report');
   for (const ref of eventRefs(prior)) readEvent(run.root, ref);
-  requireContract(prior.version === runEvidenceVersion, unknown);
-  matchPinned(prior, pair);
 }
 
 function matchPinned(prior: NonNullable<State['events']>, pair: LivePair) {
