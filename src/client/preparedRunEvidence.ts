@@ -70,7 +70,7 @@ const endings = [
   ],
 ] as const;
 
-function timestamp(value: Event['eventTime']) {
+export function timestamp(value: Event['eventTime']) {
   requireContract(value != null, unknown);
   const seconds = String(value.seconds),
     nanos = value.nanos;
@@ -84,6 +84,16 @@ function timestamp(value: Event['eventTime']) {
     unknown,
   );
   return { seconds, nanos };
+}
+
+export function endingTimestamp(began: ReturnType<typeof timestamp>, end: Event['eventTime']) {
+  const time = timestamp(end);
+  requireContract(
+    Number(time.seconds) > Number(began.seconds) ||
+      (time.seconds === began.seconds && time.nanos >= began.nanos),
+    unknown,
+  );
+  return time;
 }
 
 function checkJournalFiles(directory: string, names: string[]) {
@@ -250,12 +260,7 @@ function verifyPair(origin: Origin, first: Event, last: Event | null) {
       !('retryState' in attributes && attributes.retryState === R.RETRY_STATE_IN_PROGRESS),
     unknown,
   );
-  const time = timestamp(last.eventTime);
-  requireContract(
-    Number(time.seconds) > Number(began.seconds) ||
-      (time.seconds === began.seconds && time.nanos >= began.nanos),
-    unknown,
-  );
+  const time = endingTimestamp(began, last.eventTime);
   return {
     began,
     end: { status: ending[3], code: ending[2], eventId: String(last.eventId), time },

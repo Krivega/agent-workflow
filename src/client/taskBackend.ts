@@ -1,6 +1,7 @@
 import type {
   Client,
   WorkflowHandle,
+  WorkflowExecutionDescription,
   WorkflowClient,
   GetWorkflowHandleOptions,
   WorkflowHandleDefinitionOptions,
@@ -635,6 +636,12 @@ export async function followTaskBackendRuns(
   checkArgs: (args: unknown[], previous: string | undefined) => Promise<void>,
   originOnly = false,
   stopRunId?: string,
+  observeRun?: (
+    description: WorkflowExecutionDescription,
+    events: NonNullable<History['events']>,
+    previous: string | undefined,
+    initial: WorkflowExecutionDescription,
+  ) => void,
 ) {
   requireContract(
     same(taskStartRoute(client, origin.route.taskQueue), origin.route),
@@ -660,7 +667,8 @@ export async function followTaskBackendRuns(
       );
       return description;
     }
-    let description = await describe();
+    const initial = await describe();
+    let description = initial;
     const { events } = await handle.fetchHistory();
     const first = events?.[0];
     const start = first?.workflowExecutionStartedEventAttributes;
@@ -719,6 +727,7 @@ export async function followTaskBackendRuns(
         stopRunId === undefined || runId === stopRunId,
         'task-dispatch-origin-conflict',
       );
+      observeRun?.(description, events, previous, initial);
       return { handle, description, events };
     }
     // The Run can close between describe and fetchHistory. Confirm the same exact Run once.
@@ -731,6 +740,7 @@ export async function followTaskBackendRuns(
         successor.taskQueue?.name === origin.route.taskQueue,
       unknownRun,
     );
+    observeRun?.(description, events, previous, initial);
     // Preserve order, bytes and metadata before decoding. No input and zero payloads
     // both mean no arguments in the SDK.
     incoming = { previous: runId, input: (successor.input?.payloads ?? []).map(payloadToJSON) };

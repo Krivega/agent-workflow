@@ -12156,3 +12156,361 @@ describe('host preparation', () => {
     });
   });
 });
+
+describe('prepared successor incoming edge', () => {
+  const {
+    EventType: E,
+    ContinueAsNewInitiator: C,
+    WorkflowExecutionStatus: S,
+  } = proto.temporal.api.enums.v1;
+  const workflowId = 'aw/task/example/card';
+  const route = { address: '127.0.0.1:7233', namespace: 'default', taskQueue: 'prepared' };
+  const workflowType = 'PreparedLocalTaskWorkflowV2';
+  const input = { reservation: 'original' };
+  const time = (seconds: number) => ({ seconds, nanos: 0 });
+  const payloads = (value: unknown) => ({ payloads: [defaultPayloadConverter.toPayload(value)] });
+
+  async function fixture() {
+    const { verifyPreparedSuccessor } = await import('../../src/client/preparedSuccessor.js');
+    const ids = ['original', 'middle', 'target'];
+    const events = ids.map((runId, i) => {
+      const previous = ids[i - 1];
+      const next = ids[i + 1];
+      const start = {
+        workflowId,
+        workflowType: { name: workflowType },
+        taskQueue: { name: route.taskQueue },
+        originalExecutionRunId: runId,
+        firstExecutionRunId: ids[0],
+        continuedExecutionRunId: previous,
+        identity: 'worker',
+        attempt: 1,
+        initiator: previous && C.CONTINUE_AS_NEW_INITIATOR_WORKFLOW,
+        input: payloads(previous ? { previous } : input),
+        memo: { fields: { agentWorkflowDispatch: defaultPayloadConverter.toPayload('nonce') } },
+      };
+      return [
+        {
+          eventType: E.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+          workflowExecutionStartedEventAttributes: start,
+        },
+        ...(next
+          ? [
+              {
+                eventType: E.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW,
+                workflowExecutionContinuedAsNewEventAttributes: {
+                  newExecutionRunId: next,
+                  workflowType: start.workflowType,
+                  taskQueue: start.taskQueue,
+                  input: payloads({ previous: runId }),
+                },
+              },
+            ]
+          : []),
+      ].map((event, index) =>
+        proto.temporal.api.history.v1.HistoryEvent.fromObject({
+          ...event,
+          eventId: index + 1,
+          eventTime: time(10 * i + index + 1),
+        }),
+      );
+    });
+    let latest = 'target';
+    const visible = ids.map((runId) => ({ workflowId, runId }));
+    const status = ['CONTINUED_AS_NEW', 'CONTINUED_AS_NEW', 'RUNNING'];
+    const descriptions = ids.map((runId, i) => ({
+      workflowId,
+      runId,
+      type: workflowType,
+      taskQueue: route.taskQueue,
+      get status() {
+        return { name: status[i] };
+      },
+      raw: {
+        workflowExecutionInfo: {
+          execution: { workflowId, runId },
+          firstRunId: 'original',
+          type: { name: workflowType },
+          taskQueue: route.taskQueue,
+          status:
+            i < 2
+              ? S.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW
+              : S.WORKFLOW_EXECUTION_STATUS_RUNNING,
+          startTime: time(10 * i + 1),
+          closeTime: i < 2 ? time(10 * i + 2) : null,
+          historyLength: events[i]!.length,
+        },
+        workflowExtendedInfo: {},
+      },
+    }));
+    const describe = vi.fn(
+      async (_id: string, runId?: string) => descriptions[ids.indexOf(runId ?? latest)]!,
+    );
+    const client = {
+      connection: { options: { address: route.address } },
+      options: { namespace: route.namespace },
+      workflow: {
+        getHandle: (_id: string, runId?: string) => ({
+          describe: () => describe(_id, runId),
+          fetchHistory: async () => ({ events: events[ids.indexOf(runId!)] }),
+        }),
+        list: () => visible,
+      },
+    } as unknown as Client;
+    const origin = {
+      runId: 'original',
+      assignment: {
+        workflowType,
+        route,
+        startNonce: 'nonce',
+        sender: { identity: 'worker' },
+        argumentsHash: digest(JSON.stringify([input])),
+        options: { workflowId, args: [input] },
+      },
+    } as Parameters<typeof verifyPreparedSuccessor>[1];
+    const target = { previousRunId: 'middle', runId: 'target' };
+    const check = vi.fn((args: unknown[], previous: string) => {
+      expect(args).toEqual([{ previous }]);
+    });
+    return {
+      verify: (mode?: 'send' | 'inspect') =>
+        verifyPreparedSuccessor(client, origin, target, check, mode),
+      origin,
+      descriptions,
+      describe,
+      target,
+      events,
+      visible,
+      status,
+      check,
+      setLatest: (id: string) => {
+        latest = id;
+      },
+    };
+  }
+
+  it('proves every incoming edge from the host pin and reads the exact selected history', async () => {
+    const f = await fixture();
+    expect(await f.verify()).toMatchObject({ ...f.target, events: f.events[2], status: 'RUNNING' });
+    expect(f.check.mock.calls.map(([, previous]) => previous)).toEqual(['original', 'middle']);
+    f.target.previousRunId = 'original';
+    await expect(f.verify()).rejects.toThrow();
+    f.target.runId = 'original';
+    await expect(f.verify()).rejects.toThrow();
+  });
+  it('only reconciles completion on the exact recipient with a matching final close', async () => {
+    const f = await fixture();
+    f.status[2] = 'COMPLETED';
+    await expect(f.verify('inspect')).rejects.toThrow();
+    const last = proto.temporal.api.history.v1.HistoryEvent.fromObject({
+      eventType: E.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+      eventId: 2,
+      workflowExecutionCompletedEventAttributes: {},
+      eventTime: time(22),
+    });
+    Object.assign(f.descriptions[2]!.raw.workflowExecutionInfo, {
+      status: S.WORKFLOW_EXECUTION_STATUS_COMPLETED,
+      historyLength: 2,
+      closeTime: time(22),
+    });
+    f.events[2]!.push(last);
+    await expect(f.verify()).rejects.toThrow();
+    expect((await f.verify('inspect')).status).toBe('COMPLETED');
+    last.workflowExecutionCompletedEventAttributes!.newExecutionRunId = 'retry';
+    await expect(f.verify('inspect')).rejects.toThrow();
+  });
+
+  it('rejects stale exact or latest descriptions and inconsistent internal event attributes', async () => {
+    const bad = [
+      { historyLength: 9 },
+      { status: 0 },
+      { startTime: time(55) },
+      { closeTime: time(56) },
+      { type: { name: 'other' } },
+      { taskQueue: 'other' },
+    ];
+    for (const change of bad)
+      for (const exact of [true, false]) {
+        const f = await fixture();
+        const original = f.describe.getMockImplementation()!;
+        f.describe.mockImplementation(async (id, runId) => {
+          const description = await original(id, runId);
+          if (exact ? runId !== 'target' : runId !== undefined) return description;
+          return {
+            ...description,
+            raw: {
+              ...description.raw,
+              workflowExecutionInfo: { ...description.raw.workflowExecutionInfo, ...change },
+            },
+          };
+        });
+        await expect(f.verify()).rejects.toThrow();
+      }
+    const f = await fixture();
+    f.descriptions[0]!.raw.workflowExecutionInfo.closeTime = time(88);
+    await expect(f.verify()).rejects.toThrow();
+    for (const attrs of [
+      { workflowTaskScheduledEventAttributes: {}, workflowExecutionSignaledEventAttributes: {} },
+      { workflowExecutionTerminatedEventAttributes: {} },
+      { eventType: E.EVENT_TYPE_UNSPECIFIED },
+      {},
+    ]) {
+      const f = await fixture();
+      f.events[2]!.push(
+        proto.temporal.api.history.v1.HistoryEvent.fromObject({
+          eventId: 2,
+          eventTime: time(22),
+          eventType: E.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
+          ...attrs,
+        }),
+      );
+      f.descriptions[2]!.raw.workflowExecutionInfo.historyLength = 2;
+      await expect(f.verify()).rejects.toThrow();
+    }
+  });
+
+  it('orders closed history endpoints to the nanosecond and accepts equal times', async () => {
+    const start = { seconds: 1_900_000_000, nanos: 987_654_321 };
+    for (const [end, valid] of [
+      [{ seconds: start.seconds - 1, nanos: 999_999_999 }, false],
+      [{ ...start, nanos: start.nanos - 1 }, false],
+      [start, true],
+      [{ ...start, nanos: start.nanos + 1 }, true],
+      [{ seconds: start.seconds + 1, nanos: 0 }, true],
+    ] as const) {
+      const f = await fixture();
+      const info = f.descriptions[0]!.raw.workflowExecutionInfo;
+      info.startTime = start;
+      info.closeTime = end;
+      for (const [index, time] of [
+        [0, start],
+        [1, end],
+      ] as const) {
+        const original = f.events[0]![index]!;
+        f.events[0]![index] = proto.temporal.api.history.v1.HistoryEvent.fromObject({
+          ...original,
+          eventTime: time,
+        });
+      }
+      if (valid) await expect(f.verify()).resolves.toMatchObject({ runId: 'target' });
+      else await expect(f.verify()).rejects.toThrow();
+    }
+  });
+
+  it('uses the refreshed description when the predecessor closes during fetchHistory', async () => {
+    const f = await fixture();
+    const before = f.descriptions[0]!;
+    f.describe.mockResolvedValueOnce({
+      ...before,
+      status: { name: 'RUNNING' },
+      raw: {
+        ...before.raw,
+        workflowExecutionInfo: {
+          ...before.raw.workflowExecutionInfo,
+          status: S.WORKFLOW_EXECUTION_STATUS_RUNNING,
+          historyLength: 1,
+          closeTime: null,
+        },
+      },
+    });
+    expect((await f.verify()).runId).toBe('target');
+  });
+
+  it('preserves reset and prefix contradictions from the first exact description during a close', async () => {
+    for (const change of [
+      { historyLength: 2 },
+      { startTime: time(88) },
+      { closeTime: time(10) },
+      {},
+    ]) {
+      const f = await fixture();
+      const before = f.descriptions[0]!;
+      f.describe.mockResolvedValueOnce({
+        ...before,
+        status: { name: 'RUNNING' },
+        raw: {
+          workflowExtendedInfo: Object.keys(change).length ? {} : { resetRunId: 'fork' },
+          workflowExecutionInfo: {
+            ...before.raw.workflowExecutionInfo,
+            status: S.WORKFLOW_EXECUTION_STATUS_RUNNING,
+            historyLength: 1,
+            closeTime: null,
+            ...change,
+          },
+        },
+      });
+      await expect(f.verify()).rejects.toThrow();
+    }
+  });
+
+  it('rejects reset, branch, route and payload contradictions on any link', async () => {
+    const corruptions: ((f: Awaited<ReturnType<typeof fixture>>) => void)[] = [
+      (f) => {
+        f.origin.assignment.workflowType = 'PreparedLocalTaskWorkflowV1';
+      },
+      (f) => {
+        f.origin.assignment.options.args = [] as unknown as typeof f.origin.assignment.options.args;
+      },
+      (f) => {
+        f.target.runId = 'absent';
+      },
+      (f) => {
+        f.check.mockImplementationOnce(() => {
+          throw Error('foreign checkpoint');
+        });
+      },
+      (f) => {
+        f.descriptions[1]!.raw.workflowExtendedInfo = { resetRunId: 'branch' };
+      },
+      (f) => {
+        f.events[1]![0]!.workflowTaskFailedEventAttributes = { baseRunId: 'reset' };
+      },
+      (f) => {
+        f.events[1]![0]!.workflowExecutionStartedEventAttributes!.parentWorkflowExecution = {};
+      },
+      (f) => {
+        f.events[0]![0]!.workflowExecutionStartedEventAttributes!.initiator =
+          C.CONTINUE_AS_NEW_INITIATOR_RETRY;
+      },
+      (f) => {
+        f.events[2]![0]!.workflowExecutionStartedEventAttributes!.continuedExecutionRunId =
+          'foreign';
+      },
+      (f) => {
+        f.events[1]![0]!.workflowExecutionStartedEventAttributes!.input = payloads('foreign');
+      },
+      (f) => {
+        f.events[0]![1]!.workflowExecutionContinuedAsNewEventAttributes!.newExecutionRunId =
+          'original';
+      },
+      (f) => {
+        f.events[1]![1]!.workflowExecutionContinuedAsNewEventAttributes!.taskQueue = {
+          name: 'other',
+        };
+      },
+      (f) => {
+        f.descriptions[1]!.raw.workflowExecutionInfo.execution.runId = 'other';
+      },
+      (f) => {
+        f.visible.push({ workflowId, runId: 'fork' });
+      },
+      (f) => {
+        f.setLatest('middle');
+      },
+      (f) => {
+        f.status[2] = 'PAUSED';
+      },
+      (f) => {
+        f.events[0]![1]!.workflowExecutionFailedEventAttributes = {};
+      },
+      (f) => {
+        f.events[1]![1]!.eventId = f.events[1]![0]!.eventId;
+      },
+    ];
+    for (const corrupt of corruptions) {
+      const f = await fixture();
+      corrupt(f);
+      await expect(f.verify()).rejects.toThrow();
+    }
+  });
+});
