@@ -11646,6 +11646,11 @@ describe('host preparation', () => {
       await expect(t.gate.admitFirstVerified(t.receipt, t.deadline(), vi.fn())).rejects.toThrow();
       const first = await t.admit();
       expect(first.executors).toEqual(t.members);
+      const { checkFirstAdmissionArchive, recordedRun } =
+        await import('../../src/client/preparedRunEvidence.js');
+      const recorded = recordedRun(t.f.workspace, t.a.projectId, t.a.taskId, t.receipt);
+      expect(() => checkFirstAdmissionArchive(recorded)).toThrow('task-dispatch-events-unknown');
+
       await expect(t.admit()).rejects.toThrow();
       await expect(t.begin('foreign')).rejects.toThrow();
       await expect(
