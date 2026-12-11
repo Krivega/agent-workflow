@@ -69,6 +69,7 @@ export function taskTemplateBlockStart(lines: readonly string[]): number {
 }
 
 export interface LocalProjectRegistration {
+  preparedWorkflowVersion?: 2;
   taskBackend?: 'required';
   taskTemplates?: TemplateCatalog;
   taskDispatch?: TaskDispatchEndpoint;

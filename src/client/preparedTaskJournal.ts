@@ -14,6 +14,11 @@ import {
   type scopedTaskPolicy,
 } from '../adapters/project/taskBackend.js';
 import type { ArtifactRef } from '../contracts/preparation.js';
+import {
+  preparedSuccessorWorkflowType,
+  type PreparedTransfer,
+  type PreparedSuccessorWithdrawal,
+} from '../contracts/preparedSuccessor.js';
 import { isPreparedWithdrawal, type PreparedWithdrawal } from '../contracts/preparedWithdrawal.js';
 import { exactFields, identifier, object, requireContract, text } from '../contracts/project.js';
 import { dispatchFingerprint } from '../adapters/project/taskDispatchTransport.js';
@@ -39,6 +44,7 @@ export type VerifiedInstance = Readonly<{
 }>;
 type PollProgress = { firstNs: string[]; lastNs: string[] };
 export type PreparedReservation = {
+  executors?: PreparedExecutor[];
   startNonce: string;
   admission: ArtifactRef;
   instance?: { binding: VerifiedInstance; progress: PollProgress };
@@ -99,6 +105,10 @@ export function preparedExecutors(value: readonly PreparedExecutor[]) {
   );
   return executors;
 }
+export function preparedRosterSha256(executors: readonly PreparedExecutor[]) {
+  return digest(JSON.stringify(preparedExecutors(executors)));
+}
+
 export type State = {
   executorAttempt?: string;
   executorStarts?: string[];
@@ -111,6 +121,8 @@ export type State = {
     budget: { limit: number; used: number; required: number; manifest: ArtifactRef };
     progress: PollProgress;
   };
+  handoffIntent?: PreparedTransfer;
+  successorWithdrawalIntent?: PreparedSuccessorWithdrawal;
   withdrawalIntent?: PreparedWithdrawal;
   events?: {
     version: 1 | typeof runEvidenceVersion;
@@ -215,7 +227,6 @@ export function dispatchOptions(
   };
 }
 
-const workflowType = 'PreparedLocalTaskWorkflowV1';
 export function trialQueue(queue: string) {
   return /^aw-prepared-trial-[a-f0-9]{32}$/u.test(queue);
 }
@@ -272,10 +283,19 @@ export function fixedAssignment(
 ) {
   const { admission, startNonce } = reservation;
   const dispatch = reservedDispatch(reservation);
-  const { registration: _, ...route } = dispatch.route;
+  const { registration, ...route } = dispatch.route;
+  const successor = registration.preparedWorkflowVersion === 2;
+  requireContract(
+    successor ? reservation.instance && reservation.executors : reservation.executors === undefined,
+    conflict,
+  );
   const instance = reservation.instance?.binding;
   const input = {
-    schemaVersion: 1,
+    schemaVersion: successor ? 2 : 1,
+    ...(successor && {
+      executors: preparedExecutors(reservation.executors!),
+      rosterSha256: preparedRosterSha256(reservation.executors!),
+    }),
     input: dispatch.input,
     summary: scope.summary,
     reservation: reserved,
@@ -298,7 +318,7 @@ export function fixedAssignment(
     sender,
     target: scope.target,
     route,
-    workflowType,
+    workflowType: successor ? preparedSuccessorWorkflowType : 'PreparedLocalTaskWorkflowV1',
     options,
     startNonce,
     admission,
@@ -358,6 +378,11 @@ function validFirstAdmission(previous: State | undefined, current: State, record
   const { firstAdmission, ...rest } = current;
   try {
     if (!same(previous, rest) || current.receipt !== null || !recorded) return false;
+    if (
+      current.reservation?.executors &&
+      !same(firstAdmission.executors, current.reservation.executors)
+    )
+      return false;
     const { history, budget, progress, executors } = firstAdmission;
     const { lastEventId, sha256 } = history;
     const { limit, used, required, manifest } = budget;
@@ -398,6 +423,7 @@ function validExecutorStarts(previous: State | undefined, current: State) {
     );
   if (
     !previous?.firstAdmission?.executors ||
+    previous.handoffIntent !== undefined ||
     previous.receipt !== null ||
     previous.events?.end != null
   )
@@ -432,6 +458,76 @@ function validExecutorStarts(previous: State | undefined, current: State) {
 
 // The first intent consumes the only send. It must extend an already
 // recorded origin and withdrawal without changing any other evidence.
+export function preparedTransfer(state: State): PreparedTransfer {
+  const { assignment, reservation, firstAdmission, origin } = state;
+  requireContract(
+    state.preparation?.version === verifiedEvidenceVersion &&
+      assignment?.kind === 'prepared-task-assignment/2' &&
+      assignment.workflowType === preparedSuccessorWorkflowType &&
+      reservation?.instance &&
+      firstAdmission?.executors &&
+      origin?.runId === firstAdmission.runId,
+    conflict,
+  );
+  const input = object(assignment.options.args[0]);
+  const rosterSha256 = preparedRosterSha256(firstAdmission.executors);
+  requireContract(
+    input.schemaVersion === 2 &&
+      input.rosterSha256 === rosterSha256 &&
+      same(input.executors, firstAdmission.executors),
+    conflict,
+  );
+  return {
+    version: 2,
+    workflowId: assignment.options.workflowId,
+    originRunId: firstAdmission.runId,
+    reservation: text(input.reservation),
+    startNonce: assignment.startNonce,
+    instanceReceiptSha256: reservation.instance.binding.receiptSha256,
+    rosterSha256,
+  };
+}
+
+export function preparedChildWithdrawal(state: State, runId: string): PreparedSuccessorWithdrawal {
+  const transfer = preparedTransfer(state);
+  requireContract(
+    runId !== transfer.originRunId && !!text(runId) && same(state.handoffIntent, transfer),
+    conflict,
+  );
+  return { ...transfer, runId, withdrawalSha256: preparedWithdrawal(state).withdrawalSha256 };
+}
+
+export function validChainIntents(previous: State | undefined, current: State) {
+  try {
+    if (!same(previous?.handoffIntent, current.handoffIntent)) {
+      const { handoffIntent, ...rest } = current;
+      return (
+        !!previous &&
+        previous.handoffIntent === undefined &&
+        current.receipt === null &&
+        current.executorAttempt === undefined &&
+        same(previous, rest) &&
+        same(handoffIntent, preparedTransfer(current))
+      );
+    }
+    if (!same(previous?.successorWithdrawalIntent, current.successorWithdrawalIntent)) {
+      const { successorWithdrawalIntent, ...rest } = current;
+      return (
+        !!previous &&
+        previous.successorWithdrawalIntent === undefined &&
+        same(previous, rest) &&
+        same(
+          successorWithdrawalIntent,
+          preparedChildWithdrawal(current, successorWithdrawalIntent!.runId),
+        )
+      );
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function validIntent(previous: State | undefined, current: State) {
   if (previous?.withdrawalIntent !== undefined)
     return same(previous.withdrawalIntent, current.withdrawalIntent);
@@ -519,7 +615,7 @@ function inspectHistory(directory: string, durable: boolean) {
       requireContract(snapshot.previous === (names[index - 1] ?? null), unknown);
       const current = snapshot.state as State;
       if (consistent && !validExecutorStarts(latest, current)) consistent = false;
-      if (!validIntent(latest, current)) consistent = false;
+      if (!validIntent(latest, current) || !validChainIntents(latest, current)) consistent = false;
       if (!validFirstAdmission(latest, current, recorded)) consistent = false;
       // A damaged tail may omit or redirect the owner. Withdrawal still
       // needs the original destinations and their independent snapshot pins.

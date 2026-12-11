@@ -187,6 +187,7 @@ export function hostStartAdmission(settings: {
   firstBudget?(runId: string): FirstTaskBudget;
   // The trusted host supplies the complete ordered roster for one operation.
   // Each immutable binding identifies the specific action and executor instance.
+  reservedExecutors?(): readonly PreparedExecutor[];
   executors?(runId: string): readonly PreparedExecutor[];
   authorizeExecutor?(
     binding: Binding,
@@ -472,6 +473,7 @@ export function hostStartAdmission(settings: {
       const input = { value: preparation?.readInput() };
       let selectedRoute: NonNullable<PreparedReservation['dispatch']>['route'] | undefined;
       let instance: PreparedReservation['instance'];
+      let executors: PreparedExecutor[] | undefined;
       if (verify) {
         const selected =
           state.reservation === null
@@ -479,6 +481,12 @@ export function hostStartAdmission(settings: {
             : state.reservation.dispatch!;
         selectedRoute = selected.route;
         const { registration, ...route } = selectedRoute;
+        if (state.reservation === null && registration.preparedWorkflowVersion === 2) {
+          requireContract(settings.reservedExecutors, conflict);
+          executors = preparedExecutors(settings.reservedExecutors());
+          const store = artifactStore(registration.artifactRoot, { existingOnly: true });
+          for (const member of executors) store.read(member.binding);
+        }
         const { configuration, progress, ...pinned } = verify(root, {
           registration,
           route,
@@ -521,7 +529,7 @@ export function hostStartAdmission(settings: {
       if (checked !== undefined) checkRetainedReport(directory, entry);
       requireContract(same(current(state).snapshot, snapshot), unknown);
       requireOpen();
-      return { admission, dispatch, preview: checked?.preview, instance };
+      return { admission, dispatch, preview: checked?.preview, instance, executors };
     };
   }
   // Both the historical callback and the isolated SDK sender must win this
@@ -768,7 +776,7 @@ export function hostStartAdmission(settings: {
       const { names, state } = entry;
       const previous = state.preparation;
       const finish = check(entry, verify);
-      const { admission, dispatch, preview, instance } = finish();
+      const { admission, dispatch, preview, instance, executors } = finish();
       if (state.reservation !== null) {
         verify?.timely();
         if (!same(previous, state.preparation)) append(names, state);
@@ -778,19 +786,31 @@ export function hostStartAdmission(settings: {
         }
         return state.reservation.startNonce;
       }
+      requireContract(
+        dispatch?.route.registration.preparedWorkflowVersion !== 2 || instance,
+        conflict,
+      );
       if (preview !== undefined) state.report = retainStartMessages(directory, preview);
       const startNonce = randomBytes(32).toString('hex');
       verify?.timely();
       append(names, {
         ...state,
-        reservation: { startNonce, admission, dispatch, ...(instance && { instance }) },
+        reservation: {
+          startNonce,
+          admission,
+          dispatch,
+          ...(instance && { instance }),
+          ...(executors && { executors }),
+        },
       });
       return startNonce;
     });
   }
   function callbackOnly(reservation: PreparedReservation) {
     requireContract(
-      reservation.dispatch === undefined || !trialQueue(reservation.dispatch.route.taskQueue),
+      reservation.dispatch === undefined ||
+        (reservation.dispatch.route.registration.preparedWorkflowVersion !== 2 &&
+          !trialQueue(reservation.dispatch.route.taskQueue)),
       'task-dispatch-trial-required',
     );
 
@@ -814,6 +834,7 @@ export function hostStartAdmission(settings: {
     const read = () => recordedRun(binding.workspace, target.projectId, target.taskId, receipt);
     const run = read();
     requireContract(run.directory === directory, conflict);
+    requireContract(run.entry.state.handoffIntent === undefined, unknown);
     checkFirstAdmissionArchive(run, member);
     const { runId } = run.origin;
     const options = preparedReadOptions(run.readRoute);
@@ -824,6 +845,11 @@ export function hostStartAdmission(settings: {
       const { state } = entry;
       const previous = state.preparation;
       const roster = mode === 'legacy' ? undefined : preparedExecutors(settings.executors!(runId));
+      requireContract(
+        state.handoffIntent === undefined &&
+          (!state.reservation!.executors || same(state.reservation!.executors, roster)),
+        unknown,
+      );
       const executor = member ? roster!.find(({ id }) => id === mode.id) : undefined;
       if (member)
         requireContract(

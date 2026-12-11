@@ -799,6 +799,14 @@
       "project": "unit"
     },
     {
+      "path": "tests/temporal/preparedSuccessorDelivery.test.ts",
+      "project": "unit"
+    },
+    {
+      "path": "tests/temporal/preparedSuccessorRoster.test.ts",
+      "project": "unit"
+    },
+    {
       "path": "tests/temporal/progressAudit.test.ts",
       "project": "unit"
     },

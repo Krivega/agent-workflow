@@ -23,12 +23,26 @@ export function revocationPreview(binding: StartScope & { threadId: string; work
   };
 }
 
+type SuccessorDelivery = {
+  runId: string | null;
+  delivery: 'unknown' | 'signal-recorded' | 'held-run-ended';
+};
+
+function successorMessage({ runId, delivery }: SuccessorDelivery) {
+  if (runId === null) return 'Run преемника не подтверждён.';
+  if (delivery === 'held-run-ended') return `Run преемника ${runId} принял запрет и завершился.`;
+  if (delivery === 'signal-recorded')
+    return `Temporal записал запрет в историю Run преемника ${runId}.`;
+  return `Доставка запрета в Run преемника ${runId} не подтверждена.`;
+}
+
 export function revocationMessage(
   receipt: {
     acceptedAtMs: number | null;
     delayMs: number | null;
     mayHaveSent: boolean | null;
     startNonce: string | null;
+    successor?: SuccessorDelivery;
     executors?: {
       status: 'confirmed' | 'unknown';
       executors: { id: string; status: 'confirmed' | 'unknown' }[];
@@ -52,8 +66,9 @@ export function revocationMessage(
   const accepted = `Хост принял отзыв. Задержка до приёма ${delay}. `;
   if (receipt.executors) {
     const { executors, status } = receipt.executors;
-    const run =
-      receipt.delivery === 'run-ended-after-admission'
+    const run = receipt.successor
+      ? successorMessage(receipt.successor)
+      : receipt.delivery === 'run-ended-after-admission'
         ? 'Исходный Run принял запрет и завершился.'
         : receipt.delivery === 'received'
           ? 'Temporal записал запрет в историю исходного Run.'

@@ -40,3 +40,5 @@ export async function PreparedLocalTaskWorkflowV1(input: Start | null) {
   await condition(() => withdrawal !== undefined);
   return { status: 'held-run-ended', withdrawal: withdrawal! } as const;
 }
+
+export { PreparedLocalTaskWorkflowV2 } from './preparedLocalTaskV2.js';

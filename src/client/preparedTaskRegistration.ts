@@ -21,11 +21,17 @@ function preparedRegistration(value: unknown, workspace: string): LocalProjectRe
     'artifactRoot',
     'commands',
     'taskBackend',
+    ...(Object.hasOwn(row, 'preparedWorkflowVersion') ? ['preparedWorkflowVersion'] : []),
     ...(Object.hasOwn(row, 'taskTemplates') ? ['taskTemplates'] : []),
     ...(Object.hasOwn(row, 'taskDispatch') ? ['taskDispatch'] : []),
     ...(Object.hasOwn(row, 'temporalReadTls') ? ['temporalReadTls'] : []),
   ]);
   const generation = row.generation;
+  const version = row.preparedWorkflowVersion;
+  requireContract(
+    !Object.hasOwn(row, 'preparedWorkflowVersion') || version === 2,
+    'task-chat-temporal-registration-version',
+  );
   requireContract(row.workspaceRoot === workspace, 'task-chat-temporal-workspace');
   requireContract(row.taskBackend === 'required', 'backend-registration-invalid');
   requireContract(
@@ -71,6 +77,7 @@ function preparedRegistration(value: unknown, workspace: string): LocalProjectRe
     artifactRoot: text(row.artifactRoot),
     commands,
     taskBackend: 'required',
+    ...(version === 2 && { preparedWorkflowVersion: version }),
     ...(row.taskTemplates === undefined
       ? {}
       : { taskTemplates: parseTaskTemplateCatalog(row.taskTemplates) }),

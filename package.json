@@ -64,6 +64,7 @@
     "examples/temporal-host/dispatch-instance.mjs",
     "examples/temporal-host/temporal-connection.mjs",
     "examples/temporal-host/task-resume-reader.mjs",
+    "examples/temporal-host/prepared-successor.mjs",
     "examples/temporal-host/template-approval.mjs",
     "examples/temporal-host/worker.example.json",
     "examples/temporal-host/tnas-tunnel.example.plist",

@@ -831,6 +831,14 @@
       "owner": "workflow"
     },
     {
+      "path": "tests/temporal/preparedSuccessorDelivery.test.ts",
+      "owner": "workflow"
+    },
+    {
+      "path": "tests/temporal/preparedSuccessorRoster.test.ts",
+      "owner": "workflow"
+    },
+    {
       "path": "tests/temporal/progressAudit.test.ts",
       "owner": "workflow"
     },

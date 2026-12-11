@@ -4201,8 +4201,13 @@ describe('host preparation', () => {
     trial?: { address: string; namespace: string; taskQueue: string },
     endpoint?: LocalProjectRegistration['taskDispatch'],
     readTls?: PrivateTlsFiles,
+    successor = false,
   ) {
     const f = await templatedStartFixture(template, true, false, { offline: true });
+    if (successor) {
+      Object.assign(f.config.registration, { preparedWorkflowVersion: 2 });
+      Object.assign(f.ordinaryConfig.registration, { preparedWorkflowVersion: 2 });
+    }
     if (readTls) {
       Object.assign(f.config.registration, { temporalReadTls: readTls });
       Object.assign(f.ordinaryConfig.registration, { temporalReadTls: readTls });
@@ -4303,9 +4308,10 @@ describe('host preparation', () => {
     threadId?: string,
     readTls?: PrivateTlsFiles,
     sendTls?: PrivateTlsFiles,
+    successor = false,
   ) {
     const { taskQueue } = route;
-    const t = await setup(template, 0, route, undefined, readTls);
+    const t = await setup(template, 0, route, undefined, readTls, successor);
     const { directory } = t.base;
     const { registration } = t.inspect().dispatch.route;
     const entries = [{ route, registration, threadId: threadId ?? t.f.threadId }];
@@ -4368,9 +4374,10 @@ describe('host preparation', () => {
     taskQueue = 'main',
     threadId?: string,
     readTls?: PrivateTlsFiles,
+    successor = false,
   ) {
     const route = { address: '127.0.0.1:7233', namespace: 'default', taskQueue };
-    const t = await verifiedInputs(template, route, threadId, readTls);
+    const t = await verifiedInputs(template, route, threadId, readTls, undefined, successor);
     const { host, current, state, deadline, configuration } = t;
     const { directory } = host;
     transport.lazy.mockImplementation((options: unknown) => ({ options, close: transport.close }));
@@ -5558,7 +5565,7 @@ describe('host preparation', () => {
     return { service, fingerprint, rights, projects };
   }
 
-  async function verifiedTrialFixture(template = false) {
+  async function verifiedTrialFixture(template = false, successor = false) {
     const directory = realpathSync(mkdtempSync(join(os.tmpdir(), 'aw-read-tls-')));
     roots.push(directory);
     const readTls = {
@@ -5569,10 +5576,17 @@ describe('host preparation', () => {
     for (const [name, path] of Object.entries(readTls))
       writeFileSync(path, name === 'ca' ? name : 'reader-' + name, { mode: 0o600 });
     const taskQueue = trialQueue();
-    const t = await verifiedFixture(template, taskQueue, undefined, readTls);
+    const t = await verifiedFixture(template, taskQueue, undefined, readTls, successor);
     const { revoke } = t.openVerified().registerVerifiedPreparation();
     await t.approve();
-    const nonce = await t.reserve();
+    const nonce = successor
+      ? await hostStartAdmission({
+          ...t.base,
+          preparation: t.preparation,
+          currentInstance: t.current,
+          reservedExecutors: () => [{ id: 'one', binding: t.f.input.startAdmission }],
+        }).reserveVerified(t.deadline())
+      : await t.reserve();
     const { service, fingerprint, rights, projects } = await trialService(t, template);
     const config = template ? t.f.config : t.f.ordinaryConfig;
     function reopen(
@@ -6035,10 +6049,9 @@ describe('host preparation', () => {
     expect(start).not.toHaveBeenCalled();
   });
 
-  function trialClient(t: TrialFixture) {
+  function trialClient(t: TrialFixture, type = 'PreparedLocalTaskWorkflowV1') {
     const workflowId = t.base.scope.target.workflowId;
     const runId = 'original';
-    const type = 'PreparedLocalTaskWorkflowV1';
     const taskQueue = t.taskQueue;
     const first = {
       workflowId,
@@ -8612,7 +8625,7 @@ describe('host preparation', () => {
     }
   }
 
-  async function trialServer() {
+  async function trialServer(shortPoll = false) {
     const { TestWorkflowEnvironment } = await import('@temporalio/testing');
     const executable = fileURLToPath(
       new URL('../../tmp/temporal-downloads/temporal-v1.9.1', import.meta.url),
@@ -8621,6 +8634,10 @@ describe('host preparation', () => {
       server: {
         ip: '127.0.0.1',
         ui: false,
+        // Exercise real successive Worker polls without a minute of idle time per admission.
+        ...(shortPoll && {
+          extraArgs: ['--dynamic-config-value', 'matching.longPollExpirationInterval="2s"'],
+        }),
         executable: { type: 'existing-path', path: executable },
       },
     });
@@ -9011,6 +9028,14 @@ describe('host preparation', () => {
       ownerStatus(): Promise<unknown>;
       withdraw(): { independentHold: boolean | null };
       key: [string, string, string, string];
+      successor?: {
+        transfer(): Promise<string>;
+        deliver(): Promise<{
+          delivery: string;
+          runId: string | null;
+          executorStops: { status: string; executors: { id: string; status: string }[] };
+        }>;
+      };
       withdrawal(): ReturnType<typeof preparedWithdrawal>;
     };
 
@@ -9024,13 +9049,13 @@ describe('host preparation', () => {
       }
     }
 
-    async function exerciseActiveExecutorStop(t: ActiveExecutorTrial) {
+    async function prepareActiveRoster(
+      t: Pick<ActiveExecutorTrial, 'root' | 'store' | 'artifactRoot'>,
+    ) {
       const { openReaderBudget } = await import('../../src/adapters/codex/readerBudget.js');
       const { captureTaskBudget } = await import('../../src/worker/taskBudget.js');
-      const { createPreparedCheckExecutor, inspectPreparedCheckStop, runPreparedCheckExecutor } =
+      const { createPreparedCheckExecutor } =
         await import('../../src/adapters/project/preparedCheckExecutor.js');
-      const { deliverPreparedExecutorStops } =
-        await import('../../src/worker/preparedExecutorStops.js');
       const cwd = join(realpathSync(t.root), 'check-workspace');
       mkdirSync(cwd, { mode: 0o700 });
       function budget(id: string) {
@@ -9038,7 +9063,7 @@ describe('host preparation', () => {
         const previous = captureTaskBudget(binding, t.store, null).manifest;
         return { binding, previous, required: 1 };
       }
-      const first = budget('first');
+
       const participants = ['alpha', 'beta', 'waiting'].map((id) => {
         const directory = join(t.root, 'executor-' + id);
         const ledger = budget(id);
@@ -9062,6 +9087,19 @@ describe('host preparation', () => {
         return { directory, executor, ledger };
       });
       const roster = participants.map(({ executor }) => executor);
+      return { first: budget('first'), participants, roster };
+    }
+
+    async function exerciseActiveExecutorStop(
+      t: ActiveExecutorTrial,
+      prepared: Awaited<ReturnType<typeof prepareActiveRoster>>,
+    ) {
+      const { captureTaskBudget } = await import('../../src/worker/taskBudget.js');
+      const { inspectPreparedCheckStop, runPreparedCheckExecutor } =
+        await import('../../src/adapters/project/preparedCheckExecutor.js');
+      const { deliverPreparedExecutorStops } =
+        await import('../../src/worker/preparedExecutorStops.js');
+      const { first, participants, roster } = prepared;
       function readEffects() {
         return participants.flatMap(({ directory }) => {
           const logs = join(directory, 'logs');
@@ -9137,6 +9175,14 @@ describe('host preparation', () => {
         expect(counts()).toEqual([1, 1, 0]);
         await t.occupy();
         expect(t.busy()).toBe(true);
+        const successorRunId = await t.successor?.transfer();
+        if (successorRunId) {
+          expect(successorRunId).not.toBe(t.runId);
+          const effect = vi.fn();
+          await expect(begin('waiting', effect)).rejects.toThrow();
+          expect(effect).not.toHaveBeenCalled();
+          expect(counts()).toEqual([1, 1, 0]);
+        }
         const withdrawal = t.withdraw();
         expect(withdrawal.independentHold).toBe(true);
         withdrawn = true;
@@ -9146,24 +9192,48 @@ describe('host preparation', () => {
         const [alpha, beta, waiting] = roster;
         const offline = participants[1]!.directory;
         renameSync(offline, offline + '.unavailable');
-        const confirmed = (id: string) => ({ id, status: 'confirmed' });
+        const proofFor = (executor: (typeof roster)[number]) =>
+          inspectPreparedCheckStop({
+            artifactRoot: t.artifactRoot,
+            executor,
+            receipt: t.receipt,
+            runId: t.runId,
+            withdrawal: t.withdrawal(),
+            started: executor.id !== waiting!.id,
+          });
+        async function confirmed(executor: (typeof roster)[number]) {
+          return {
+            id: executor.id,
+            status: 'confirmed',
+            ...(t.successor && {
+              runId: t.runId,
+              ack: await proofFor(executor),
+            }),
+          };
+        }
         let partial;
         try {
-          partial = await deliver();
+          if (t.successor) {
+            const result = await t.successor.deliver();
+            expect(result.runId).toBe(successorRunId);
+            expect(['held-run-ended', 'signal-recorded']).toContain(result.delivery);
+            partial = result.executorStops;
+          } else partial = await deliver();
           expect(partial).toEqual({
             status: 'unknown',
             executors: [
-              confirmed(alpha!.id),
-              { id: beta!.id, status: 'unknown' },
-              confirmed(waiting!.id),
+              await confirmed(alpha!),
+              { id: beta!.id, status: 'unknown', ...(t.successor && { runId: t.runId }) },
+              await confirmed(waiting!),
             ],
           });
-          expect(await t.ownerStatus()).toMatchObject({
-            runId: t.runId,
-            receipt: t.receipt,
-            revoked: true,
-            revocation: { executors: partial },
-          });
+          if (!t.successor)
+            expect(await t.ownerStatus()).toMatchObject({
+              runId: t.runId,
+              receipt: t.receipt,
+              revoked: true,
+              revocation: { executors: partial },
+            });
           expect(running(before[0]!.pid)).toBe(false);
           expect(running(before[1]!.pid)).toBe(true);
           expect(t.busy()).toBe(true);
@@ -9198,26 +9268,16 @@ describe('host preparation', () => {
         const repeat = await deliver();
         expect(repeat).toEqual({
           status: 'confirmed',
-          executors: roster.map(({ id }) => confirmed(id)),
+          executors: await Promise.all(roster.map(confirmed)),
         });
-        expect(await t.ownerStatus()).toMatchObject({
-          runId: t.runId,
-          receipt: t.receipt,
-          revoked: true,
-          revocation: { executors: repeat },
-        });
-        const proofs = await Promise.all(
-          roster.map((executor, index) =>
-            inspectPreparedCheckStop({
-              artifactRoot: t.artifactRoot,
-              executor,
-              receipt: t.receipt,
-              runId: t.runId,
-              withdrawal: t.withdrawal(),
-              started: index < 2,
-            }),
-          ),
-        );
+        if (!t.successor)
+          expect(await t.ownerStatus()).toMatchObject({
+            runId: t.runId,
+            receipt: t.receipt,
+            revoked: true,
+            revocation: { executors: repeat },
+          });
+        const proofs = await Promise.all(roster.map(proofFor));
         for (const proof of proofs) expect(t.store.read(proof!).length).toBeGreaterThan(0);
         expect(new Set(proofs.map((p) => p!.sha256)).size).toBe(3);
         await Promise.all(outcomes);
@@ -9237,6 +9297,7 @@ describe('host preparation', () => {
           effects: before,
           debits: counts(),
           busyDuringStop: t.busy(),
+          successorRunId,
         };
       } finally {
         if (outcomes.length) {
@@ -9373,26 +9434,36 @@ describe('host preparation', () => {
       [false, true].flatMap((template) => [
         {
           template,
+          successor: false,
           first: false,
           active: false,
           title: 'reconciles a lost verified TLS dispatch through the registered read channel',
         },
         {
           template,
+          successor: false,
           first: true,
           active: false,
           title: 'recovers verified first admission across host exits and delivers withdrawal',
         },
         {
           template,
+          successor: false,
           first: true,
           active: true,
           title: 'delivers verified active executor stop with separate primary receipts',
         },
+        {
+          template,
+          first: true,
+          active: true,
+          successor: true,
+          title: 'delivers withdrawal to the verified successor and stops the original roster',
+        },
       ]),
     )(
       '$title (template $template)',
-      async ({ template, first, active }) => {
+      async ({ template, first, active, successor = false }) => {
         const expectedDelivery = first ? 'run-ended-after-admission' : 'held-run-ended';
         const admissionStatus = first ? { firstAdmission: 'recorded' } : {};
         const sdk = await actualSdk;
@@ -9403,7 +9474,7 @@ describe('host preparation', () => {
         const { withBudgetTls } = await import('./budgetTls.mjs');
         const { initializeDispatchInstanceStore, dispatchInstanceStore } =
           await import('../../src/worker/dispatchInstanceStore.js');
-        const env = await trialServer();
+        const env = await trialServer(successor);
         let boundary: Awaited<ReturnType<typeof lostReplyBoundary>> | undefined;
         try {
           const wire = await lostReplyBoundary(env.address);
@@ -9420,7 +9491,14 @@ describe('host preparation', () => {
             async (connection, address, files, reader, signal) => {
               const taskQueue = trialQueue();
               const route = { address, namespace: 'default', taskQueue };
-              const test = await verifiedInputs(template, route, undefined, reader(), files);
+              const test = await verifiedInputs(
+                template,
+                route,
+                undefined,
+                reader(),
+                files,
+                successor,
+              );
               transport.lazy.mockImplementation(connect);
               const { directory } = test.base;
               let actor = test.state.policyOwner;
@@ -9494,7 +9572,15 @@ describe('host preparation', () => {
                 );
                 const deadline = () => new Date(Date.now() + 115000);
                 const pin = await store.pin(deadline());
+                const prepared = active
+                  ? await prepareActiveRoster({
+                      root: test.f.root,
+                      artifactRoot: test.f.config.registration.artifactRoot,
+                      store: test.f.store,
+                    })
+                  : undefined;
                 const enrolled = {
+                  ...(successor && { reservedExecutors: () => prepared!.roster }),
                   ...test.base,
                   preparation: test.preparation,
                   currentInstance: store.current,
@@ -9542,6 +9628,7 @@ describe('host preparation', () => {
                 }
                 let occupied: Awaited<ReturnType<typeof occupyControl>> | undefined;
                 let activeFacts: Record<string, unknown> | undefined;
+                const successorSignalTls = successor ? signal() : undefined;
                 async function recoverAfterWithdrawal() {
                   rights.mockReturnValue([]);
                   // The authenticated Worker operator has no recovery assignment.
@@ -9595,33 +9682,88 @@ describe('host preparation', () => {
                         recorded.receipt!,
                       );
                   if (active) {
-                    const activeStop = await exerciseActiveExecutorStop({
-                      host: enrolled,
-                      root: test.f.root,
-                      threadId: test.f.threadId,
-                      artifactRoot: test.f.config.registration.artifactRoot,
-                      store: test.f.store,
-                      authority: test.f.input.startAdmission,
-                      runId: recorded.runId,
-                      receipt: recorded.receipt!,
-                      deadline,
-                      occupy: async () => {
-                        occupied = await occupyControl();
+                    const activeStop = await exerciseActiveExecutorStop(
+                      {
+                        ...(successor && {
+                          successor: {
+                            async transfer() {
+                              const { transferPreparedRun } =
+                                await import('../../src/worker/preparedSuccessor.js');
+                              const key = [
+                                test.f.workspace,
+                                test.a.projectId,
+                                test.a.taskId,
+                                recorded.receipt!,
+                              ] as const;
+                              const credential = successorSignalTls!;
+                              await transferPreparedRun(...key, credential);
+                              let next: string | undefined;
+                              await vi.waitFor(
+                                async () => {
+                                  const result = await transferPreparedRun(...key, credential);
+                                  expect(result.status).toBe('transferred');
+                                  if (result.status === 'transferred') next = result.runId;
+                                },
+                                { timeout: 20000 },
+                              );
+                              expect(wire.signals).toHaveLength(1);
+                              for (const action of ['status', 'result'] as const) {
+                                const cli = await readTrialCli(test, recorded.receipt!, action);
+                                expect(cli.code, cli.stdout).toBe(1);
+                                expect(JSON.parse(cli.stdout)).toMatchObject({
+                                  status: 'incomplete',
+                                  runId: recorded.runId,
+                                  receipt: recorded.receipt,
+                                  successorRunId: next,
+                                  revoked: false,
+                                  executionStatus: 'RUNNING',
+                                });
+                              }
+                              return next!;
+                            },
+                            async deliver() {
+                              const { deliverPreparedSuccessorWithdrawal } =
+                                await import('../../src/worker/preparedSuccessor.js');
+                              return deliverPreparedSuccessorWithdrawal(
+                                test.f.workspace,
+                                test.a.projectId,
+                                test.a.taskId,
+                                recorded.receipt!,
+                                successorSignalTls!,
+                              );
+                            },
+                          },
+                        }),
+                        host: enrolled,
+                        root: test.f.root,
+                        threadId: test.f.threadId,
+                        artifactRoot: test.f.config.registration.artifactRoot,
+                        store: test.f.store,
+                        authority: test.f.input.startAdmission,
+                        runId: recorded.runId,
+                        receipt: recorded.receipt!,
+                        deadline,
+                        occupy: async () => {
+                          occupied = await occupyControl();
+                        },
+                        busy: () => controlBusy,
+                        ownerStatus: () =>
+                          readPreparedLocalTask(
+                            test.f.workspace,
+                            template ? test.f.config : test.f.ordinaryConfig,
+                            test.base.scope.target.workflowId,
+                            'status',
+                            recorded.receipt!,
+                          ),
+                        withdrawal: () =>
+                          preparedWithdrawal(
+                            readPreparedHistory(historyDirectory(directory)).state,
+                          ),
+                        withdraw: () => test.open().accept(test.f.agree(revoke, 'withdraw')),
+                        key: [test.f.workspace, test.a.projectId, test.a.taskId, recorded.receipt!],
                       },
-                      busy: () => controlBusy,
-                      ownerStatus: () =>
-                        readPreparedLocalTask(
-                          test.f.workspace,
-                          template ? test.f.config : test.f.ordinaryConfig,
-                          test.base.scope.target.workflowId,
-                          'status',
-                          recorded.receipt!,
-                        ),
-                      withdrawal: () =>
-                        preparedWithdrawal(readPreparedHistory(historyDirectory(directory)).state),
-                      withdraw: () => test.open().accept(test.f.agree(revoke, 'withdraw')),
-                      key: [test.f.workspace, test.a.projectId, test.a.taskId, recorded.receipt!],
-                    });
+                      prepared!,
+                    );
                     activeFacts = activeStop;
                     return { recorded, withdrawal: activeStop.withdrawal, admissionFacts };
                   }
@@ -9658,6 +9800,74 @@ describe('host preparation', () => {
                 const t = { ...test, config: template ? test.f.config : test.f.ordinaryConfig };
                 const workflowId = t.base.scope.target.workflowId;
                 const readKey = [t.f.workspace, t.a.projectId, t.a.taskId, receipt] as const;
+                if (successor) {
+                  const { deliverPreparedSuccessorWithdrawal } =
+                    await import('../../src/worker/preparedSuccessor.js');
+                  const next = activeFacts!.successorRunId as string;
+                  const report = await deliverPreparedSuccessorWithdrawal(
+                    ...readKey,
+                    successorSignalTls!,
+                  );
+                  expect(report).toMatchObject({
+                    runId: next,
+                    delivery: 'held-run-ended',
+                    executorStops: activeFacts!.repeat,
+                  });
+                  for (const action of ['status', 'result'] as const) {
+                    const cli = await readTrialCli(t, receipt, action);
+                    expect(cli.code, cli.stdout).toBe(1);
+                    expect(JSON.parse(cli.stdout)).toMatchObject({
+                      status: 'incomplete',
+                      runId,
+                      receipt,
+                      successorRunId: next,
+                      revoked: true,
+                      executionStatus: 'COMPLETED',
+                      revocation: { successor: report },
+                    });
+                  }
+                  for (const [id, signalName] of [
+                    [runId, 'preparedTransferV2'],
+                    [next, 'preparedSuccessorWithdrawalV2'],
+                  ] as const) {
+                    const history = await env.client.workflow
+                      .getHandle(workflowId, id, { followRuns: false })
+                      .fetchHistory();
+                    expect(
+                      history.events!.flatMap(
+                        (e) => e.workflowExecutionSignaledEventAttributes?.signalName ?? [],
+                      ),
+                    ).toEqual([signalName]);
+                    expect(
+                      history.events!.some(
+                        (e) =>
+                          e.activityTaskScheduledEventAttributes ||
+                          e.startChildWorkflowExecutionInitiatedEventAttributes,
+                      ),
+                    ).toBe(false);
+                    await Worker.runReplayHistory({ workflowsPath }, history, workflowId);
+                  }
+                  expect(wire.signals).toHaveLength(2);
+                  expect(wire.discardedSignals).toEqual(['0', '0']);
+                  expect(wire.starts).toHaveLength(1);
+                  expect(controlBusy).toBe(true);
+                  releaseControl();
+                  await occupied!.result();
+                  console.info(
+                    JSON.stringify({
+                      verifiedSuccessorStop: {
+                        template,
+                        runId,
+                        receipt,
+                        report,
+                        ...activeFacts,
+                        signals: 2,
+                        starts: 1,
+                      },
+                    }),
+                  );
+                  return;
+                }
                 await capturePreparedRun(...readKey);
                 expect(readPreparedRetention(...readKey, Date.now())).toMatchObject({
                   ...admissionStatus,
@@ -11511,11 +11721,11 @@ describe('host preparation', () => {
     expect(() => open().reserve()).toThrow('task-template-approval-superseded');
   });
 
-  async function firstAdmissionFixture(template = false) {
+  async function firstAdmissionFixture(template = false, successor = false) {
     const { openReaderBudget } = await import('../../src/adapters/codex/readerBudget.js');
     const { captureTaskBudget } = await import('../../src/worker/taskBudget.js');
-    const t = await verifiedTrialFixture(template);
-    const wire = trialClient(t);
+    const t = await verifiedTrialFixture(template, successor);
+    const wire = trialClient(t, successor ? 'PreparedLocalTaskWorkflowV2' : undefined);
     const sender = t.reopen(wire.client);
     await sender.send(t.nonce, t.deadline());
     const receipt = (await sender.record(t.nonce)).receipt!;
@@ -11545,6 +11755,201 @@ describe('host preparation', () => {
       openFirst,
     };
   }
+
+  describe('successor preparation on the verified host', () => {
+    it('holds a changed roster and refuses every later start after durable handoff', async () => {
+      const t = await firstAdmissionFixture(false, true);
+      const member = { id: 'one', binding: t.f.input.startAdmission };
+      const executors = vi.fn(() => [member]);
+      const gate = hostStartAdmission({
+        ...t.settings,
+        executors,
+        authorizeExecutor: () => t.f.input.startAdmission,
+        executorBudget: () => t.budget,
+      });
+      executors.mockReturnValueOnce([{ ...member, id: 'replacement' }]);
+      await expect(gate.admitExecutorsVerified(t.receipt, t.deadline())).rejects.toThrow();
+      expect(t.read().state.firstAdmission).toBeUndefined();
+      const original = historyDirectory(t.base.directory);
+      const copy = join(t.f.root, 'roster-journal-copy');
+      cpSync(original, copy, { recursive: true });
+      cpSync(original + '.head', copy + '.head');
+      await gate.admitExecutorsVerified(t.receipt, t.deadline());
+      const { recordedAssignment } = await import('../../src/client/preparedRunEvidence.js');
+      const { preparedTransfer } = await import('../../src/client/preparedTaskJournal.js');
+      const { pinPreparedTask } = await import('../../src/adapters/project/taskBackend.js');
+      const { hostJournal } = await import('../../src/worker/hostStartAdmission.js');
+      const run = recordedAssignment(t.f.workspace, t.a.projectId, t.a.taskId, t.receipt);
+      const { names, state } = run.entry;
+      const forged = hostJournal(copy);
+      forged.append(
+        forged.read().names,
+        {
+          ...state,
+          firstAdmission: { ...state.firstAdmission!, executors: [{ ...member, id: 'foreign' }] },
+        },
+        () => {},
+        false,
+      );
+      expect(forged.read().consistent).toBe(false);
+      const journal = hostJournal(run.directory);
+      const fenced = { ...state, handoffIntent: preparedTransfer(state) };
+      journal.append(
+        names,
+        fenced,
+        (next) => pinPreparedTask(run.home, run.owner, next, false),
+        false,
+      );
+      const status = await import('../../src/client/preparedSuccessorStatus.js');
+      const child = {
+        delivery: 'absent' as const,
+        runId: 'continued',
+        executionStatus: 'RUNNING' as const,
+        rootHistory: digest('root'),
+        childHistory: digest('child'),
+        rootStart: Buffer.from('initial'),
+      };
+      const observed = vi.spyOn(status, 'successorObservation').mockResolvedValue(child);
+      const read = (action: 'status' | 'result') =>
+        readPreparedLocalTask(
+          t.f.workspace,
+          t.config,
+          t.base.scope.target.workflowId,
+          action,
+          t.receipt,
+        );
+      for (const action of ['status', 'result'] as const) {
+        const startedAt = Date.now();
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(startedAt);
+        observed.mockClear();
+        observed.mockImplementationOnce(async () => {
+          clock.mockReturnValue(startedAt + 3200);
+          return child;
+        });
+        expect(await read(action)).toMatchObject({
+          status: 'incomplete',
+          runId: t.runId,
+          receipt: t.receipt,
+          successorRunId: 'continued',
+          executionStatus: 'RUNNING',
+          revoked: false,
+          revocation: null,
+          report: { complete: false },
+        });
+        expect(observed.mock.calls.map((call) => call.at(2))).toEqual([
+          startedAt + 5000,
+          startedAt + 5000,
+        ]);
+        clock.mockRestore();
+      }
+      observed.mockResolvedValueOnce({ ...child, childHistory: digest('different') });
+      expect(await read('status')).toMatchObject({ status: 'unknown' });
+      observed
+        .mockResolvedValueOnce({ ...child, runId: null, childHistory: null })
+        .mockResolvedValueOnce({ ...child, runId: null, childHistory: null });
+      expect(await read('status')).not.toHaveProperty('successorRunId');
+      const budgetBefore = t.snapshot();
+      const effect = vi.fn();
+      t.progress.mockClear();
+      await expect(
+        gate.beginExecutorVerified(t.receipt, 'one', t.deadline(), effect),
+      ).rejects.toThrow();
+      expect(effect).not.toHaveBeenCalled();
+      expect(t.progress).not.toHaveBeenCalled();
+      expect(t.snapshot()).toEqual(budgetBefore);
+      gate.accept(t.f.agree(t.revoke, 'withdraw'));
+      for (const delivery of ['received', 'held-run-ended'] as const) {
+        observed.mockResolvedValue({
+          ...child,
+          delivery,
+          executionStatus: delivery === 'received' ? 'RUNNING' : 'COMPLETED',
+        });
+        for (const action of ['status', 'result'] as const) {
+          expect(await read(action)).toMatchObject({
+            status: 'incomplete',
+            receipt: t.receipt,
+            runId: t.runId,
+            successorRunId: 'continued',
+            revoked: true,
+            revocation: {
+              successor: {
+                runId: 'continued',
+                delivery: delivery === 'received' ? 'signal-recorded' : delivery,
+                executorStops: {
+                  status: 'unknown',
+                  executors: [{ id: member.id, status: 'unknown', runId: t.runId }],
+                },
+              },
+            },
+          });
+        }
+      }
+      const startedAt = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(startedAt);
+      observed.mockImplementationOnce(async () => {
+        clock.mockReturnValue(startedAt + 5001);
+        throw new Error('SDK deadline exceeded');
+      });
+      const fallback = vi
+        .spyOn(status, 'readSuccessorDelivery')
+        .mockResolvedValue({ runId: null, delivery: 'unknown' });
+      const unavailable = await read('status');
+      expect(unavailable).toMatchObject({
+        status: 'unknown',
+        revoked: true,
+        runId: t.runId,
+        receipt: t.receipt,
+        revocation: {
+          delivery: 'unknown',
+          successor: {
+            runId: null,
+            delivery: 'unknown',
+            executorStops: {
+              status: 'unknown',
+              executors: [{ id: member.id, status: 'unknown', runId: t.runId }],
+            },
+          },
+          message: expect.stringContaining('Run преемника не подтверждён.') as string,
+        },
+      });
+      expect(fallback.mock.calls[0]?.[1]).toBe(startedAt + 5000);
+      fallback.mockRestore();
+      clock.mockRestore();
+      observed.mockRestore();
+      const after = t.read();
+      expect(after.consistent).toBe(true);
+      journal.append(after.names, { ...after.state, executorAttempt: 'one' }, () => {}, false);
+      expect(t.read().consistent).toBe(false);
+    });
+
+    it('requires a verified instance and retained participants before reserving V2', async () => {
+      const legacy = await setup(false, 0, undefined, undefined, undefined, true);
+      legacy.open().registerPreparation();
+      await legacy.approve();
+      expect(() => legacy.open().reserve()).toThrow('task-dispatch-origin-conflict');
+
+      const t = await verifiedFixture(false, 'main', undefined, undefined, true);
+      const settings = { ...t.base, preparation: t.preparation, currentInstance: t.current };
+      hostStartAdmission(settings).registerVerifiedPreparation();
+      await t.approve();
+      await expect(t.reserve()).rejects.toThrow('task-dispatch-origin-conflict');
+      const id = 'executor';
+      const missing = { id, binding: { sha256: digest('missing'), bytes: 7 } };
+      const member = { id, binding: t.f.store.publish(Buffer.from(id)) };
+      const reservedExecutors = vi.fn(() => [member]).mockReturnValueOnce([missing]);
+      const gate = hostStartAdmission({ ...settings, reservedExecutors });
+      await expect(gate.reserveVerified(t.deadline())).rejects.toThrow();
+      expect(t.read().state.reservation).toBeNull();
+      const nonce = await gate.reserveVerified(t.deadline());
+      expect(await gate.reserveVerified(t.deadline())).toBe(nonce);
+      expect(reservedExecutors).toHaveBeenCalledTimes(2);
+      expect(t.read().state.reservation?.executors).toEqual([member]);
+      const dispatch = vi.fn();
+      await expect(gate.sendVerified(nonce, t.deadline(), dispatch)).rejects.toThrow();
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(t.read().state.mayHaveSent).toBe(false);
+    });
+  });
 
   describe('verified executor handoff', () => {
     async function fixture() {

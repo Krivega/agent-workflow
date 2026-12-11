@@ -82,6 +82,7 @@ export async function verifyPreparedSuccessor(
   target: { previousRunId: string; runId: string },
   checkSuccessorInput: (args: unknown[], previousRunId: string) => void | Promise<void>,
   mode: 'send' | 'inspect' = 'send',
+  checkRootEvents?: (events: readonly Event[]) => void,
 ) {
   const { assignment } = origin;
   const { workflowId } = assignment.options;
@@ -122,6 +123,7 @@ export async function verifyPreparedSuccessor(
         unknown,
       );
       if (previous === undefined) {
+        checkRootEvents?.(events);
         requireContract(
           !start.initiator &&
             matches(start.input?.payloads?.[0], assignment.options.args[0]) &&
