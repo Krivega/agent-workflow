@@ -12,7 +12,7 @@ import { privateDirectory } from '../artifacts/files.js';
 // Keep the dedicated supervisor alive until its process group has been stopped and observed.
 const supervisor = `const {spawn}=require('node:child_process');process.on('message',m=>{if(m.type!=='start')return;const c=spawn(m.command.executable,m.command.args,{cwd:m.cwd,env:{PATH:process.env.PATH,LANG:process.env.LANG,LC_ALL:process.env.LC_ALL,TMPDIR:m.cwd},stdio:['ignore',1,2]});c.on('error',e=>process.send({type:'finished',code:null,signal:null,error:String(e)}));c.on('close',(code,signal)=>process.send({type:'finished',code,signal,error:null}));});process.send({type:'ready'});`;
 const exec = promisify(execFile);
-async function group(pid: number) {
+export async function checkProcessGroup(pid: number) {
   const { stdout } = await exec('ps', ['-axo', 'pgid=,pid=']);
   return stdout
     .trim()
@@ -21,6 +21,35 @@ async function group(pid: number) {
     .filter(([pgid]) => pgid === pid)
     .map(([, member]) => member!);
 }
+export async function stopCheckProcessGroup(
+  processes: WriterProcesses,
+  pid: number,
+  identity: ProcessIdentity[],
+) {
+  const retained = await processes.alive(identity),
+    members = await checkProcessGroup(pid);
+  requireContract(members.includes(pid), 'task-check-group-unknown');
+  const observed = await processes.descendants([
+    ...new Set([...members, ...retained.map((p) => p.pid)]),
+  ]);
+  requireContract(
+    observed.some((o) =>
+      identity.some((p) => p.pid === pid && p.pid === o.pid && p.started === o.started),
+    ),
+    'task-check-process-changed',
+  );
+  const terminated = await processes.terminate(observed);
+  const stopped = [
+    ...new Map([...observed, ...terminated].map((item) => [item.pid, item])).values(),
+  ];
+  for (let i = 0; i < 100 && (await processes.alive(stopped)).length; i++) await processes.wait(20);
+  requireContract(
+    (await processes.alive(stopped)).length === 0 && (await checkProcessGroup(pid)).length === 0,
+    'task-check-stop-unknown',
+  );
+  return stopped;
+}
+
 export function taskChecks(directory: string, processes: WriterProcesses) {
   privateDirectory(directory);
   let active: {
@@ -32,39 +61,7 @@ export function taskChecks(directory: string, processes: WriterProcesses) {
     if (active === null) return [];
     const own = active;
     if (own.stop === null)
-      own.stop = (async () => {
-        const retained = await processes.alive(own.identity),
-          members = await group(own.child.pid!);
-        requireContract(members.includes(own.child.pid!), 'task-check-group-unknown');
-        const observed = await processes.descendants([
-          ...new Set([...members, ...retained.map((p) => p.pid)]),
-        ]);
-        requireContract(
-          observed.some((o) =>
-            own.identity.some(
-              (p) => p.pid === own.child.pid && p.pid === o.pid && p.started === o.started,
-            ),
-          ),
-          'task-check-process-changed:' +
-            JSON.stringify({
-              pid: own.child.pid,
-              initial: own.identity,
-              retained,
-              observed,
-              exitCode: own.child.exitCode,
-              signalCode: own.child.signalCode,
-            }),
-        );
-        await processes.terminate(observed);
-        for (let i = 0; i < 100 && (await processes.alive(observed)).length; i++)
-          await processes.wait(20);
-        requireContract(
-          (await processes.alive(observed)).length === 0 &&
-            (await group(own.child.pid!)).length === 0,
-          'task-check-stop-unknown',
-        );
-        return observed;
-      })();
+      own.stop = stopCheckProcessGroup(processes, own.child.pid!, own.identity);
     try {
       const stopped = await own.stop;
       if (active === own) active = null;
