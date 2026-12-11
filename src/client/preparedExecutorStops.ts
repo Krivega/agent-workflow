@@ -2,7 +2,8 @@ import { isDeepStrictEqual as same } from 'node:util';
 import { independentTaskHold } from '../adapters/project/taskBackend.js';
 import { inspectPreparedCheckStop } from '../adapters/project/preparedCheckExecutor.js';
 import { requireContract } from '../contracts/project.js';
-import { preparedWithdrawal } from './preparedTaskJournal.js';
+import type { ArtifactRef } from '../contracts/preparation.js';
+import { preparedWithdrawal, type PreparedExecutor } from './preparedTaskJournal.js';
 import { activePreparedRoute } from './preparedActiveRoute.js';
 import { recordedAssignment } from './preparedRunEvidence.js';
 
@@ -21,7 +22,7 @@ function sources(key: Key) {
       independentTaskHold(home, owner, names, null, false),
     'task-executor-stop-unknown',
   );
-  return first.executors.map((executor) => ({
+  const participants = first.executors.map((executor) => ({
     artifactRoot: route.registration.artifactRoot,
     executor,
     started: state.executorStarts?.includes(executor.id) === true,
@@ -29,6 +30,23 @@ function sources(key: Key) {
     runId: origin.runId,
     withdrawal,
   }));
+  return {
+    participants,
+    recordedRun: route.registration.preparedWorkflowVersion === 2 ? origin.runId : undefined,
+  };
+}
+
+export function stopResults(
+  roster: readonly PreparedExecutor[],
+  results: PromiseSettledResult<ArtifactRef | null>[],
+  recordedRun?: string,
+) {
+  return roster.map(({ id }, index) => {
+    const result = results[index]!;
+    const ack = result.status === 'fulfilled' ? result.value : null;
+    const status = ack === null ? ('unknown' as const) : ('confirmed' as const);
+    return { id, status, ...(recordedRun && { runId: recordedRun, ...(ack && { ack }) }) };
+  });
 }
 
 // A missing participant must not suppress delivery to the rest of the roster.
@@ -39,16 +57,15 @@ export async function collectPreparedExecutorStops(
 ) {
   try {
     const before = sources(key);
-    const results = await Promise.allSettled(before.map(async (source) => check(source)));
+    const results = await Promise.allSettled(
+      before.participants.map(async (source) => check(source)),
+    );
     requireContract(same(before, sources(key)), 'task-executor-stop-unknown');
-    const executors = before.map(({ executor }, index) => {
-      const result = results[index]!;
-      const status =
-        result.status === 'fulfilled' && result.value !== null
-          ? ('confirmed' as const)
-          : ('unknown' as const);
-      return { id: executor.id, status };
-    });
+    const executors = stopResults(
+      before.participants.map(({ executor }) => executor),
+      results,
+      before.recordedRun,
+    );
     return {
       status: executors.every((row) => row.status === 'confirmed')
         ? ('confirmed' as const)

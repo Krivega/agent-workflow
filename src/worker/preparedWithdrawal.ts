@@ -32,6 +32,24 @@ function clientKey({ crt, key }: ReturnType<typeof temporalClientTls>['clientCer
   return certificate.publicKey;
 }
 
+export function preparedSignalConnection(
+  options: ReturnType<typeof preparedReadOptions>,
+  signalTls: PrivateTlsFiles,
+) {
+  requireContract('tls' in options, unknown);
+  const files = parsePrivateTlsFiles(signalTls);
+  const tls = temporalClientTls(files);
+  requireContract(
+    tls.serverRootCACertificate.equals(options.tls.serverRootCACertificate) &&
+      !clientKey(tls.clientCertPair).equals(clientKey(options.tls.clientCertPair)),
+    unknown,
+  );
+  return {
+    connection: Connection.lazy({ ...options, tls }),
+    check: () => requireContract(same(temporalClientTls(files), tls), unknown),
+  };
+}
+
 function source(workspace: string, projectId: string, taskId: string, receipt: string) {
   const run = recordedAssignment(workspace, projectId, taskId, receipt);
   const { entry, home, owner } = run;
@@ -99,15 +117,7 @@ export async function deliverPreparedWithdrawal(
     }
     if (entry.state.withdrawalIntent !== undefined) return await reconcile(before);
     requireContract((await observe(before)) === 'absent', unknown);
-    const files = parsePrivateTlsFiles(signalTls);
-    const tls = temporalClientTls(files);
-    const reader = options.tls;
-    requireContract(
-      tls.serverRootCACertificate.equals(reader.serverRootCACertificate) &&
-        !clientKey(tls.clientCertPair).equals(clientKey(reader.clientCertPair)),
-      unknown,
-    );
-    const connection = Connection.lazy({ ...options, tls });
+    const { connection, check } = preparedSignalConnection(options, signalTls);
     try {
       const request = {
         namespace: origin.assignment.route.namespace,
@@ -120,7 +130,7 @@ export async function deliverPreparedWithdrawal(
       withAdmissionLock(dirname(directory), () =>
         withTaskAssignmentLock(home, projectId, () => {
           recheck(entry.names);
-          requireContract(same(temporalClientTls(files), tls), unknown);
+          check();
           const next = hostJournal(directory).append(
             entry.names,
             { ...entry.state, withdrawalIntent: command },
@@ -128,7 +138,7 @@ export async function deliverPreparedWithdrawal(
             false,
           );
           recheck([...entry.names, next]);
-          requireContract(same(temporalClientTls(files), tls), unknown);
+          check();
         }),
       );
       try {

@@ -6,6 +6,11 @@ import { taskStartTarget } from '../policy/taskStartAdmission.js';
 import { identifier, parseProject, requireContract, text } from '../contracts/project.js';
 import { checkPreparedTask, preparedTaskDirectory } from '../adapters/project/taskBackend.js';
 import { activePreparedRoute } from './preparedActiveRoute.js';
+import {
+  readSuccessorDelivery,
+  successorSource,
+  successorObservation,
+} from './preparedSuccessorStatus.js';
 import { inspectPreparedExecutorStops } from './preparedExecutorStops.js';
 export { activePreparedRoute } from './preparedActiveRoute.js';
 import { dispatchFingerprint } from './taskDispatch.js';
@@ -136,9 +141,39 @@ function recordedOrigin(
 
 type Recorded = NonNullable<ReturnType<typeof recordedOrigin>>;
 
-async function readLive(client: Client, { origin, entry }: Recorded) {
+async function readLive(client: Client, { origin, entry }: Recorded, deadline: number) {
   const intent = checkedWithdrawalIntent(entry.state);
   async function once() {
+    if (entry.state.handoffIntent) {
+      const { workspace, target } = entry.state.binding;
+      const source = successorSource([workspace, target.projectId, target.taskId, origin.receipt]);
+      requireContract(same(source.run.entry.names, entry.names), unknown);
+      const child = await successorObservation(source, 'inspect', deadline);
+      if (child.runId !== null) {
+        const successor = {
+          runId: child.runId,
+          delivery:
+            child.delivery === 'held-run-ended'
+              ? ('held-run-ended' as const)
+              : child.delivery === 'received'
+                ? ('signal-recorded' as const)
+                : ('unknown' as const),
+        };
+        // The root start remains the report anchor. Closing the receiving
+        // Workflow after withdrawal does not establish a whole-task end.
+        return {
+          successor,
+          rootHistory: child.rootHistory,
+          childHistory: child.childHistory,
+          status: child.executionStatus,
+          delivery: 'absent' as const,
+          start: child.rootStart,
+          end: null,
+          closure: null,
+          heldHistory: undefined,
+        };
+      }
+    }
     const { description, events } = await verifyPreparedRoot(
       client,
       origin.assignment,
@@ -154,7 +189,7 @@ async function readLive(client: Client, { origin, entry }: Recorded) {
       entry.state.firstAdmission,
     );
     requireContract(pair.status === description.status.name, unknown);
-    return pair;
+    return { ...pair, successor: undefined };
   }
   const pair = await once();
   requireContract(same(pair, await once()), unknown);
@@ -166,7 +201,8 @@ async function observe<T>(
   route: Route,
   workflowId: string,
   receipt: string | undefined,
-  inspect: (client: Client, recorded: Recorded) => Promise<T>,
+  inspect: (client: Client, recorded: Recorded, deadline: number) => Promise<T>,
+  deadline = Date.now() + 5000,
 ) {
   const before = recordedOrigin(workspace, route, workflowId, receipt);
   if (before === null) return null;
@@ -174,7 +210,7 @@ async function observe<T>(
   const intent = checkedWithdrawalIntent(before.entry.state);
   const options = preparedReadOptions(before.readRoute);
   const observation = await withPreparedReader(assignment, options, (client, connection) =>
-    connection.withDeadline(Date.now() + 5000, () => inspect(client, before)),
+    connection.withDeadline(deadline, () => inspect(client, before, deadline)),
   );
   const current = recordedOrigin(workspace, route, workflowId, before.origin.receipt);
   requireContract(
@@ -182,6 +218,8 @@ async function observe<T>(
       same(before.origin, current.origin) &&
       same(before.entry.state.firstAdmission, current.entry.state.firstAdmission) &&
       same(intent, checkedWithdrawalIntent(current.entry.state)) &&
+      same(before.entry.state.handoffIntent, current.entry.state.handoffIntent) &&
+      (!before.entry.state.handoffIntent || same(before.entry.names, current.entry.names)) &&
       same(options, preparedReadOptions(current.readRoute)) &&
       same(before.entry.names, current.entry.names.slice(0, before.entry.names.length)) &&
       (before.withdrawal === null || same(before.withdrawal, current.withdrawal)),
@@ -226,10 +264,11 @@ export async function readWithPreparedOrigin<T>(
   legacy: () => Promise<T>,
   requiresLegacyInput = false,
 ) {
+  const deadline = Date.now() + 5000;
   const unavailable = { status: 'unknown', reason: unknown, workflowId } as const;
   const route = () => parsePreparedTaskRegistration(config, workspace);
   try {
-    const selected = await observe(workspace, route, workflowId, receipt, readLive);
+    const selected = await observe(workspace, route, workflowId, receipt, readLive, deadline);
     if (selected !== null) {
       if (requiresLegacyInput) return unavailable;
       const { origin, withdrawal, directory, entry, observation } = selected;
@@ -244,8 +283,13 @@ export async function readWithPreparedOrigin<T>(
               origin.receipt,
             )
           : undefined;
+      const successor = observation.successor &&
+        executors && {
+          ...observation.successor,
+          executorStops: executors,
+        };
       const progress = origin.assignment.instance
-        ? ({ delivery, ...(executors && { executors }) } as const)
+        ? ({ delivery, ...(executors && { executors }), ...(successor && { successor }) } as const)
         : {};
       return {
         status: 'incomplete',
@@ -254,6 +298,10 @@ export async function readWithPreparedOrigin<T>(
         receipt: origin.receipt,
         runId: origin.runId,
         executionStatus: observation.status,
+        ...(observation.successor && {
+          originRunId: origin.runId,
+          successorRunId: observation.successor.runId,
+        }),
         ...(entry.state.firstAdmission && { firstAdmission: 'recorded' as const }),
         report: ownerReport(directory, entry, observation, Date.now()),
         revoked: timed !== null,
@@ -285,6 +333,13 @@ export async function readWithPreparedOrigin<T>(
           target.taskId,
           current.origin.receipt,
         );
+        const successor = current.entry.state.handoffIntent && {
+          ...(await readSuccessorDelivery(
+            [workspace, target.projectId, target.taskId, current.origin.receipt],
+            deadline,
+          )),
+          executorStops: executors,
+        };
         const timed = timedReceipt(current.directory + '.time', current.withdrawal);
         const delivery = 'unknown' as const;
         return {
@@ -298,7 +353,11 @@ export async function readWithPreparedOrigin<T>(
             delayMs: timed.delayMs,
             delivery,
             executors,
-            message: revocationMessage({ ...timed, delivery, executors }, null),
+            ...(successor && { successor }),
+            message: revocationMessage(
+              { ...timed, delivery, executors, ...(successor && { successor }) },
+              null,
+            ),
           },
         };
       }

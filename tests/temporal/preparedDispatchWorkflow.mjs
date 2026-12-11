@@ -1,5 +1,8 @@
 import { proxyActivities, workflowInfo } from '@temporalio/workflow';
-export { PreparedLocalTaskWorkflowV1 } from '../../dist/workflows/preparedLocalTask.js';
+export {
+  PreparedLocalTaskWorkflowV1,
+  PreparedLocalTaskWorkflowV2,
+} from '../../dist/workflows/preparedLocalTask.js';
 
 // Occupy the single control slot in a different Run during withdrawal.
 export async function OccupyPreparedControl(startToCloseTimeout = '2 minutes') {

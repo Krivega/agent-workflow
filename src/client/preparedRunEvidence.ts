@@ -400,7 +400,7 @@ function firstAdmissionPrefix(events: Event[]) {
   return { lastEventId: events.length, sha256: digest(bytes) };
 }
 
-function checkAdmissionPrefix(events: readonly Event[], admission: State['firstAdmission']) {
+export function checkAdmissionPrefix(events: readonly Event[], admission: State['firstAdmission']) {
   if (!admission) return;
   const { history } = admission;
   requireContract(
@@ -546,6 +546,7 @@ export function readEvent(root: string, ref: ArtifactRef) {
 }
 
 type LivePair = Awaited<ReturnType<typeof verifyLiveEvents>>;
+type ReportEvents = Pick<LivePair, 'start' | 'heldHistory' | 'end' | 'closure'>;
 
 function eventRefs(refs: NonNullable<State['events']>) {
   return [refs.start, ...(refs.heldHistory ?? []), ...(refs.end === null ? [] : [refs.end])];
@@ -568,7 +569,7 @@ export function checkRecordedEvents(run: ReturnType<typeof recordedRun>, pair: L
   for (const ref of eventRefs(prior)) readEvent(run.root, ref);
 }
 
-function matchPinned(prior: NonNullable<State['events']>, pair: LivePair) {
+function matchPinned(prior: NonNullable<State['events']>, pair: ReportEvents) {
   requireContract(
     same(prior.start, stamp(pair.start)) &&
       (prior.end === null
@@ -625,7 +626,7 @@ function minimumWindow(time: { seconds: string; nanos: number }, nowMs: number) 
 export function ownerReport(
   directory: string,
   entry: ReturnType<typeof recordedRun>['entry'],
-  pair: LivePair,
+  pair: ReportEvents,
   nowMs: number,
 ) {
   checkJournalFiles(directory, entry.names);

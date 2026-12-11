@@ -1,16 +1,13 @@
 import { isDeepStrictEqual as same } from 'node:util';
 import { defaultPayloadConverter } from '@temporalio/common';
 import proto from '@temporalio/proto';
+import { digest } from '../adapters/artifacts/files.js';
 import { requireContract } from '../contracts/project.js';
 import {
   preparedWithdrawalSignal,
   type PreparedWithdrawal,
 } from '../contracts/preparedWithdrawal.js';
-import {
-  preparedWithdrawal,
-  preparedWithdrawalRequestId,
-  type State,
-} from './preparedTaskJournal.js';
+import { preparedWithdrawal, type State } from './preparedTaskJournal.js';
 
 const { Payload } = proto.temporal.api.common.v1;
 const { EventType: E } = proto.temporal.api.enums.v1;
@@ -41,12 +38,12 @@ export function onlyAttributes(event: Event, key: string) {
   );
 }
 
-function matchesSignal(event: Event, expected: PreparedWithdrawal) {
+function matchesSignal(event: Event, name: string, expected: unknown) {
   const signal = event.workflowExecutionSignaledEventAttributes;
   return (
-    signal?.signalName === preparedWithdrawalSignal &&
-    signal.identity === preparedWithdrawalSignal &&
-    signal.requestId === preparedWithdrawalRequestId(expected) &&
+    signal?.signalName === name &&
+    signal.identity === name &&
+    signal.requestId === digest(JSON.stringify(expected)) &&
     !signal.externalWorkflowExecution &&
     !signal.skipGenerateWorkflowTask &&
     Object.keys(signal.header?.fields ?? {}).length === 0 &&
@@ -63,6 +60,26 @@ export function withdrawalDelivery(
   events: readonly Event[],
   expected: PreparedWithdrawal | undefined,
 ): 'unknown' | 'absent' | 'received' | 'held-run-ended' {
+  return preparedSignalDelivery(events, preparedWithdrawalSignal, expected);
+}
+
+export function preparedSignalDelivery(
+  events: readonly Event[],
+  name: string,
+  expected: unknown,
+): 'unknown' | 'absent' | 'received' | 'held-run-ended';
+export function preparedSignalDelivery(
+  events: readonly Event[],
+  name: string,
+  expected: unknown,
+  child: string,
+): 'unknown' | 'absent' | 'received' | 'held-run-ended' | 'continued';
+export function preparedSignalDelivery(
+  events: readonly Event[],
+  name: string,
+  expected: unknown,
+  child?: string,
+): 'unknown' | 'absent' | 'received' | 'held-run-ended' | 'continued' {
   if (events[0]?.eventType !== E.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED) return 'unknown';
   let received = 0;
   let scheduled = 0;
@@ -81,7 +98,7 @@ export function withdrawalDelivery(
           expected === undefined ||
           received ||
           !onlyAttributes(event, 'workflowExecutionSignaledEventAttributes') ||
-          !matchesSignal(event, expected)
+          !matchesSignal(event, name, expected)
         )
           return 'unknown';
         received = id;
@@ -122,6 +139,18 @@ export function withdrawalDelivery(
         scheduled = 0;
         started = 0;
         break;
+      }
+      case E.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW: {
+        const end = event.workflowExecutionContinuedAsNewEventAttributes;
+        return child &&
+          end?.newExecutionRunId === child &&
+          id === events.length &&
+          acknowledgedTask === id - 1 &&
+          !!acknowledgedTask &&
+          onlyAttributes(event, 'workflowExecutionContinuedAsNewEventAttributes') &&
+          String(end.workflowTaskCompletedEventId) === String(acknowledgedTask)
+          ? 'continued'
+          : 'unknown';
       }
       case E.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED: {
         const end = event.workflowExecutionCompletedEventAttributes;

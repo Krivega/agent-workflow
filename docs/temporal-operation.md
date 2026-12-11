@@ -769,6 +769,39 @@ Run через `/issue-start` и `/start`, сверить уже отправл�
 Даже при завершении этого Run для остановки задачи нужны подтверждения всех
 затронутых исполнителей. Переход к преемнику и новый старт требуют отдельного допуска.
 
+### Передача остановки преемнику V2
+
+Для новой подготовленной задачи укажите `registration.preparedWorkflowVersion: 2`
+при закреплении регистрации. До резерва задайте полный список локальных
+исполнителей. При первом допуске хост повторно сверяет состав. Уже выданная
+квитанция V1 сохраняет прежний порядок доставки.
+
+На изолированном хосте с закреплённой сборкой используйте
+[команды оператора](../examples/temporal-host/prepared-successor.mjs).
+Во всех командах передавайте исходную квитанцию старта. Файл TLS содержит
+пути к CA, сертификату и ключу отправителя. Права на сервере и исключение
+конкурирующих отправителей устанавливает владелец политики.
+
+```sh
+node examples/temporal-host/prepared-successor.mjs transfer "$workspace" "$project" "$task" "$receipt" "$tls"
+node examples/temporal-host/prepared-successor.mjs inspect-transfer "$workspace" "$project" "$task" "$receipt"
+node examples/temporal-host/prepared-successor.mjs withdraw "$workspace" "$project" "$task" "$receipt" "$tls"
+node examples/temporal-host/prepared-successor.mjs inspect "$workspace" "$project" "$task" "$receipt"
+```
+
+Хостовый SDK предоставляет те же операции через `@krivega/agent-workflow/worker`.
+Используйте `transferPreparedRun` и `deliverPreparedSuccessorWithdrawal` для отправки.
+После потери ответа `inspectPreparedTransfer` и `inspectPreparedSuccessorWithdrawal`
+сверяют сохранённые намерения без ключа отправителя.
+
+Команда `transfer` закрепляет намерение передать остановку прежнего состава.
+С этого момента новые действия и списания закрыты. После подтверждённого
+Continue-As-New преемник может принять запрет для точного Run. После приёма
+отзыва хостом вызовите `withdraw`. Отдельно сверяйте доставку сигнала по истории
+преемника и подтверждение каждого исполнителя по его исходной квитанции.
+Ответ `unknown` сохраняет удержание. После потери ответа повторный вызов
+сверяет уже записанное намерение. Для чтения результата достаточно `inspect`.
+
 ### Чтение по квитанции
 
 Для версии 4 настройте `registration.temporalReadTls` до регистрации задачи.

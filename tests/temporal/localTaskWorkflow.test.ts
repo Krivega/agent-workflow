@@ -3,7 +3,10 @@ import type { Client } from '@temporalio/client';
 import { localTaskFixture } from './localTaskFixture.js';
 import { initialArbitrationFixture } from './initialArbitrationFixture.js';
 import { LocalTaskWorkflow } from '../../src/workflows/localTask.js';
-import { PreparedLocalTaskWorkflowV1 } from '../../src/workflows/preparedLocalTask.js';
+import {
+  PreparedLocalTaskWorkflowV1,
+  PreparedLocalTaskWorkflowV2,
+} from '../../src/workflows/preparedLocalTask.js';
 import { startLocalTask } from '../../src/client/localTask.js';
 import { bindTaskBackendClient } from '../../src/client/taskBackend.js';
 const sdk = vi.hoisted(() => ({
@@ -23,6 +26,7 @@ const sdk = vi.hoisted(() => ({
   stopLocalTask: vi.fn(),
   executeChild: vi.fn(),
   condition: vi.fn(),
+  continueAsNew: vi.fn(),
   info: vi.fn(),
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
   cancelled: false,
@@ -33,6 +37,7 @@ vi.mock('@temporalio/workflow', () => ({
   ChildWorkflowCancellationType: { WAIT_CANCELLATION_COMPLETED: 'WAIT' },
   ParentClosePolicy: { REQUEST_CANCEL: 'REQUEST_CANCEL' },
   condition: sdk.condition,
+  continueAsNew: sdk.continueAsNew,
   defineQuery: (s: string) => s,
   defineSignal: (s: string) => s,
   defineUpdate: (s: string) => s,
@@ -119,6 +124,152 @@ describe('held prepared Run', () => {
       throw waiting;
     });
     await expect(PreparedLocalTaskWorkflowV1(value)).rejects.toBe(waiting);
+  });
+});
+describe('held prepared V2 handoff', () => {
+  const instanceReceiptSha256 = 'f'.repeat(64),
+    rosterSha256 = 'c'.repeat(64);
+  const transfer = {
+    version: 2,
+    workflowId: 'task',
+    originRunId: 'root',
+    reservation: '1-' + 'a'.repeat(64),
+    startNonce: 'b'.repeat(64),
+    instanceReceiptSha256,
+    rosterSha256,
+  };
+  const root = {
+    schemaVersion: 2,
+    reservation: transfer.reservation,
+    instance: { receiptSha256: instanceReceiptSha256 },
+    executors: [{ id: 'writer', binding: { sha256: 'a'.repeat(64), bytes: 1 } }],
+    rosterSha256,
+  };
+  const info = {
+    workflowId: 'task',
+    runId: 'root',
+    firstExecutionRunId: 'root',
+    originalExecutionRunId: 'root',
+    memo: { agentWorkflowDispatch: transfer.startNonce },
+  };
+  const checkpoint = { schemaVersion: 2, transfer };
+  const successor = {
+    ...info,
+    runId: 'next',
+    originalExecutionRunId: 'next',
+    continuedFromExecutionRunId: 'root',
+  };
+  const withdrawalSha256 = 'a'.repeat(64);
+  const withdrawal = { ...transfer, runId: 'next', withdrawalSha256 };
+  const rootStop = {
+    version: 1,
+    workflowId: 'task',
+    runId: 'root',
+    reservation: transfer.reservation,
+    startNonce: transfer.startNonce,
+    withdrawalSha256,
+  };
+  const waiting = new Error('held');
+  const foreignPins = [
+    { reservation: '2-' + 'e'.repeat(64) },
+    { startNonce: 'e'.repeat(64) },
+    { instanceReceiptSha256: 'e'.repeat(64) },
+    { rosterSha256: 'e'.repeat(64) },
+  ];
+  function deliver(receive: (ready: () => boolean) => void) {
+    sdk.condition.mockImplementationOnce((ready: () => boolean) => {
+      expect(ready()).toBe(false);
+      receive(ready);
+      if (!ready()) throw waiting;
+    });
+  }
+  it('continues once with the pinned roster and original run after an exact transfer', async () => {
+    sdk.info.mockReturnValue(info);
+    deliver((ready) => {
+      const signal = sdk.handlers.get('preparedTransferV2')!;
+      for (const field of Object.keys(transfer)) signal({ ...transfer, [field]: 'other' });
+      for (const invalid of [null, [], { ...transfer, extra: 1 }]) signal(invalid);
+      for (const changed of foreignPins) signal({ ...transfer, ...changed });
+      signal(transfer, 'extra');
+      expect(ready()).toBe(false);
+      signal(transfer);
+      signal({ ...transfer, rosterSha256: 'd'.repeat(64) });
+    });
+    await PreparedLocalTaskWorkflowV2(root);
+    expect(sdk.continueAsNew).toHaveBeenCalledExactlyOnceWith(checkpoint);
+  });
+  it('lets a received root withdrawal take precedence over a transfer in the same activation', async () => {
+    sdk.info.mockReturnValue(info);
+    deliver(() => {
+      sdk.handlers.get('preparedTransferV2')!(transfer);
+      const stop = sdk.handlers.get('preparedWithdrawalV1')!;
+      stop({ ...rootStop, runId: 'other' });
+      stop(rootStop);
+      stop({ ...rootStop, withdrawalSha256: 'e'.repeat(64) });
+    });
+    expect(await PreparedLocalTaskWorkflowV2(root)).toEqual({
+      status: 'held-run-ended',
+      withdrawal: rootStop,
+    });
+    expect(sdk.continueAsNew).not.toHaveBeenCalled();
+  });
+  it.each([
+    [root, info],
+    [checkpoint, successor],
+  ])('holds a run with extra start arguments %#', async (value, current) => {
+    sdk.info.mockReturnValue(current);
+    deliver(() => expect(sdk.handlers.size).toBe(0));
+    await expect(
+      Reflect.apply(PreparedLocalTaskWorkflowV2, undefined, [value, 'foreign']),
+    ).rejects.toBe(waiting);
+  });
+  it('only accepts the first exact withdrawal on the continued run', async () => {
+    sdk.info.mockReturnValue(successor);
+    deliver((ready) => {
+      expect(sdk.handlers.has('preparedTransferV2')).toBe(false);
+      const stop = sdk.handlers.get('preparedSuccessorWithdrawalV2')!;
+      for (const field of Object.keys(withdrawal)) stop({ ...withdrawal, [field]: 'other' });
+      for (const invalid of [null, [], { ...withdrawal, extra: 1 }]) stop(invalid);
+      stop(withdrawal, 'extra');
+      for (const changed of foreignPins) stop({ ...withdrawal, ...changed });
+      expect(ready()).toBe(false);
+      stop(withdrawal);
+      stop({ ...withdrawal, withdrawalSha256: 'e'.repeat(64) });
+    });
+    expect(await PreparedLocalTaskWorkflowV2(checkpoint)).toEqual({
+      status: 'held-run-ended',
+      withdrawal,
+    });
+    expect(sdk.continueAsNew).not.toHaveBeenCalled();
+    expect(sdk.executeChild).not.toHaveBeenCalled();
+  });
+  it.each([
+    [null, info],
+    [{ ...root, schemaVersion: 1 }, info],
+    [{ ...root, instance: null }, info],
+    [{ ...root, rosterSha256: null }, info],
+    [{ ...root, executors: [] }, info],
+    [{ ...root, executors: undefined }, info],
+    [root, { ...info, originalExecutionRunId: 'other' }],
+    [root, { ...info, firstExecutionRunId: 'other' }],
+    [root, { ...info, memo: undefined }],
+    [root, successor],
+    [checkpoint, info],
+    [{ ...checkpoint, extra: true }, successor],
+    [{ ...checkpoint, transfer: null }, successor],
+    [checkpoint, { ...successor, workflowId: 'other' }],
+    [checkpoint, { ...successor, continuedFromExecutionRunId: 'other' }],
+    [checkpoint, { ...successor, firstExecutionRunId: 'other' }],
+    [checkpoint, { ...successor, originalExecutionRunId: 'other' }],
+  ])('keeps an unbound start or successor held %#', async (value, current) => {
+    sdk.info.mockReturnValue(current);
+    deliver(() => {
+      sdk.handlers.get('preparedTransferV2')?.(transfer);
+      sdk.handlers.get('preparedWithdrawalV1')?.(rootStop);
+      sdk.handlers.get('preparedSuccessorWithdrawalV2')?.(withdrawal);
+    });
+    await expect(PreparedLocalTaskWorkflowV2(value)).rejects.toBe(waiting);
+    expect(sdk.continueAsNew).not.toHaveBeenCalled();
   });
 });
 function fixture() {
