@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
   "baseline": {
-    "rootFiles": 266,
-    "workflowOwnedRootFiles": 261,
+    "rootFiles": 268,
+    "workflowOwnedRootFiles": 263,
     "harness2OwnedRootFiles": 1,
-    "standaloneFiles": 86,
+    "standaloneFiles": 88,
     "toolingFiles": 4
   },
   "temporal": {
@@ -103,6 +103,8 @@
           "tests/temporal/nativeWorkspace.test.ts",
           "tests/temporal/observedLoad.test.ts",
           "tests/temporal/preparation.test.ts",
+          "tests/temporal/preparedCheckExecutor.test.ts",
+          "tests/temporal/preparedExecutorMessage.test.ts",
           "tests/temporal/progressAudit.test.ts",
           "tests/temporal/reader.test.ts",
           "tests/temporal/readerAuthority.test.ts",
@@ -434,6 +436,8 @@
           "tests/temporal/nativeWorkspace.test.ts",
           "tests/temporal/observedLoad.test.ts",
           "tests/temporal/preparation.test.ts",
+          "tests/temporal/preparedCheckExecutor.test.ts",
+          "tests/temporal/preparedExecutorMessage.test.ts",
           "tests/temporal/progressAudit.test.ts",
           "tests/temporal/reader.test.ts",
           "tests/temporal/readerAuthority.test.ts",

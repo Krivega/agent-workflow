@@ -791,6 +791,14 @@
       "project": "unit"
     },
     {
+      "path": "tests/temporal/preparedCheckExecutor.test.ts",
+      "project": "unit"
+    },
+    {
+      "path": "tests/temporal/preparedExecutorMessage.test.ts",
+      "project": "unit"
+    },
+    {
       "path": "tests/temporal/progressAudit.test.ts",
       "project": "unit"
     },

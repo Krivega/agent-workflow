@@ -56,18 +56,18 @@ const discover = (config) =>
 test('registers workflow and harness2 root files without duplicate ownership', () => {
   assert.equal(registry.schemaVersion, 1);
   const registered = files(registry.repository.groups);
-  assert.equal(new Set(registered).size, 266);
-  assert.equal(registered.length, 266);
+  assert.equal(new Set(registered).size, 268);
+  assert.equal(registered.length, 268);
   assert.deepEqual(sorted(registered), sorted(baseline.rootTests.map((item) => item.path)));
   const harness = registry.repository.groups.find((group) => group.id === 'harness2');
   assert.deepEqual(harness.files, ['cli/harness2.test.ts']);
-  assert.equal(registered.length - harness.files.length - registry.baseline.toolingFiles, 261);
+  assert.equal(registered.length - harness.files.length - registry.baseline.toolingFiles, 263);
 });
 
 test('keeps all standalone tests independently from their root-project registration', () => {
   const registered = files(registry.temporal.groups);
-  assert.equal(new Set(registered).size, 86);
-  assert.equal(registered.length, 86);
+  assert.equal(new Set(registered).size, 88);
+  assert.equal(registered.length, 88);
   const old = discover('vitest.temporal.config.mjs');
   const current = discover('vitest.areas.config.mjs');
   const paths = (items) => sorted(items.map((item) => relative(import.meta.dirname, item.file)));
