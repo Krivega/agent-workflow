@@ -120,6 +120,7 @@ import {
   fixedAssignment,
   assignedInstance,
   preparedOwner,
+  preparedWithdrawal,
   readPreparedHistory,
 } from '../../src/client/preparedTaskJournal.js';
 import { selectPreparedTaskOrigin } from '../../src/client/preparedTaskOrigin.js';
@@ -8995,6 +8996,257 @@ describe('host preparation', () => {
       );
     }
 
+    type ActiveExecutorTrial = {
+      host: Parameters<typeof hostStartAdmission>[0];
+      root: string;
+      threadId: string;
+      artifactRoot: string;
+      store: ReturnType<typeof artifactStore>;
+      authority: ArtifactRef;
+      runId: string;
+      receipt: string;
+      deadline(): Date;
+      occupy(): Promise<void>;
+      busy(): boolean;
+      ownerStatus(): Promise<unknown>;
+      withdraw(): { independentHold: boolean | null };
+      key: [string, string, string, string];
+      withdrawal(): ReturnType<typeof preparedWithdrawal>;
+    };
+
+    function running(pid: number) {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+        throw error;
+      }
+    }
+
+    async function exerciseActiveExecutorStop(t: ActiveExecutorTrial) {
+      const { openReaderBudget } = await import('../../src/adapters/codex/readerBudget.js');
+      const { captureTaskBudget } = await import('../../src/worker/taskBudget.js');
+      const { createPreparedCheckExecutor, inspectPreparedCheckStop, runPreparedCheckExecutor } =
+        await import('../../src/adapters/project/preparedCheckExecutor.js');
+      const { deliverPreparedExecutorStops } =
+        await import('../../src/worker/preparedExecutorStops.js');
+      const cwd = join(realpathSync(t.root), 'check-workspace');
+      mkdirSync(cwd, { mode: 0o700 });
+      function budget(id: string) {
+        const { binding } = openReaderBudget(join(t.root, 'credits-' + id), 1);
+        const previous = captureTaskBudget(binding, t.store, null).manifest;
+        return { binding, previous, required: 1 };
+      }
+      const first = budget('first');
+      const participants = ['alpha', 'beta', 'waiting'].map((id) => {
+        const directory = join(t.root, 'executor-' + id);
+        const ledger = budget(id);
+        const executor = createPreparedCheckExecutor({
+          artifactRoot: t.artifactRoot,
+          directory,
+          id,
+          cwd,
+          command: {
+            executable: process.execPath,
+            args: [
+              '-e',
+              `
+              console.log('trial-effect ' + JSON.stringify({ key: ${JSON.stringify(digest(id))}, pid: process.pid }));
+              setTimeout(() => {}, 480000);
+            `,
+            ],
+            timeoutMs: 480000,
+          },
+        });
+        return { directory, executor, ledger };
+      });
+      const roster = participants.map(({ executor }) => executor);
+      function readEffects() {
+        return participants.flatMap(({ directory }) => {
+          const logs = join(directory, 'logs');
+          return existsSync(logs)
+            ? readdirSync(logs).flatMap((name) =>
+                readFileSync(join(logs, name), 'utf8')
+                  .trim()
+                  .split('\n')
+                  .filter((line) => line.startsWith('trial-effect '))
+                  .map(
+                    (line) =>
+                      JSON.parse(line.slice('trial-effect '.length)) as {
+                        key: string;
+                        pid: number;
+                      },
+                  ),
+              )
+            : [];
+        });
+      }
+      function member(runId: string, executor: (typeof roster)[number]) {
+        expect(runId).toBe(t.runId);
+        const match = participants.find((p) => p.executor.id === executor.id);
+        expect(match?.executor).toEqual(executor);
+        return match!;
+      }
+      const gate = hostStartAdmission({
+        ...t.host,
+        executors: () => roster,
+        authorizeFirst: () => t.authority,
+        firstBudget: () => first,
+        authorizeExecutor(_binding, _journal, runId, executor) {
+          member(runId, executor);
+          return t.authority;
+        },
+        executorBudget: (runId, executor) => member(runId, executor).ledger,
+      });
+      const outcomes: Promise<unknown>[] = [];
+      const deliver = () => deliverPreparedExecutorStops(...t.key);
+      const begin = (
+        id: string,
+        apply: Parameters<Parameters<typeof runPreparedCheckExecutor>[1]>[0],
+      ) => gate.beginExecutorVerified(t.receipt, id, t.deadline(), apply);
+      const counts = () =>
+        participants.map(
+          ({ ledger }) => captureTaskBudget(ledger.binding, t.store, ledger.previous).used,
+        );
+      const trialBegan = performance.now();
+      let withdrawn = false;
+      try {
+        const admission = await gate.admitExecutorsVerified(t.receipt, t.deadline());
+        expect(admission.executors).toEqual(roster);
+        for (const [index, executor] of roster.slice(0, 2).entries()) {
+          // Preserve a rejection while waiting for the actual command to reach its effect.
+          const run = runPreparedCheckExecutor(
+            { artifactRoot: t.artifactRoot, executor, receipt: t.receipt, runId: t.runId },
+            (effect) => begin(executor.id, effect),
+          ).then(
+            (value) => ({ value }),
+            (error: unknown) => ({ error }),
+          );
+          outcomes.push(run);
+          await Promise.race([
+            vi.waitFor(() => expect(readEffects()).toHaveLength(index + 1), { timeout: 125000 }),
+            run.then((outcome) => {
+              throw new Error('check ended before effect', { cause: outcome });
+            }),
+          ]);
+        }
+        const before = readEffects();
+        expect(before.map(({ key }) => key)).toEqual([digest('alpha'), digest('beta')]);
+        expect(before.every(({ pid }) => running(pid))).toBe(true);
+        expect(counts()).toEqual([1, 1, 0]);
+        await t.occupy();
+        expect(t.busy()).toBe(true);
+        const withdrawal = t.withdraw();
+        expect(withdrawal.independentHold).toBe(true);
+        withdrawn = true;
+        const forbidden = vi.fn();
+        await expect(begin('waiting', forbidden)).rejects.toThrow();
+        expect(forbidden).not.toHaveBeenCalled();
+        const [alpha, beta, waiting] = roster;
+        const offline = participants[1]!.directory;
+        renameSync(offline, offline + '.unavailable');
+        const confirmed = (id: string) => ({ id, status: 'confirmed' });
+        let partial;
+        try {
+          partial = await deliver();
+          expect(partial).toEqual({
+            status: 'unknown',
+            executors: [
+              confirmed(alpha!.id),
+              { id: beta!.id, status: 'unknown' },
+              confirmed(waiting!.id),
+            ],
+          });
+          expect(await t.ownerStatus()).toMatchObject({
+            runId: t.runId,
+            receipt: t.receipt,
+            revoked: true,
+            revocation: { executors: partial },
+          });
+          expect(running(before[0]!.pid)).toBe(false);
+          expect(running(before[1]!.pid)).toBe(true);
+          expect(t.busy()).toBe(true);
+        } finally {
+          renameSync(offline + '.unavailable', offline);
+        }
+        // A separate host exits after durable delivery without handing its result to the caller.
+        const hostModule = new URL('../../src/worker/preparedExecutorStops.ts', import.meta.url)
+          .href;
+        const script = `
+          import { deliverPreparedExecutorStops } from ${JSON.stringify(hostModule)};
+          const delivered = await deliverPreparedExecutorStops(...process.argv.slice(1));
+          if (delivered.status !== 'confirmed') throw new Error(JSON.stringify(delivered));
+          process.exit(74);
+        `;
+        const lost = await promisify(execFile)(
+          process.execPath,
+          ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', script, ...t.key],
+          {
+            cwd: t.key[0],
+            timeout: 20000,
+            env: { ...process.env, CODEX_HOME: t.root, CODEX_THREAD_ID: t.threadId },
+          },
+        ).then(
+          () => {
+            throw new Error('expected host exit');
+          },
+          (error: { code: number; stdout: string; stderr: string }) => error,
+        );
+        expect(lost.code, lost.stderr).toBe(74);
+        expect(lost.stdout).toBe('');
+        const repeat = await deliver();
+        expect(repeat).toEqual({
+          status: 'confirmed',
+          executors: roster.map(({ id }) => confirmed(id)),
+        });
+        expect(await t.ownerStatus()).toMatchObject({
+          runId: t.runId,
+          receipt: t.receipt,
+          revoked: true,
+          revocation: { executors: repeat },
+        });
+        const proofs = await Promise.all(
+          roster.map((executor, index) =>
+            inspectPreparedCheckStop({
+              artifactRoot: t.artifactRoot,
+              executor,
+              receipt: t.receipt,
+              runId: t.runId,
+              withdrawal: t.withdrawal(),
+              started: index < 2,
+            }),
+          ),
+        );
+        for (const proof of proofs) expect(t.store.read(proof!).length).toBeGreaterThan(0);
+        expect(new Set(proofs.map((p) => p!.sha256)).size).toBe(3);
+        await Promise.all(outcomes);
+        expect(before.every(({ pid }) => !running(pid))).toBe(true);
+        expect(performance.now() - trialBegan).toBeLessThan(480000);
+        expect(t.busy()).toBe(true);
+        await expect(begin('alpha', forbidden)).rejects.toThrow();
+        expect(forbidden).not.toHaveBeenCalled();
+        expect(counts()).toEqual([1, 1, 0]);
+        expect(readEffects()).toEqual(before);
+        return {
+          withdrawal,
+          lostReply: lost.code,
+          partial,
+          repeat,
+          proofs,
+          effects: before,
+          debits: counts(),
+          busyDuringStop: t.busy(),
+        };
+      } finally {
+        if (outcomes.length) {
+          if (!withdrawn) t.withdraw();
+          await deliver();
+          await Promise.all(outcomes);
+        }
+      }
+    }
+
     async function exerciseFirstAdmission(
       test: Awaited<ReturnType<typeof verifiedInputs>>,
       paths: { directory: string; store: string; witness: string; genesis: string },
@@ -9122,17 +9374,25 @@ describe('host preparation', () => {
         {
           template,
           first: false,
+          active: false,
           title: 'reconciles a lost verified TLS dispatch through the registered read channel',
         },
         {
           template,
           first: true,
+          active: false,
           title: 'recovers verified first admission across host exits and delivers withdrawal',
+        },
+        {
+          template,
+          first: true,
+          active: true,
+          title: 'delivers verified active executor stop with separate primary receipts',
         },
       ]),
     )(
       '$title (template $template)',
-      async ({ template, first }) => {
+      async ({ template, first, active }) => {
         const expectedDelivery = first ? 'run-ended-after-admission' : 'held-run-ended';
         const admissionStatus = first ? { firstAdmission: 'recorded' } : {};
         const sdk = await actualSdk;
@@ -9270,6 +9530,18 @@ describe('host preparation', () => {
                 expect(decision.assignment?.instance?.receiptSha256).toBe(pin.receiptSha256);
                 expect(wire.discarded).toEqual(['0']);
                 const recoveryRole = template ? 'operator' : 'owner';
+                async function occupyControl() {
+                  const control = await env.client.workflow.start('OccupyPreparedControl', {
+                    workflowId: 'control-' + randomUUID(),
+                    taskQueue,
+                    ...(active ? { args: ['5 minutes'] } : {}),
+                    workflowExecutionTimeout: active ? '5 minutes' : '2 minutes',
+                  });
+                  await vi.waitFor(() => expect(controlBusy).toBe(true), { timeout: 15000 });
+                  return control;
+                }
+                let occupied: Awaited<ReturnType<typeof occupyControl>> | undefined;
+                let activeFacts: Record<string, unknown> | undefined;
                 async function recoverAfterWithdrawal() {
                   rights.mockReturnValue([]);
                   // The authenticated Worker operator has no recovery assignment.
@@ -9313,13 +9585,46 @@ describe('host preparation', () => {
                 }
                 async function withdrawAfterAdmission() {
                   const recorded = await sender().record(nonce);
-                  const admissionFacts = await exerciseFirstAdmission(
-                    test,
-                    { ...paths, genesis },
-                    stale!,
-                    recorded.runId,
-                    recorded.receipt!,
-                  );
+                  const admissionFacts = active
+                    ? undefined
+                    : await exerciseFirstAdmission(
+                        test,
+                        { ...paths, genesis },
+                        stale!,
+                        recorded.runId,
+                        recorded.receipt!,
+                      );
+                  if (active) {
+                    const activeStop = await exerciseActiveExecutorStop({
+                      host: enrolled,
+                      root: test.f.root,
+                      threadId: test.f.threadId,
+                      artifactRoot: test.f.config.registration.artifactRoot,
+                      store: test.f.store,
+                      authority: test.f.input.startAdmission,
+                      runId: recorded.runId,
+                      receipt: recorded.receipt!,
+                      deadline,
+                      occupy: async () => {
+                        occupied = await occupyControl();
+                      },
+                      busy: () => controlBusy,
+                      ownerStatus: () =>
+                        readPreparedLocalTask(
+                          test.f.workspace,
+                          template ? test.f.config : test.f.ordinaryConfig,
+                          test.base.scope.target.workflowId,
+                          'status',
+                          recorded.receipt!,
+                        ),
+                      withdrawal: () =>
+                        preparedWithdrawal(readPreparedHistory(historyDirectory(directory)).state),
+                      withdraw: () => test.open().accept(test.f.agree(revoke, 'withdraw')),
+                      key: [test.f.workspace, test.a.projectId, test.a.taskId, recorded.receipt!],
+                    });
+                    activeFacts = activeStop;
+                    return { recorded, withdrawal: activeStop.withdrawal, admissionFacts };
+                  }
                   const status = await readPreparedLocalTask(
                     test.f.workspace,
                     template ? test.f.config : test.f.ordinaryConfig,
@@ -9373,12 +9678,7 @@ describe('host preparation', () => {
                 const handle = env.client.workflow.getHandle(workflowId, runId, {
                   followRuns: false,
                 });
-                const control = await env.client.workflow.start('OccupyPreparedControl', {
-                  workflowId: 'control-' + randomUUID(),
-                  taskQueue,
-                  workflowExecutionTimeout: '2 minutes',
-                });
-                await vi.waitFor(() => expect(controlBusy).toBe(true), { timeout: 15000 });
+                const control = occupied ?? (await occupyControl());
                 await stopWorker(workers[0]!, runs[0]!);
                 await runs[0];
                 expect(workers[0]!.getState()).toBe('STOPPED');
@@ -9463,14 +9763,21 @@ describe('host preparation', () => {
                   receipt,
                   revoked: true,
                   executionStatus: 'COMPLETED',
-                  revocation: { delivery: expectedDelivery },
+                  revocation: {
+                    delivery: expectedDelivery,
+                    ...(activeFacts && { executors: activeFacts.repeat }),
+                  },
                 });
                 expect(await deliver()).toBe(expectedDelivery);
                 expect(wire.signals).toHaveLength(1);
                 expect(wire.starts).toHaveLength(1);
                 console.info(
                   JSON.stringify({
-                    [first ? 'verifiedFirstAdmission' : 'verifiedDispatch']: {
+                    [active
+                      ? 'verifiedExecutorStop'
+                      : first
+                        ? 'verifiedFirstAdmission'
+                        : 'verifiedDispatch']: {
                       template,
                       beforeRestart,
                       delivery,
@@ -9481,10 +9788,11 @@ describe('host preparation', () => {
                       controlBusy: busyUntilEnd,
                       historyEvents: history.events!.map((event) => event.eventType),
                       workScheduled,
-                      ...(admissionFacts ?? {
-                        recoveryRole: recorded.recovery!.role,
-                        startRestored: rights().some((right) => right.start),
-                      }),
+                      ...(activeFacts ??
+                        admissionFacts ?? {
+                          recoveryRole: recorded.recovery!.role,
+                          startRestored: rights().some((right) => right.start),
+                        }),
                       cliExit: cli.code,
                       runId,
                       receipt,
@@ -11237,6 +11545,382 @@ describe('host preparation', () => {
       openFirst,
     };
   }
+
+  describe('verified executor handoff', () => {
+    async function fixture() {
+      const t = await firstAdmissionFixture();
+      const members = ['first', 'second'].map((id) => ({
+        id,
+        binding: t.f.store.publish(Buffer.from(id)),
+      }));
+      const settings = {
+        ...t.settings,
+        executors: vi.fn(() => members),
+        authorizeExecutor: vi.fn(() => t.f.input.startAdmission),
+        executorBudget: vi.fn(() => t.budget),
+      };
+      const gate = hostStartAdmission(settings);
+      const admit = () => gate.admitExecutorsVerified(t.receipt, t.deadline());
+      const begin = (id: string, callback = vi.fn()) =>
+        gate.beginExecutorVerified(t.receipt, id, t.deadline(), callback);
+      return { ...t, settings, members, gate, admit, begin };
+    }
+    it('keeps individual stop receipts available when the Workflow history is unreachable', async () => {
+      const t = await fixture();
+      const { collectPreparedExecutorStops, inspectPreparedExecutorStops } =
+        await import('../../src/client/preparedExecutorStops.js');
+      const { readWithPreparedOrigin } = await import('../../src/client/preparedTaskOrigin.js');
+      const key: [string, string, string, string] = [
+        t.f.workspace,
+        t.a.projectId,
+        t.a.taskId,
+        t.receipt,
+      ];
+      const read = () =>
+        readWithPreparedOrigin(
+          t.f.workspace,
+          t.config,
+          t.base.scope.target.workflowId,
+          t.receipt,
+          vi.fn(),
+        );
+      await t.admit();
+      expect(await inspectPreparedExecutorStops(...key)).toEqual({
+        status: 'unknown',
+        executors: [],
+      });
+      await t.begin('first');
+      const source = t.f.agree(t.revoke, 'withdraw');
+      for (const action of ['deliver', 'inspect'] as const) {
+        const { host, chat } = localChannel();
+        const [, reply] = await Promise.all([
+          t.gate.receiveRevocation(host),
+          requestStartRevocation(chat, { action, revoke: t.revoke, source }, () => true),
+        ]);
+        expect(reply.state).toBe('accepted');
+        expect(reply.message).toContain('0 из 2');
+      }
+      const observation = await collectPreparedExecutorStops(key, async ({ executor, started }) => {
+        if (executor.id === 'second') throw new Error('unreachable');
+        expect(started).toBe(true);
+        return executor.binding;
+      });
+      expect(
+        await collectPreparedExecutorStops(key, async ({ executor }) => executor.binding),
+      ).toEqual({
+        status: 'confirmed',
+        executors: t.members.map(({ id }) => ({ id, status: 'confirmed' })),
+      });
+      expect(observation).toEqual({
+        status: 'unknown',
+        executors: [
+          { id: 'first', status: 'confirmed' },
+          { id: 'second', status: 'unknown' },
+        ],
+      });
+      expect(await read()).toMatchObject({
+        revoked: true,
+        revocation: {
+          executors: {
+            status: 'unknown',
+            executors: [
+              { id: 'first', status: 'unknown' },
+              { id: 'second', status: 'unknown' },
+            ],
+          },
+        },
+      });
+      transport.trial.mockImplementation(() => {
+        throw new Error('server offline');
+      });
+      expect(await read()).toMatchObject({
+        status: 'unknown',
+        revoked: true,
+        runId: t.runId,
+        revocation: { delivery: 'unknown', executors: { status: 'unknown' } },
+      });
+    });
+
+    it('pins the full roster before independently consuming each effect once', async () => {
+      const t = await fixture();
+      await expect(t.gate.admitFirstVerified(t.receipt, t.deadline(), vi.fn())).rejects.toThrow();
+      const first = await t.admit();
+      expect(first.executors).toEqual(t.members);
+      await expect(t.admit()).rejects.toThrow();
+      await expect(t.begin('foreign')).rejects.toThrow();
+      await expect(
+        t.begin(
+          'first',
+          vi.fn(() => {
+            expect(t.read().state.executorStarts).toEqual(['first']);
+            throw new Error('lost effect reply');
+          }),
+        ),
+      ).rejects.toThrow('lost effect reply');
+      await expect(t.begin('first')).rejects.toThrow();
+      expect(t.settings.authorizeExecutor).toHaveBeenCalledWith(
+        t.read().state.binding,
+        expect.anything(),
+        t.runId,
+        t.members[0],
+      );
+      expect(t.settings.executorBudget).toHaveBeenCalledWith(t.runId, t.members[0]);
+      t.budget.previous = t.snapshot();
+      await t.begin('second');
+      expect(t.read().state.executorStarts).toEqual(['first', 'second']);
+    });
+    it('charges separately authorized ledgers for distinct executors', async () => {
+      const t = await fixture();
+      const { openReaderBudget } = await import('../../src/adapters/codex/readerBudget.js');
+      const { captureTaskBudget } = await import('../../src/worker/taskBudget.js');
+      const other = openReaderBudget(join(t.f.root, 'independent-credits'), 1);
+      const capture = () => captureTaskBudget(other.binding, t.f.store, null);
+      await t.admit();
+      await t.begin('first');
+      t.settings.executorBudget.mockReturnValueOnce({
+        binding: other.binding,
+        previous: capture().manifest,
+        required: 1,
+      });
+      await t.begin('second');
+      expect(capture().used).toBe(1);
+      expect(t.read().state.executorDebits).toEqual([t.snapshot(), capture().manifest]);
+    });
+
+    it('charges the shared ledger before a lost handoff and blocks the next executor', async () => {
+      const t = await fixture();
+      t.ledger.consume(digest('prior key'), digest('prior hash'));
+      t.budget.previous = t.snapshot();
+      await t.admit();
+      await expect(
+        t.begin(
+          'first',
+          vi.fn(() => {
+            expect(existsSync(join(t.ledger.binding.directory, '1.credit'))).toBe(true);
+            throw new Error('host lost');
+          }),
+        ),
+      ).rejects.toThrow('host lost');
+      t.budget.previous = t.snapshot();
+      const effect = vi.fn();
+      await expect(t.begin('second', effect)).rejects.toThrow('reader-model-budget-exhausted');
+      expect(effect).not.toHaveBeenCalled();
+      expect(t.read().state.executorStarts).toEqual(['first']);
+    });
+
+    it('retains the charged prefix across reopening and detects a missing multi-credit debit', async () => {
+      const t = await fixture();
+      const { openReaderBudget } = await import('../../src/adapters/codex/readerBudget.js');
+      await t.admit();
+      t.budget.required = 2;
+      await t.begin('first');
+      expect(t.read().state.executorDebits).toEqual([t.snapshot()]);
+      unlinkSync(join(t.ledger.binding.directory, '1.credit'));
+      const reopened = openReaderBudget(t.ledger.binding.directory, 2, { existingOnly: true });
+      const { captureTaskBudget } = await import('../../src/worker/taskBudget.js');
+      t.settings.executorBudget.mockReturnValueOnce({
+        binding: reopened.binding,
+        previous: captureTaskBudget(reopened.binding, t.f.store, null).manifest,
+        required: 1,
+      });
+      const effect = vi.fn();
+      await expect(t.begin('second', effect)).rejects.toThrow('task-budget-rewound');
+      expect(effect).not.toHaveBeenCalled();
+    });
+
+    it('keeps credits spent after interrupted journal publication', async () => {
+      const t = await fixture();
+      await t.admit();
+      const publish = artifactFiles.publishFile;
+      const interrupted = vi
+        .spyOn(artifactFiles, 'publishFile')
+        .mockImplementation((path, ...args) => {
+          if (
+            dirname(path) === historyDirectory(t.base.directory) &&
+            existsSync(join(t.ledger.binding.directory, '0.credit'))
+          )
+            throw new Error('sender interrupted');
+          return publish(path, ...args);
+        });
+      const effect = vi.fn();
+      await expect(t.begin('first', effect)).rejects.toThrow('sender interrupted');
+      interrupted.mockRestore();
+      expect(existsSync(join(t.ledger.binding.directory, '0.credit'))).toBe(true);
+      expect(t.read().state.executorStarts).toBeUndefined();
+      expect(effect).not.toHaveBeenCalled();
+    });
+    it('blocks a retry on another ledger after losing the host during a debit', async () => {
+      const t = await fixture();
+      const { openReaderBudget } = await import('../../src/adapters/codex/readerBudget.js');
+      const { captureTaskBudget } = await import('../../src/worker/taskBudget.js');
+      const replacement = openReaderBudget(join(t.f.root, 'replacement-credits'), 2);
+      const capture = () => captureTaskBudget(replacement.binding, t.f.store, null);
+      await t.admit();
+      const publish = artifactFiles.publishFile;
+      const interrupted = vi
+        .spyOn(artifactFiles, 'publishFile')
+        .mockImplementation((path, ...args) => {
+          const result = publish(path, ...args);
+          if (path === join(t.ledger.binding.directory, '0.credit'))
+            throw new Error('host lost after debit');
+          return result;
+        });
+      const effect = vi.fn();
+      await expect(t.begin('first', effect)).rejects.toThrow('host lost after debit');
+      interrupted.mockRestore();
+      t.settings.executorBudget.mockReturnValue({
+        binding: replacement.binding,
+        previous: capture().manifest,
+        required: 1,
+      });
+      await expect(t.begin('first', effect)).rejects.toThrow();
+      await expect(t.begin('second', effect)).rejects.toThrow();
+      expect(capture().used).toBe(0);
+      expect(effect).not.toHaveBeenCalled();
+      expect(t.read().state.executorAttempt).toBe('first');
+      expect(t.read().state.executorStarts).toBeUndefined();
+    });
+
+    it('preserves a partial multi-credit debit and holds the attempted handoff', async () => {
+      const t = await fixture();
+      await t.admit();
+      t.budget.required = 2;
+      const publish = artifactFiles.publishFile;
+      const interrupted = vi
+        .spyOn(artifactFiles, 'publishFile')
+        .mockImplementation((path, ...args) => {
+          if (path === join(t.ledger.binding.directory, '1.credit'))
+            throw new Error('charge interrupted');
+          return publish(path, ...args);
+        });
+      const effect = vi.fn();
+      await expect(t.begin('first', effect)).rejects.toThrow('charge interrupted');
+      interrupted.mockRestore();
+      expect(existsSync(join(t.ledger.binding.directory, '0.credit'))).toBe(true);
+      t.budget.previous = t.snapshot();
+      t.budget.required = 1;
+      await expect(t.begin('first', effect)).rejects.toThrow('task-dispatch-origin-unknown');
+      expect(effect).not.toHaveBeenCalled();
+      expect(t.read().state.executorStarts).toBeUndefined();
+    });
+
+    it('preserves consumed handoffs and rejects forged journal extensions', async () => {
+      const t = await fixture();
+      const directory = historyDirectory(t.base.directory);
+      function rejects(change: Record<string, unknown>) {
+        const { names, state } = t.read();
+        const previous = names.at(-1)!;
+        const bytes = Buffer.from(
+          JSON.stringify({
+            previous,
+            state: {
+              ...state,
+              ...('executorStarts' in change && {
+                executorDebits: [...(state.executorDebits ?? []), t.budget.previous],
+              }),
+              ...change,
+            },
+          }),
+        );
+        const name = names.length + '-' + digest(bytes);
+        writeFileSync(join(directory, name), bytes);
+        writeFileSync(directory + '.head', name);
+        expect(t.read().consistent).toBe(false);
+        unlinkSync(join(directory, name));
+        writeFileSync(directory + '.head', previous);
+      }
+      rejects({ executorStarts: ['first'] });
+      rejects({ executorAttempt: 'first' });
+      await t.admit();
+      rejects({ executorAttempt: 'foreign' });
+      rejects({ executorAttempt: 'first', transcript: 'different' });
+      const { names, state } = t.read();
+      const previous = names.at(-1)!;
+      const bytes = Buffer.from(
+        JSON.stringify({ previous, state: { ...state, executorAttempt: 'first' } }),
+      );
+      const pending = names.length + '-' + digest(bytes);
+      writeFileSync(join(directory, pending), bytes);
+      writeFileSync(directory + '.head', pending);
+      expect(t.read().consistent).toBe(true);
+      rejects({ executorAttempt: 'second' });
+      rejects({ executorAttempt: undefined });
+      rejects({ executorAttempt: undefined, executorStarts: ['first'], executorDebits: [] });
+      rejects({
+        executorAttempt: undefined,
+        executorStarts: ['first'],
+        executorDebits: [t.budget.previous, t.budget.previous],
+      });
+      rejects({ executorAttempt: undefined, executorStarts: ['foreign'] });
+      rejects({ executorAttempt: undefined, executorStarts: ['first'], transcript: 'different' });
+      unlinkSync(join(directory, pending));
+      writeFileSync(directory + '.head', previous);
+      await t.begin('first');
+      rejects({ executorAttempt: 'first' });
+      rejects({ executorStarts: undefined });
+      rejects({ executorStarts: ['second'] });
+      rejects({ executorStarts: ['first', 'first'] });
+      t.open().accept(t.f.agree(t.revoke, 'withdraw'));
+      rejects({ executorAttempt: 'second' });
+      rejects({ executorStarts: ['first', 'second'] });
+      await expect(t.begin('second')).rejects.toThrow();
+    });
+
+    it('requires primary bindings, separate rights and sufficient credits at the effect boundary', async () => {
+      const t = await fixture();
+      const [first, second] = t.members;
+      t.settings.executors.mockReturnValueOnce([
+        first!,
+        { id: second!.id, binding: first!.binding },
+      ]);
+      await expect(t.admit()).rejects.toThrow();
+      const nonexistent = { id: first!.id, binding: { sha256: digest('missing'), bytes: 7 } };
+      t.settings.executors.mockReturnValueOnce([nonexistent]).mockReturnValueOnce([nonexistent]);
+      await expect(t.admit()).rejects.toThrow();
+      t.settings.executors.mockReturnValueOnce(t.members).mockReturnValueOnce([first!]);
+      await expect(t.admit()).rejects.toThrow();
+      await t.admit();
+      t.settings.authorizeExecutor.mockImplementationOnce(() => {
+        throw new Error('action denied');
+      });
+      await expect(t.begin('first')).rejects.toThrow('action denied');
+      t.settings.executorBudget.mockReturnValueOnce({ ...t.budget, required: 3 });
+      await expect(t.begin('first')).rejects.toThrow('reader-model-budget-exhausted');
+      expect(t.read().state.executorStarts).toBeUndefined();
+      const effect = vi.fn();
+      const competing = await Promise.allSettled([
+        t.begin('first', effect),
+        t.begin('first', effect),
+      ]);
+      expect(competing.map((result) => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+      expect(effect).toHaveBeenCalledOnce();
+    });
+
+    it('refuses changed membership, missing authority and legacy admission', async () => {
+      const t = await fixture();
+      t.settings.executors
+        .mockReturnValueOnce([])
+        .mockReturnValueOnce([t.members[0]!, t.members[0]!]);
+      await expect(t.admit()).rejects.toThrow();
+      await expect(t.admit()).rejects.toThrow();
+      await t.admit();
+      t.settings.executors.mockReturnValueOnce(t.members.slice(1));
+      await expect(t.begin('second')).rejects.toThrow();
+      const { authorizeExecutor, ...partial } = t.settings;
+      await expect(
+        hostStartAdmission(partial).beginExecutorVerified(
+          t.receipt,
+          'second',
+          t.deadline(),
+          vi.fn(),
+        ),
+      ).rejects.toThrow();
+      const legacy = await fixture();
+      await legacy.openFirst().admitFirstVerified(legacy.receipt, legacy.deadline(), vi.fn());
+      await expect(legacy.begin('first')).rejects.toThrow();
+      expect(t.read().state.executorStarts).toBeUndefined();
+    });
+  });
 
   describe('first verified admission', () => {
     it('blocks registration on a dangling quiescence marker', async () => {

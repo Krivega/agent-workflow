@@ -183,7 +183,21 @@ export async function runTemporalTaskChat(
           (observation.status !== 'incomplete' || observation.receipt !== receipt))
       ) {
         const reason = observation.status === 'unknown' ? observation.reason : disputed;
-        write(JSON.stringify({ status: 'unknown', reason, workflowId, next_action: null }));
+        const local =
+          observation.status === 'unknown' &&
+          observation.reason === 'task-prepared-history-unknown' &&
+          observation.workflowId === workflowId &&
+          (receipt === undefined || observation.receipt === receipt)
+            ? {
+                receipt: observation.receipt,
+                runId: observation.runId,
+                revoked: observation.revoked,
+                revocation: observation.revocation,
+              }
+            : {};
+        write(
+          JSON.stringify({ status: 'unknown', reason, workflowId, ...local, next_action: null }),
+        );
         return 1;
       }
       if (observation.status === 'incomplete') {

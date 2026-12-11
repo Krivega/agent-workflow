@@ -4,7 +4,7 @@ import type { ArtifactRef } from '../contracts/preparation.js';
 import type { TaskExecutionBudget } from '../contracts/taskExecution.js';
 import { exactFields, identifier, object, requireContract } from '../contracts/project.js';
 import type { artifactStore } from '../adapters/artifacts/files.js';
-import { type openReaderBudget, readerLimitBytes } from '../adapters/codex/readerBudget.js';
+import { openReaderBudget, readerLimitBytes } from '../adapters/codex/readerBudget.js';
 import {
   ledgerImage,
   retainedPrefix,
@@ -12,7 +12,7 @@ import {
   verifyExtensions,
 } from '../adapters/codex/budgetLedger.js';
 import { withBudgetLock } from '../adapters/codex/budgetLock.js';
-import { publishFile } from '../adapters/artifacts/files.js';
+import { digest, publishFile } from '../adapters/artifacts/files.js';
 import { controlRef } from '../policy/readerControl.js';
 
 export { TaskBudgetBusy, type TaskBudgetRecord } from '../adapters/codex/budgetLedger.js';
@@ -117,11 +117,13 @@ export function withFirstTaskBudget<T>(
   decide: (
     budget: { limit: number; used: number; required: number; manifest: ArtifactRef },
     check: () => void,
+    charge?: () => ArtifactRef,
   ) => T,
+  debit?: { hash: string; retained: ArtifactRef[] },
 ) {
-  const manifest = controlRef(previous);
+  let manifest = controlRef(previous);
   const { directory } = binding;
-  return withBudgetLock(directory, (check) => {
+  function locked(check: () => void, consume?: (key: string, hash: string) => void) {
     function current() {
       const image = ledgerImage(directory, null, 'locked');
       requireContract(
@@ -138,8 +140,48 @@ export function withFirstTaskBudget<T>(
       Number.isSafeInteger(required) && required > 0 && required <= remaining,
       'reader-model-budget-exhausted',
     );
-    return decide({ limit, used, required, manifest }, current);
-  });
+    const budget = { limit, used, required, manifest };
+    if (!debit) return decide(budget, current);
+    const { hash, retained } = debit;
+    return decide(budget, current, () => {
+      const { record } = current();
+      for (const ref of retained) {
+        const earlier = object(JSON.parse(store.read(ref).toString()));
+        if (earlier.directory === directory)
+          requireContract(
+            same(earlier.binding, record.binding) &&
+              Array.isArray(earlier.credits) &&
+              same(earlier.credits, record.credits.slice(0, earlier.credits.length)),
+            'task-budget-rewound',
+          );
+      }
+      // A partial publication consumes the attempt. Never silently adopt a prior charge.
+      requireContract(
+        !record.credits.some((credit) => credit.hash === hash),
+        'task-budget-debit-already-recorded',
+      );
+      const credits = [...record.credits];
+      for (let unit = 0; unit < required; unit++) {
+        const key = digest(JSON.stringify([hash, unit]));
+        const bytes = Buffer.from(JSON.stringify({ key, hash }));
+        credits.push({
+          index: credits.length,
+          key,
+          hash,
+          ref: { sha256: digest(bytes), bytes: bytes.length },
+        });
+        consume!(key, hash);
+      }
+      const after = ledgerImage(directory, null, 'locked').record;
+      requireContract(same(after, { ...record, credits }), 'task-budget-inventory-changed');
+      manifest = store.publish(Buffer.from(JSON.stringify(after)));
+      current();
+      return manifest;
+    });
+  }
+  return debit
+    ? openReaderBudget(directory, binding.limit, { existingOnly: true }).withDebits(locked)
+    : withBudgetLock(directory, locked);
 }
 
 export function captureTaskBudget(

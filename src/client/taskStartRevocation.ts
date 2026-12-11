@@ -29,6 +29,10 @@ export function revocationMessage(
     delayMs: number | null;
     mayHaveSent: boolean | null;
     startNonce: string | null;
+    executors?: {
+      status: 'confirmed' | 'unknown';
+      executors: { id: string; status: 'confirmed' | 'unknown' }[];
+    };
     delivery?: 'unknown' | 'received' | 'held-run-ended' | 'run-ended-after-admission';
   } | null,
   waitedMs: number | null,
@@ -46,6 +50,22 @@ export function revocationMessage(
   if (receipt === null)
     return `Приём отзыва хостом не подтверждён. Длительность ожидания ${delay}. ${pendingAction}`;
   const accepted = `Хост принял отзыв. Задержка до приёма ${delay}. `;
+  if (receipt.executors) {
+    const { executors, status } = receipt.executors;
+    const run =
+      receipt.delivery === 'run-ended-after-admission'
+        ? 'Исходный Run принял запрет и завершился.'
+        : receipt.delivery === 'received'
+          ? 'Temporal записал запрет в историю исходного Run.'
+          : 'Завершение исходного Run после запрета пока не подтверждено.';
+    const confirmed = executors.filter((row) => row.status === 'confirmed').length;
+    const tally = executors.length
+      ? `Остановка подтверждена для ${confirmed} из ${executors.length} закреплённых исполнителей.`
+      : 'Состав исполнителей не подтверждён.';
+    return (
+      accepted + run + ' ' + tally + (status === 'unknown' ? ' Удерживайте новые действия.' : '')
+    );
+  }
   if (receipt.delivery === 'run-ended-after-admission')
     return (
       accepted +

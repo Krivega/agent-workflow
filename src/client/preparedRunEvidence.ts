@@ -406,13 +406,13 @@ function checkAdmissionPrefix(events: readonly Event[], admission: State['firstA
 
 // Recheck under the admission locks. An uncommitted observation could contain
 // contradictory evidence, even when the start event still matches.
-export function checkFirstAdmissionArchive(run: ReturnType<typeof recordedRun>) {
+export function checkFirstAdmissionArchive(run: ReturnType<typeof recordedRun>, member = false) {
   const { state } = run.entry;
   requireContract(
     run.readRoute.instance !== undefined &&
       run.startReportAvailable &&
       state.receipt === null &&
-      state.firstAdmission === undefined,
+      (member ? state.firstAdmission?.executors !== undefined : state.firstAdmission === undefined),
     unknown,
   );
   if (state.events === undefined) {
@@ -427,8 +427,9 @@ export function checkFirstAdmissionArchive(run: ReturnType<typeof recordedRun>) 
 export async function verifyFirstAdmissionHistory(
   run: ReturnType<typeof recordedRun>,
   deadline: Date,
+  member = false,
 ) {
-  checkFirstAdmissionArchive(run);
+  checkFirstAdmissionArchive(run, member);
   const options = preparedReadOptions(run.readRoute);
   return withPreparedReader(run.origin.assignment, options, (client, connection) =>
     connection.withDeadline(deadline, async () => {

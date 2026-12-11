@@ -2,6 +2,8 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, renameSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
+import { deliverPreparedExecutorStops } from './preparedExecutorStops.js';
+import { inspectPreparedExecutorStops } from '../client/preparedExecutorStops.js';
 import type {
   nativeTaskSource,
   NativeTaskPrimarySource,
@@ -50,6 +52,8 @@ import {
 } from '../adapters/project/taskBackend.js';
 import {
   assignedInstance,
+  preparedExecutors,
+  type PreparedExecutor,
   recoveryEvidence,
   type RecoveryDecision,
   fixedAssignment,
@@ -181,6 +185,16 @@ export function hostStartAdmission(settings: {
   // through the synchronous handoff under the locks.
   authorizeFirst?(binding: Binding, current: Journal, runId: string): ArtifactRef;
   firstBudget?(runId: string): FirstTaskBudget;
+  // The trusted host supplies the complete ordered roster for one operation.
+  // Each immutable binding identifies the specific action and executor instance.
+  executors?(runId: string): readonly PreparedExecutor[];
+  authorizeExecutor?(
+    binding: Binding,
+    current: Journal,
+    runId: string,
+    executor: PreparedExecutor,
+  ): ArtifactRef;
+  executorBudget?(runId: string, executor: PreparedExecutor): FirstTaskBudget;
   // Only a host that can establish comparable clocks may convert source time.
   sourceTimeMs?(created: number): number;
 }) {
@@ -422,7 +436,12 @@ export function hostStartAdmission(settings: {
     requireContract(preparation && currentInstance, conflict);
     return checkDispatchInstance({ directory: root, current: currentInstance }, deadline);
   }
-  function check(entry: ReturnType<typeof load>, verify?: Verify, firstRunId?: string) {
+  function check(
+    entry: ReturnType<typeof load>,
+    verify?: Verify,
+    firstRunId?: string,
+    executor?: PreparedExecutor,
+  ) {
     const { state } = entry;
     requireContract(state.receipt === null, revoked);
     requireContract(
@@ -436,7 +455,14 @@ export function hostStartAdmission(settings: {
     const admission = controlRef(
       firstRunId === undefined
         ? authorize(structuredClone(binding), observed)
-        : settings.authorizeFirst!(structuredClone(binding), observed, firstRunId),
+        : executor
+          ? settings.authorizeExecutor!(
+              structuredClone(binding),
+              observed,
+              firstRunId,
+              structuredClone(executor),
+            )
+          : settings.authorizeFirst!(structuredClone(binding), observed, firstRunId),
     );
     // Resolve the trusted sender and instance before the final policy, card,
     // consent and transcript checks. Only a first reservation needs a
@@ -770,6 +796,112 @@ export function hostStartAdmission(settings: {
 
     return undefined;
   }
+  type FirstAdmission = NonNullable<State['firstAdmission']>;
+  async function handoff<T>(
+    receipt: string,
+    deadline: Date,
+    mode: 'legacy' | 'roster' | { id: string },
+    begin: (first: FirstAdmission, executor?: PreparedExecutor) => T,
+  ) {
+    const member = typeof mode === 'object';
+    requireContract(mode === 'legacy' ? !settings.executors : settings.executors, unknown);
+    requireContract(
+      member
+        ? settings.authorizeExecutor && settings.executorBudget
+        : settings.authorizeFirst && settings.firstBudget,
+      unknown,
+    );
+    const read = () => recordedRun(binding.workspace, target.projectId, target.taskId, receipt);
+    const run = read();
+    requireContract(run.directory === directory, conflict);
+    checkFirstAdmissionArchive(run, member);
+    const { runId } = run.origin;
+    const options = preparedReadOptions(run.readRoute);
+    const verify = await observe(deadline);
+    const history = await verifyFirstAdmissionHistory(run, deadline, member);
+    return assigning(() => {
+      const entry = checkedHead(run.entry.names);
+      const { state } = entry;
+      const previous = state.preparation;
+      const roster = mode === 'legacy' ? undefined : preparedExecutors(settings.executors!(runId));
+      const executor = member ? roster!.find(({ id }) => id === mode.id) : undefined;
+      if (member)
+        requireContract(
+          executor &&
+            state.executorAttempt === undefined &&
+            same(roster, state.firstAdmission!.executors) &&
+            !state.executorStarts?.includes(mode.id),
+          unknown,
+        );
+      const finish = check(entry, verify, runId, executor);
+      const budgetSource = executor
+        ? settings.executorBudget!(runId, structuredClone(executor))
+        : settings.firstBudget!(runId);
+      const store = artifactStore(run.readRoute.route.registration.artifactRoot, {
+        existingOnly: true,
+      });
+      return withFirstTaskBudget(
+        budgetSource,
+        runId,
+        store,
+        (budget, checkBudget, charge) => {
+          // Even the budget binding has an observer supplied by the host.
+          // Finish the source, consent and policy checks after that callback.
+          if (roster)
+            requireContract(same(roster, preparedExecutors(settings.executors!(runId))), unknown);
+          const { instance } = finish();
+          const current = read();
+          requireContract(
+            same(current.entry.names, entry.names) &&
+              same(current.origin, run.origin) &&
+              same(preparedReadOptions(current.readRoute), options),
+            unknown,
+          );
+          checkFirstAdmissionArchive(current, member);
+          const names = [...entry.names];
+          if (!same(previous, state.preparation)) names.push(append(names, state));
+          const firstAdmission = state.firstAdmission ?? {
+            receipt,
+            runId,
+            history,
+            budget,
+            progress: instance!.progress,
+            ...(roster && { executors: roster }),
+          };
+          function checkHandoff() {
+            for (const target of roster ?? []) store.read(target.binding);
+            checkBudget();
+            requireOpen();
+            verify.timely();
+          }
+          checkHandoff();
+          if (executor) {
+            // Pin the attempt before any charge. A crash here must also block
+            // a competing handoff with another independently valid ledger.
+            names.push(append(names, { ...state, executorAttempt: executor.id }));
+            checkHandoff();
+            const debit = charge!();
+            checkHandoff();
+            append(names, {
+              ...state,
+              executorStarts: [...(state.executorStarts ?? []), executor.id],
+              executorDebits: [...(state.executorDebits ?? []), debit],
+            });
+          } else append(names, { ...state, firstAdmission });
+          // A lost reply or failure after publication leaves a spent decision.
+          // Only the synchronous start of the handoff is protected by the locks.
+          checkHandoff();
+          return begin(firstAdmission, executor);
+        },
+        executor
+          ? {
+              hash: digest(JSON.stringify(['prepared-executor-debit/1', receipt, runId, executor])),
+              retained: state.executorDebits ?? [],
+            }
+          : undefined,
+      );
+    });
+  }
   const admission = {
     trial: (sender: TrialSender) => {
       const trial = sdkTrial(sender);
@@ -807,58 +939,19 @@ export function hostStartAdmission(settings: {
     async reserveVerified(deadline: Date) {
       return reserve(await observe(deadline));
     },
-    async admitFirstVerified<T>(
+    admitFirstVerified<T>(receipt: string, deadline: Date, begin: (first: FirstAdmission) => T) {
+      return handoff(receipt, deadline, 'legacy', begin);
+    },
+    admitExecutorsVerified(receipt: string, deadline: Date) {
+      return handoff(receipt, deadline, 'roster', (first) => first);
+    },
+    beginExecutorVerified<T>(
       receipt: string,
+      id: string,
       deadline: Date,
-      begin: (first: NonNullable<State['firstAdmission']>) => T,
+      begin: (executor: PreparedExecutor, first: FirstAdmission) => T,
     ) {
-      const { firstBudget } = settings;
-      requireContract(settings.authorizeFirst && firstBudget, unknown);
-      const read = () => recordedRun(binding.workspace, target.projectId, target.taskId, receipt);
-      const run = read();
-      requireContract(run.directory === directory, conflict);
-      checkFirstAdmissionArchive(run);
-      const { runId } = run.origin;
-      const options = preparedReadOptions(run.readRoute);
-      const verify = await observe(deadline);
-      const history = await verifyFirstAdmissionHistory(run, deadline);
-      return assigning(() => {
-        const entry = checkedHead(run.entry.names);
-        const { state } = entry;
-        const previous = state.preparation;
-        const finish = check(entry, verify, runId);
-        const budgetSource = firstBudget(runId);
-        const store = artifactStore(run.readRoute.route.registration.artifactRoot, {
-          existingOnly: true,
-        });
-        return withFirstTaskBudget(budgetSource, runId, store, (budget, checkBudget) => {
-          // Even the budget binding has an observer supplied by the host.
-          // Finish the source, consent and policy checks after that callback.
-          const { instance } = finish();
-          const current = read();
-          requireContract(
-            same(current.entry.names, entry.names) &&
-              same(current.origin, run.origin) &&
-              same(preparedReadOptions(current.readRoute), options),
-            unknown,
-          );
-          checkFirstAdmissionArchive(current);
-          const names = [...entry.names];
-          if (!same(previous, state.preparation)) names.push(append(names, state));
-          const firstAdmission = { receipt, runId, history, budget, progress: instance!.progress };
-          function checkHandoff() {
-            checkBudget();
-            requireOpen();
-            verify.timely();
-          }
-          checkHandoff();
-          append(names, { ...state, firstAdmission });
-          // A lost reply or failure after publication leaves a spent decision.
-          // Only the synchronous start of the handoff is protected by the locks.
-          checkHandoff();
-          return begin(firstAdmission);
-        });
-      });
+      return handoff(receipt, deadline, { id }, (first, executor) => begin(executor!, first));
     },
     send<T>(
       startNonce: string,
@@ -997,6 +1090,7 @@ export function hostStartAdmission(settings: {
               '.';
             return {
               unknown: true,
+              executorReceipt: undefined,
               receipt,
               hold: true,
               mayHaveSent: receipt?.mayHaveSent ?? (state.mayHaveSent || null),
@@ -1050,6 +1144,9 @@ export function hostStartAdmission(settings: {
                   : ' Запуск ещё возможен.');
           return {
             unknown: false,
+            executorReceipt: state.firstAdmission?.executors
+              ? state.firstAdmission.receipt
+              : undefined,
             receipt,
             hold: receipt !== null || unsupported || missingReport,
             mayHaveSent: state.mayHaveSent,
@@ -1063,6 +1160,7 @@ export function hostStartAdmission(settings: {
       } catch {
         return {
           unknown: true,
+          executorReceipt: undefined,
           receipt: null,
           hold: true,
           mayHaveSent: null,
@@ -1075,7 +1173,7 @@ export function hostStartAdmission(settings: {
     },
   };
   function receiveRevocation(pipes: RevocationPipes) {
-    return answerRevocation(pipes, (request) => {
+    return answerRevocation(pipes, async (request) => {
       if (request.action === 'display') {
         exactFields(request, ['action']);
         deciding(() => refresh('retained'));
@@ -1124,6 +1222,20 @@ export function hostStartAdmission(settings: {
             'Приём этого сообщения не подтверждён. Действует запрет по квитанции другого сообщения. ' +
             status.message,
         };
+      let message = status.message;
+      if (status.executorReceipt) {
+        const inspect =
+          request.action === 'deliver'
+            ? deliverPreparedExecutorStops
+            : inspectPreparedExecutorStops;
+        const executors = await inspect(
+          binding.workspace,
+          target.projectId,
+          target.taskId,
+          status.executorReceipt,
+        );
+        message = revocationMessage({ ...status.receipt, executors }, null);
+      }
       return {
         state: 'accepted',
         message:
@@ -1134,7 +1246,7 @@ export function hostStartAdmission(settings: {
           ', SHA-256 ' +
           primary.user.sha256 +
           '. ' +
-          status.message,
+          message,
       };
     });
   }

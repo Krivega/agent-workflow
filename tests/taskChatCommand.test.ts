@@ -455,6 +455,37 @@ describe('task-chat Temporal start', () => {
       settingsPath(),
     ]);
     expect(JSON.parse(implicit.output[0]!)).toEqual({ ...unknown, next_action: null });
+    const revocation = {
+      acceptedAtMs: null,
+      delayMs: null,
+      message: 'Удержание',
+      delivery: 'unknown',
+      executors: { status: 'unknown', executors: [] as { id: string; status: 'unknown' }[] },
+    } as const;
+    const offline = {
+      ...unknown,
+      reason: 'task-prepared-history-unknown',
+      receipt: 'local',
+      runId: 'original',
+      revoked: true,
+      revocation,
+    } as const;
+    for (const [requested, expected] of [
+      [undefined, offline],
+      ['local', offline],
+      ['other', { ...unknown, reason: offline.reason }],
+    ] as const) {
+      temporalRead.mockResolvedValueOnce(offline);
+      const result = await invokeTaskChat([
+        'status',
+        '--workflow-id',
+        workflowId,
+        '--temporal-registration',
+        settingsPath(),
+        ...(requested ? ['--start-receipt', requested] : []),
+      ]);
+      expect(JSON.parse(result.output[0]!)).toEqual({ ...expected, next_action: null });
+    }
     for (const response of [
       unknown,
       {

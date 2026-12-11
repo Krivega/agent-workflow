@@ -29,7 +29,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function fixture(script = "console.log('started');setInterval(()=>{},100);") {
+function fixture(script = "console.log('started');setTimeout(()=>{},10000);") {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'prepared-executor-')));
   roots.push(root);
   const artifactRoot = join(root, 'artifacts');

@@ -32,14 +32,14 @@ async function read(bytes: AsyncIterable<unknown>) {
 
 export async function answerRevocation(
   { input, output }: RevocationPipes,
-  answer: (request: Record<string, unknown>) => Reply,
+  answer: (request: Record<string, unknown>) => Reply | Promise<Reply>,
 ) {
   await pipeline(
     input,
     async function* (bytes) {
       const envelope = await read(bytes);
       exactFields(envelope, ['id', 'request']);
-      const result = answer(object(envelope.request));
+      const result = await answer(object(envelope.request));
       yield Buffer.from(JSON.stringify({ ref: digest(JSON.stringify(envelope)), ...result }));
     },
     output,

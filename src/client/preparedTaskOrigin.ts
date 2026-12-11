@@ -4,12 +4,10 @@ import type { Client } from '@temporalio/client';
 import { checkRegistration } from '../policy/preparation.js';
 import { taskStartTarget } from '../policy/taskStartAdmission.js';
 import { identifier, parseProject, requireContract, text } from '../contracts/project.js';
-import {
-  checkPreparedTask,
-  preparedTaskDirectory,
-  taskBackendPolicy,
-  trustedTaskBackendRegistration,
-} from '../adapters/project/taskBackend.js';
+import { checkPreparedTask, preparedTaskDirectory } from '../adapters/project/taskBackend.js';
+import { activePreparedRoute } from './preparedActiveRoute.js';
+import { inspectPreparedExecutorStops } from './preparedExecutorStops.js';
+export { activePreparedRoute } from './preparedActiveRoute.js';
 import { dispatchFingerprint } from './taskDispatch.js';
 import { parsePreparedTaskRegistration } from './preparedTaskRegistration.js';
 import {
@@ -19,12 +17,8 @@ import {
   fixedAssignment,
   preparedOwner,
   readPreparedHistory,
-  reservedDispatch,
-  trialQueue,
   timedReceipt,
-  type Evidence,
   type PreparedAssignment,
-  type PreparedReservation,
 } from './preparedTaskJournal.js';
 import { revocationMessage } from './taskStartRevocation.js';
 import { checkedWithdrawalIntent } from './preparedWithdrawal.js';
@@ -57,33 +51,6 @@ export function verifyPreparedRoot(
     },
     originOnly,
   );
-}
-
-// Recovery requires the current project binding even if start authority has
-// expired. Use the route in that binding and match it to the original reserve.
-export function activePreparedRoute(
-  workspace: string,
-  preparation: Evidence,
-  reservation: PreparedReservation,
-) {
-  const policy = taskBackendPolicy(workspace);
-  requireContract(policy !== null && preparation.policy.policy.home === policy.home, unknown);
-  const pinned = preparation.policy.scope.binding;
-  const active = policy.bindings?.find(
-    (row) => row.projectId === pinned.projectId && row.taskId === pinned.taskId,
-  );
-  requireContract(same(active, pinned), unknown);
-  const route = parsePreparedTaskRegistration(
-    trustedTaskBackendRegistration(policy, workspace, pinned),
-    workspace,
-  );
-  requireContract(
-    same(route, reservedDispatch(reservation).route) &&
-      /^127\.0\.0\.1:[0-9]+$/u.test(route.address) &&
-      trialQueue(route.taskQueue),
-    unknown,
-  );
-  return route;
 }
 
 // There is one immutable journal per registered task. Never use the caller's
@@ -268,7 +235,18 @@ export async function readWithPreparedOrigin<T>(
       const { origin, withdrawal, directory, entry, observation } = selected;
       const timed = withdrawal === null ? null : timedReceipt(directory + '.time', withdrawal);
       const delivery = observation.delivery === 'absent' ? 'unknown' : observation.delivery;
-      const progress = origin.assignment.instance ? ({ delivery } as const) : {};
+      const executors =
+        timed !== null && entry.state.firstAdmission?.executors
+          ? await inspectPreparedExecutorStops(
+              workspace,
+              entry.state.binding.target.projectId,
+              entry.state.binding.target.taskId,
+              origin.receipt,
+            )
+          : undefined;
+      const progress = origin.assignment.instance
+        ? ({ delivery, ...(executors && { executors }) } as const)
+        : {};
       return {
         status: 'incomplete',
         reason: 'task-prepared-state-incomplete',
@@ -291,6 +269,42 @@ export async function readWithPreparedOrigin<T>(
       } as const;
     }
   } catch {
+    // An unreachable or continued Run cannot acknowledge a Workflow signal.
+    // The independently pinned host roster can still account for local stops.
+    try {
+      const current = recordedOrigin(workspace, route, workflowId, receipt);
+      if (
+        !requiresLegacyInput &&
+        current?.withdrawal &&
+        current.entry.state.firstAdmission?.executors
+      ) {
+        const { target } = current.entry.state.binding;
+        const executors = await inspectPreparedExecutorStops(
+          workspace,
+          target.projectId,
+          target.taskId,
+          current.origin.receipt,
+        );
+        const timed = timedReceipt(current.directory + '.time', current.withdrawal);
+        const delivery = 'unknown' as const;
+        return {
+          ...unavailable,
+          reason: 'task-prepared-history-unknown' as const,
+          receipt: current.origin.receipt,
+          runId: current.origin.runId,
+          revoked: true,
+          revocation: {
+            acceptedAtMs: timed.acceptedAtMs,
+            delayMs: timed.delayMs,
+            delivery,
+            executors,
+            message: revocationMessage({ ...timed, delivery, executors }, null),
+          },
+        };
+      }
+    } catch {
+      // The local binding is unavailable too.
+    }
     return unavailable;
   }
   const outcome = await legacy().then(

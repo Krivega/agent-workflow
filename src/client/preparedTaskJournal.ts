@@ -85,8 +85,26 @@ export type StartReport = {
 };
 // v1 did not rule out Reset in extended descriptions and task failures.
 export const runEvidenceVersion = 2;
+export type PreparedExecutor = { id: string; binding: ArtifactRef };
+export function preparedExecutors(value: readonly PreparedExecutor[]) {
+  requireContract(Array.isArray(value) && value.length > 0, unknown);
+  const executors = Array.from(value, (entry: PreparedExecutor) => {
+    exactFields(object(entry), ['id', 'binding']);
+    return { id: identifier(entry.id), binding: controlRef(entry.binding) };
+  });
+  requireContract(
+    new Set(executors.map(({ id }) => id)).size === executors.length &&
+      new Set(executors.map(({ binding }) => binding.sha256)).size === executors.length,
+    unknown,
+  );
+  return executors;
+}
 export type State = {
+  executorAttempt?: string;
+  executorStarts?: string[];
+  executorDebits?: ArtifactRef[];
   firstAdmission?: {
+    executors?: PreparedExecutor[];
     receipt: string;
     runId: string;
     history: { lastEventId: number; sha256: string };
@@ -340,7 +358,7 @@ function validFirstAdmission(previous: State | undefined, current: State, record
   const { firstAdmission, ...rest } = current;
   try {
     if (!same(previous, rest) || current.receipt !== null || !recorded) return false;
-    const { history, budget, progress } = firstAdmission;
+    const { history, budget, progress, executors } = firstAdmission;
     const { lastEventId, sha256 } = history;
     const { limit, used, required, manifest } = budget;
     const { firstNs, lastNs } = progress;
@@ -358,12 +376,54 @@ function validFirstAdmission(previous: State | undefined, current: State, record
       required <= limit - used &&
       validProgress(progress, current.dispatchProgress!.firstNs.length) &&
       same(firstAdmission, {
+        ...(executors !== undefined && { executors: preparedExecutors(executors) }),
         receipt: recorded,
         runId: current.origin!.runId,
         history: { lastEventId, sha256 },
         budget: { limit, used, required, manifest: controlRef(manifest) },
         progress: { firstNs, lastNs },
       })
+    );
+  } catch {
+    return false;
+  }
+}
+
+function validExecutorStarts(previous: State | undefined, current: State) {
+  const { executorAttempt, executorStarts, executorDebits, ...rest } = current;
+  if (previous?.executorAttempt === executorAttempt)
+    return (
+      same(previous?.executorStarts, executorStarts) &&
+      same(previous?.executorDebits, executorDebits)
+    );
+  if (
+    !previous?.firstAdmission?.executors ||
+    previous.receipt !== null ||
+    previous.events?.end != null
+  )
+    return false;
+  const { executorAttempt: pending, ...before } = previous;
+  if (pending === undefined) {
+    const { executorAttempt: id, ...unchanged } = current;
+    return (
+      same(previous, unchanged) &&
+      previous.firstAdmission.executors.some((member) => member.id === id) &&
+      !previous.executorStarts?.includes(id!)
+    );
+  }
+  if (executorAttempt !== undefined || !Array.isArray(executorDebits)) return false;
+  const prior = previous.executorStarts ?? [];
+  try {
+    return (
+      same(before, {
+        ...rest,
+        ...(previous.executorStarts && {
+          executorStarts: prior,
+          executorDebits: previous.executorDebits,
+        }),
+      }) &&
+      same(executorStarts, [...prior, pending]) &&
+      same(executorDebits, [...(previous.executorDebits ?? []), controlRef(executorDebits.at(-1))])
     );
   } catch {
     return false;
@@ -458,6 +518,7 @@ function inspectHistory(directory: string, durable: boolean) {
       const snapshot = object(JSON.parse(bytes.toString()) as unknown);
       requireContract(snapshot.previous === (names[index - 1] ?? null), unknown);
       const current = snapshot.state as State;
+      if (consistent && !validExecutorStarts(latest, current)) consistent = false;
       if (!validIntent(latest, current)) consistent = false;
       if (!validFirstAdmission(latest, current, recorded)) consistent = false;
       // A damaged tail may omit or redirect the owner. Withdrawal still
