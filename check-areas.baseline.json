@@ -787,6 +787,10 @@
       "project": "unit"
     },
     {
+      "path": "tests/temporal/pinnedPreparedTaskSource.test.ts",
+      "project": "unit"
+    },
+    {
       "path": "tests/temporal/preparation.test.ts",
       "project": "unit"
     },
@@ -796,6 +800,10 @@
     },
     {
       "path": "tests/temporal/preparedExecutorMessage.test.ts",
+      "project": "unit"
+    },
+    {
+      "path": "tests/temporal/preparedHostChannel.test.ts",
       "project": "unit"
     },
     {

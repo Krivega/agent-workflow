@@ -27,3 +27,9 @@ export {
   inspectPreparedTransfer,
   inspectPreparedSuccessorWithdrawal,
 } from '../client/preparedSuccessorStatus.js';
+
+export {
+  pinnedPreparedTaskSource,
+  type PinnedPreparedTaskSource,
+} from '../adapters/codex/nativeTaskSource.js';
+export { inspectPreparedChatScope } from './hostStartPreparation.js';

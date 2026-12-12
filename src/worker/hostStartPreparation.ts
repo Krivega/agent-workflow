@@ -1,15 +1,21 @@
 import { isDeepStrictEqual as same } from 'node:util';
 import { digest } from '../adapters/artifacts/files.js';
-import type {
-  nativeTaskSource,
-  NativeTaskPrimarySource,
+import {
+  preparedChatNativeSource,
+  type PinnedPreparedTaskSource,
+  type PreparedChatSource,
+  type NativeTaskPrimarySource,
 } from '../adapters/codex/nativeTaskSource.js';
 import {
   checkTaskPolicyExtension,
   scopedTaskPolicy,
   trustedTaskBackendRegistration,
 } from '../adapters/project/taskBackend.js';
-import { checkInitialStartOnHost } from '../adapters/project/taskStartAdmission.js';
+import {
+  checkInitialStartOnHost,
+  preparedHostPublication,
+  preparedHostSummaryKind,
+} from '../adapters/project/taskStartAdmission.js';
 import {
   taskTemplateApproval,
   verifyTemplatePublication,
@@ -24,7 +30,7 @@ import { reportAvailability } from '../policy/reportAvailability.js';
 import { taskHumanCanonical } from '../policy/taskHuman.js';
 import { hostQueues } from './hostQueues.js';
 
-type Source = ReturnType<typeof nativeTaskSource>;
+type Source = PreparedChatSource;
 type Consent = { source: NativeTaskPrimarySource; signature?: ArtifactRef };
 export type HostPreparation = { readInput(): unknown; consent(): Consent };
 const changed = 'task-chat-temporal-preview-changed';
@@ -73,7 +79,7 @@ export function inspectHostPreparation(
   );
   const scopeIds = { target, preparationId, consentId, summaryRevision };
   const content = {
-    kind: 'host-start-preparation/2',
+    kind: preparedHostSummaryKind,
     ...scopeIds,
     threadId,
     workspace,
@@ -82,12 +88,8 @@ export function inspectHostPreparation(
     summary: { ...summary, reportAvailability },
     inputs: digest(taskHumanCanonical({ policy: policy.scope, route, ...parsed, fingerprint })),
   };
-  const bytes = Buffer.from(taskHumanCanonical(content));
-  const previewDigest = digest(bytes);
-  const scope = { ...scopeIds, summary: { sha256: previewDigest, bytes: bytes.length } };
-  const approvalText = 'Подтверждаю запуск задачи ' + target.taskId + ' ' + previewDigest;
-  const publicationText = taskHumanCanonical({ content, previewDigest, approvalText });
-  const preview = { previewDigest, approvalText, publicationText };
+  const { bytes, preview } = preparedHostPublication(content);
+  const scope = { ...scopeIds, summary: { sha256: preview.previewDigest, bytes: bytes.length } };
   function currentPolicy() {
     const current = scopedTaskPolicy(workspace, target.projectId, target.taskId);
     checkTaskPolicyExtension(policy, current);
@@ -135,4 +137,20 @@ export function inspectHostPreparation(
     origin: admitted.admission.card.sha256,
     dispatch: structuredClone({ ...parsed, route }),
   };
+}
+
+/** Derive the scope from the registered input before enrolling a prepared chat. */
+export function inspectPreparedChatScope(
+  source: Source | PinnedPreparedTaskSource,
+  transcript: string,
+  identity: Omit<StartScope, 'summary'>,
+  input: unknown,
+) {
+  const { scope, preview } = inspectHostPreparation(
+    preparedChatNativeSource(source),
+    transcript,
+    identity,
+    input,
+  );
+  return { scope, preview };
 }

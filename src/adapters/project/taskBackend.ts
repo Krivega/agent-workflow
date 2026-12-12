@@ -970,6 +970,7 @@ export function reserveTaskBackend(
         }),
       ).registration,
     );
+    requireContract(pinned.preparedWorkflowVersion !== 2, 'task-prepared-host-required');
     if (pinned.taskDispatch !== undefined) {
       const endpoint = parseTaskDispatchEndpoint(pinned.taskDispatch);
       const request = { card, assignment: row };
@@ -1082,6 +1083,7 @@ export function reserveTaskBackendOnHost(
         }),
       );
       const bound = object(trusted.registration);
+      requireContract(bound.preparedWorkflowVersion !== 2, 'task-prepared-host-required');
       requireContract(
         same(parseProject(bound.project), parseProject(startContext.registration.project)) &&
           bound.hostId === startContext.registration.hostId &&
@@ -1159,6 +1161,7 @@ export function reserveTaskBackendOnHost(
         trustedTaskBackendRegistration(policy, workspaceRoot, { ...binding, card }),
       );
       const registration = object(pinned.registration);
+      requireContract(registration.preparedWorkflowVersion !== 2, 'task-prepared-host-required');
       const project = parseProject(registration.project);
       requireContract(
         registration.workspaceRoot === workspaceRoot &&

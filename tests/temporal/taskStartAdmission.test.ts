@@ -15,6 +15,11 @@ import {
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { PassThrough, type Readable, type Writable } from 'node:stream';
 import { revocationPreview } from '../../src/client/taskStartRevocation.js';
+import {
+  requestPreparedChat,
+  type PreparedChatRequest,
+  type PreparedChatResult,
+} from '../../src/client/preparedHostChannel.js';
 import { requestStartRevocation } from '../../src/client/taskStartRevocationDelivery.js';
 import { inspect as inspectError, promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -74,6 +79,13 @@ import {
 import { taskHumanCanonical } from '../../src/policy/taskHuman.js';
 import { parseLocalTask } from '../../src/policy/localTask.js';
 import { resolveTaskTemplate } from '../../src/policy/taskTemplates.js';
+import {
+  desktopTurn,
+  desktopPin,
+  pinnedDesktopHeader,
+  line as desktopLine,
+} from './pinnedDesktopFixture.js';
+import { pinnedPreparedTaskSource, inspectPreparedChatScope } from '../../src/worker/host.js';
 import { nativeTaskSource } from '../../src/adapters/codex/nativeTaskSource.js';
 import {
   taskTemplateRouteOutputs,
@@ -5565,7 +5577,7 @@ describe('host preparation', () => {
     return { service, fingerprint, rights, projects };
   }
 
-  async function verifiedTrialFixture(template = false, successor = false) {
+  function trialReaderTls() {
     const directory = realpathSync(mkdtempSync(join(os.tmpdir(), 'aw-read-tls-')));
     roots.push(directory);
     const readTls = {
@@ -5575,8 +5587,12 @@ describe('host preparation', () => {
     };
     for (const [name, path] of Object.entries(readTls))
       writeFileSync(path, name === 'ca' ? name : 'reader-' + name, { mode: 0o600 });
+    return readTls;
+  }
+
+  async function verifiedTrialFixture(template = false, successor = false) {
     const taskQueue = trialQueue();
-    const t = await verifiedFixture(template, taskQueue, undefined, readTls, successor);
+    const t = await verifiedFixture(template, taskQueue, undefined, trialReaderTls(), successor);
     const { revoke } = t.openVerified().registerVerifiedPreparation();
     await t.approve();
     const nonce = successor
@@ -5604,6 +5620,260 @@ describe('host preparation', () => {
     }
     return { ...t, taskQueue, revoke, nonce, reopen, config, rights, projects };
   }
+
+  it('refuses a legacy reservation before a prepared chat has been enrolled', async () => {
+    const t = await verifiedFixture(false, trialQueue(), undefined, undefined, true);
+    await expect(priorReservation(t)()).rejects.toThrow('task-prepared-host-required');
+  });
+
+  it.each(['direct', 'absent', 'delegated'])(
+    'показывает сводку из закреплённого чата и проверяет происхождение публикации %s',
+    async (publication) => {
+      const taskQueue = trialQueue();
+      const t = await verifiedFixture(false, taskQueue, undefined, trialReaderTls(), true);
+      const { f } = t;
+      const { transcript, threadId, workspace } = f;
+      const checkout = join(f.root, 'active-checkout');
+      mkdirSync(checkout, { mode: 0o700 });
+      const issuer = t.base.source.issuer;
+      const header = pinnedDesktopHeader(threadId, workspace);
+      writeFileSync(transcript, desktopLine(header));
+      function appendTurn(text: string, turnId: string) {
+        const first = readFileSync(transcript, 'utf8').split('\n').length;
+        const { started, context, user, delivery } = desktopTurn(threadId, turnId, checkout, text);
+        appendFileSync(transcript, [started, context, user, delivery].map(desktopLine).join(''));
+        return { transcript, turnId, user: { line: first + 2, sha256: digest(desktopLine(user)) } };
+      }
+      vi.spyOn(process, 'cwd').mockReturnValue(checkout);
+      const source = pinnedPreparedTaskSource(
+        f.store,
+        issuer,
+        desktopPin(issuer.owner, threadId, transcript, header, workspace, checkout),
+      );
+      const initial = appendTurn(
+        taskStartConsentText({
+          workspace,
+          target: t.base.scope.target,
+          card: f.admitted.admission.card,
+          previous: null,
+        }),
+        'prepared-start-turn',
+      );
+      const admitted = await prepareTaskStartAdmission(
+        f.ordinaryConfig.registration,
+        {
+          issue: () => source.issue(initial),
+          verify: async (binding) => source.verifyPrincipal(binding),
+        },
+        {
+          preparation: f.input.admission.preparation,
+          previous: null,
+          human: [human],
+          inapplicable: [],
+        },
+      );
+      const value = { ...f.input, startAdmission: admitted.ref };
+      const { scope, preview } = inspectPreparedChatScope(source, transcript, t.base.scope, value);
+      let primary = initial;
+      const host = {
+        ...t.base,
+        source,
+        scope,
+        currentInstance: t.current,
+        preparation: { readInput: () => value, consent: () => ({ source: primary }) },
+        authorize: () => admitted.ref,
+        reservedExecutors: () => [{ id: 'one', binding: admitted.ref }],
+      };
+      const { client, start, runId } = trialClient(
+        { ...t, taskQueue, nonce: '' },
+        'PreparedLocalTaskWorkflowV2',
+        '12345678-1234-4234-8234-123456789abc',
+      );
+      const { service, fingerprint } = await trialService(t, false);
+      const sender = service(client);
+      const common = {
+        workflowId: scope.target.workflowId,
+        inputHash: digest(JSON.stringify(value)),
+      };
+      async function exchange(request: PreparedChatRequest, handle = source) {
+        const input = new PassThrough();
+        const output = new PassThrough();
+        const [, reply] = await Promise.all([
+          sender.preparedChat(
+            { ...host, source: handle },
+            fingerprint,
+            t.state.temporalTls,
+            { input, output },
+            t.deadline(),
+          ),
+          requestPreparedChat({ input: output, output: input }, request),
+        ]);
+        return reply;
+      }
+      expect(await exchange({ ...common, action: 'preview' }, { ...source })).toMatchObject({
+        status: 'refused',
+      });
+      expect(await exchange({ ...common, action: 'preview' })).toMatchObject({
+        status: 'preview',
+        ...preview,
+      });
+      const request = { ...common, action: 'start' as const, previewDigest: preview.previewDigest };
+      if (publication !== 'direct') {
+        const turnId = 'display-turn';
+        const { started, context } = desktopTurn(threadId, turnId, checkout, 'Текст');
+        const display = {
+          type: 'event_msg',
+          payload: {
+            type: 'item_completed',
+            thread_id: threadId,
+            turn_id: turnId,
+            item: {
+              type: 'AgentMessage',
+              phase: 'final_answer',
+              content: [{ type: 'Text', text: preview.publicationText }],
+            },
+          },
+        };
+        started.payload.turn_attribution.turn_trigger = 'agent';
+        appendFileSync(
+          transcript,
+          [...(publication === 'delegated' ? [started] : []), context, display]
+            .map(desktopLine)
+            .join(''),
+        );
+        primary = appendTurn(preview.approvalText, 'approval-turn');
+        expect(await exchange(request)).toMatchObject({ status: 'refused' });
+        expect(start).not.toHaveBeenCalled();
+        return;
+      }
+      f.show(preview.publicationText);
+      primary = appendTurn(
+        '<send_user_message_question_reply>' +
+          preview.approvalText +
+          '</send_user_message_question_reply>',
+        'ui-turn',
+      );
+      expect(await exchange(request)).toMatchObject({ status: 'refused' });
+      expect(start).not.toHaveBeenCalled();
+      primary = appendTurn(preview.approvalText, 'approval-turn');
+      expect(await exchange(request)).toMatchObject({ status: 'accepted', runId });
+      expect(start).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([false, true])('serves the enrolled chat over private pipes (%s)', async (template) => {
+    const taskQueue = trialQueue();
+    const t = await verifiedFixture(template, taskQueue, undefined, trialReaderTls(), true);
+    const { client, start, runId } = trialClient(
+      { ...t, taskQueue, nonce: '' },
+      'PreparedLocalTaskWorkflowV2',
+      '12345678-1234-4234-8234-123456789abc',
+    );
+    const { service, fingerprint, rights } = await trialService(t, template);
+    const sender = service(client);
+    const host = {
+      ...t.base,
+      preparation: t.preparation,
+      currentInstance: t.current,
+      reservedExecutors: () => [{ id: 'one', binding: t.f.input.startAdmission }],
+    };
+    const workflowId = host.scope.target.workflowId;
+    const inputHash = digest(JSON.stringify(t.value));
+    async function exchange(request: PreparedChatRequest, deadline = t.deadline()) {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      const [, result] = await Promise.all([
+        sender.preparedChat(host, fingerprint, t.state.temporalTls, { input, output }, deadline),
+        requestPreparedChat({ input: output, output: input }, request),
+      ]);
+      return result;
+    }
+    const chatRoot = realpathSync(mkdtempSync(join(os.tmpdir(), 'aw-prepared-chat-')));
+    roots.push(chatRoot);
+    async function runCli(request: PreparedChatRequest) {
+      const flags = [
+        '--prepared-host',
+        '--workflow-id',
+        request.workflowId,
+        '--input-hash',
+        request.inputHash,
+      ];
+      if (request.action === 'start') {
+        flags.push('--preview-digest', request.previewDigest);
+        if (request.templateApproval) {
+          const ref = join(chatRoot, 'approval-ref.json');
+          writeFileSync(ref, JSON.stringify(request.templateApproval), { mode: 0o600 });
+          flags.push('--template-approval', ref);
+        }
+      }
+      const entry = fileURLToPath(new URL('../../cli/entry.mjs', import.meta.url));
+      const child = spawn(process.execPath, [entry, 'task-chat', request.action, ...flags], {
+        cwd: chatRoot,
+        env: { PATH: process.env.PATH },
+        stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+        timeout: 10000,
+      });
+      const done = once(child, 'close');
+      const output: Buffer[] = [];
+      const errors: Buffer[] = [];
+      child.stdout!.on('data', (bytes: Buffer) => output.push(bytes));
+      child.stderr!.on('data', (bytes: Buffer) => errors.push(bytes));
+      const [exit] = await Promise.all([
+        done,
+        sender.preparedChat(
+          host,
+          fingerprint,
+          t.state.temporalTls,
+          {
+            input: child.stdio[4] as Readable,
+            output: child.stdio[3] as Writable,
+          },
+          t.deadline(),
+        ),
+      ]);
+      expect(exit, Buffer.concat([...output, ...errors]).toString()).toEqual([0, null]);
+      return JSON.parse(Buffer.concat(output).toString()) as PreparedChatResult;
+    }
+    const preview = { action: 'preview' as const, workflowId, inputHash };
+    expect(await exchange(preview, new Date(0))).toMatchObject({ status: 'refused' });
+    expect(await runCli(preview)).toMatchObject({
+      status: 'preview',
+      ...t.preview,
+      revoke: t.open().preview().revoke,
+    });
+    expect(t.read().state.reservation).toBeNull();
+    await t.approve();
+    expect(await exchange({ ...preview, inputHash: '0'.repeat(64) })).toMatchObject({
+      status: 'refused',
+    });
+    expect(await exchange({ ...preview, workflowId: 'aw/task/neutral/two' })).toMatchObject({
+      status: 'refused',
+    });
+    const request = {
+      ...preview,
+      action: 'start' as const,
+      previewDigest: t.preview.previewDigest,
+      ...(template && { templateApproval: t.preparation.consent().signature! }),
+    };
+    expect(await exchange({ ...request, previewDigest: '0'.repeat(64) })).toMatchObject({
+      status: 'refused',
+    });
+    expect(
+      await exchange({ ...request, templateApproval: { bytes: 42, sha256: 'f'.repeat(64) } }),
+    ).toMatchObject({ status: 'refused' });
+    expect(start).not.toHaveBeenCalled();
+    const accepted = await runCli(request);
+    expect(accepted).toMatchObject({
+      status: 'accepted',
+      workflowId,
+      runId,
+      receipt: t.read().names.at(-1),
+    });
+    expect(await exchange(request)).toMatchObject({ status: 'unknown' });
+    rights.mockReturnValue([]);
+    expect(await exchange(request)).toMatchObject({ status: 'unknown' });
+    expect(start).toHaveBeenCalledTimes(1);
+  });
 
   it.each([false, true])(
     'sends one pinned TLS trial and reconciles after loss of operator authority (%s)',
@@ -6008,11 +6278,13 @@ describe('host preparation', () => {
   });
 
   type TrialFixture = Awaited<ReturnType<typeof trialFixture | typeof verifiedTrialFixture>>;
-  function trialOptions(t: TrialFixture) {
+  type TrialClientFixture = Pick<TrialFixture, 'f' | 'base' | 'taskQueue' | 'nonce'> &
+    ({ state: DispatchInstanceState } | { state?: never });
+  function trialOptions(t: TrialClientFixture) {
     return {
       connection: {
         address: t.f.config.address,
-        ...('state' in t ? { tls: dispatchClient.temporalClientTls(t.state.temporalTls) } : {}),
+        ...(t.state ? { tls: dispatchClient.temporalClientTls(t.state.temporalTls) } : {}),
         interceptors: [],
         channelArgs: { 'grpc.enable_retries': 0 },
       },
@@ -6049,9 +6321,12 @@ describe('host preparation', () => {
     expect(start).not.toHaveBeenCalled();
   });
 
-  function trialClient(t: TrialFixture, type = 'PreparedLocalTaskWorkflowV1') {
+  function trialClient(
+    t: TrialClientFixture,
+    type = 'PreparedLocalTaskWorkflowV1',
+    runId = 'original',
+  ) {
     const workflowId = t.base.scope.target.workflowId;
-    const runId = 'original';
     const taskQueue = t.taskQueue;
     const first = {
       workflowId,
@@ -6095,10 +6370,20 @@ describe('host preparation', () => {
       }),
       fetchHistory: history,
     }));
-    const start = vi.fn(async (_type: string, options: { args: unknown[] }) => {
-      first.input.payloads = options.args.map((value) => defaultPayloadConverter.toPayload(value));
-      return { firstExecutionRunId: runId };
-    });
+    const start = vi.fn(
+      async (
+        _type: string,
+        options: { args: unknown[]; memo: { agentWorkflowDispatch: string } },
+      ) => {
+        first.memo.fields.agentWorkflowDispatch = defaultPayloadConverter.toPayload(
+          options.memo.agentWorkflowDispatch,
+        );
+        first.input.payloads = options.args.map((value) =>
+          defaultPayloadConverter.toPayload(value),
+        );
+        return { firstExecutionRunId: runId };
+      },
+    );
     const client = {
       options: { namespace: 'default', identity: taskQueue },
       connection: {
@@ -6519,32 +6804,38 @@ describe('host preparation', () => {
     }
   });
 
+  async function revokedReaderFixture(template: boolean) {
+    const t = await verifiedTrialFixture(template);
+    const mock = trialClient(t);
+    const sender = t.reopen(mock.client);
+    await sender.send(t.nonce, t.deadline());
+    const receipt = (await sender.record(t.nonce)).receipt!;
+    const workspace = t.f.workspace;
+    const workflowId = t.base.scope.target.workflowId;
+    const key = [workspace, t.a.projectId, t.a.taskId, receipt] as const;
+    const route = parsePreparedTaskRegistration(t.config, workspace);
+    const files = route.registration.temporalReadTls!;
+    const expected = {
+      status: 'incomplete',
+      runId: mock.runId,
+      receipt,
+      revoked: true,
+      revocation: { delivery: 'unknown' },
+      executionStatus: 'RUNNING',
+    };
+    const read = () => readPreparedLocalTask(workspace, t.config, workflowId, 'result', receipt);
+    const unknown = { status: 'unknown', reason: 'task-dispatch-origin-unknown', workflowId };
+    t.state.operators = [];
+    t.open().accept(t.f.agree(t.revoke, 'withdraw'));
+    transport.lazy.mockClear();
+    return { t, mock, workspace, workflowId, key, route, files, expected, read, unknown, receipt };
+  }
+
   it.each([false, true])(
     'reads and captures a revoked verified Run with the reader certificate (template %s)',
     async (template) => {
-      const t = await verifiedTrialFixture(template);
-      const mock = trialClient(t);
-      const sender = t.reopen(mock.client);
-      await sender.send(t.nonce, t.deadline());
-      const receipt = (await sender.record(t.nonce)).receipt!;
-      const workspace = t.f.workspace;
-      const workflowId = t.base.scope.target.workflowId;
-      const key = [workspace, t.a.projectId, t.a.taskId, receipt] as const;
-      const route = parsePreparedTaskRegistration(t.config, workspace);
-      const files = route.registration.temporalReadTls!;
-      const expected = {
-        status: 'incomplete',
-        runId: mock.runId,
-        receipt,
-        revoked: true,
-        revocation: { delivery: 'unknown' },
-        executionStatus: 'RUNNING',
-      };
-      const read = () => readPreparedLocalTask(workspace, t.config, workflowId, 'result', receipt);
-      const unknown = { status: 'unknown', reason: 'task-dispatch-origin-unknown', workflowId };
-      t.state.operators = [];
-      t.open().accept(t.f.agree(t.revoke, 'withdraw'));
-      transport.lazy.mockClear();
+      const { t, mock, workspace, workflowId, key, route, files, expected, read, receipt } =
+        await revokedReaderFixture(template);
       await expect(read()).resolves.toMatchObject(expected);
       await expect(
         readDispatchedLocalTask(workspace, t.config, workflowId, 'status', undefined, receipt),
@@ -6586,6 +6877,16 @@ describe('host preparation', () => {
           },
         });
       }
+      expect(mock.start).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([false, true])(
+    'retains the captured Run when registration or reader certificate changes (template %s)',
+    async (template) => {
+      const { t, mock, key, files, read, unknown, receipt } = await revokedReaderFixture(template);
+      await capturePreparedRun(...key);
+      const readerCert = readFileSync(files.cert);
       const captureHead = readFileSync(historyDirectory(t.base.directory) + '.head');
       const history = mock.history.getMockImplementation()!;
       const registration = t.a.registration.path;
@@ -6609,6 +6910,23 @@ describe('host preparation', () => {
         return history();
       });
       await expect(capturePreparedRun(...key)).rejects.toThrow();
+      expect(readFileSync(historyDirectory(t.base.directory) + '.head')).toEqual(captureHead);
+      expect(readPreparedRetention(...key, Date.now())).toMatchObject({
+        status: 'started',
+        runId: mock.runId,
+        receipt,
+        retain: true,
+      });
+      expect(mock.start).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([false, true])(
+    'holds the captured Run on foreign history, foreign CA or missing reader key (template %s)',
+    async (template) => {
+      const { t, mock, key, files, read, unknown, receipt } = await revokedReaderFixture(template);
+      await capturePreparedRun(...key);
+      const captureHead = readFileSync(historyDirectory(t.base.directory) + '.head');
       const [payload] = mock.first.input.payloads;
       mock.first.input.payloads = [defaultPayloadConverter.toPayload({ foreign: true })];
       await expect(read()).resolves.toEqual(unknown);

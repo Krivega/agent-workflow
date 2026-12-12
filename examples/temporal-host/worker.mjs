@@ -209,7 +209,10 @@ const entries = config.projects.map(
       realpathSync(settings.registration.workspaceRoot),
     );
     assert(typeof threadId === 'string' && threadId.length);
-    assert.equal(route.address, '127.0.0.1:7233');
+    if (route.address === '127.0.0.1:17243' && (checkingPollers || instance)) {
+      // The sender reads its own dispatch TLS inputs in instance.check().
+      if (checkingPollers) assert(workerConnectionOptions(route.address, config.temporalTls).tls);
+    } else assert.equal(route.address, '127.0.0.1:7233');
     if (retainedStartApproval !== undefined) {
       const { workflowId, runId, workspace, principal } = retainedStartApproval;
       assert.deepEqual(Object.keys(retainedStartApproval).sort(), [

@@ -819,6 +819,10 @@
       "owner": "workflow"
     },
     {
+      "path": "tests/temporal/pinnedPreparedTaskSource.test.ts",
+      "owner": "workflow"
+    },
+    {
       "path": "tests/temporal/preparation.test.ts",
       "owner": "workflow"
     },
@@ -828,6 +832,10 @@
     },
     {
       "path": "tests/temporal/preparedExecutorMessage.test.ts",
+      "owner": "workflow"
+    },
+    {
+      "path": "tests/temporal/preparedHostChannel.test.ts",
       "owner": "workflow"
     },
     {

@@ -212,6 +212,10 @@ export function requireClientTaskBackend(
       );
       const pinned = object(trusted.registration);
       requireContract(
+        workflowType !== 'LocalTaskWorkflow' || pinned.preparedWorkflowVersion !== 2,
+        'task-prepared-host-required',
+      );
+      requireContract(
         same(parseProject(pinned.project), project) &&
           pinned.workspaceRoot === registration.workspaceRoot &&
           pinned.hostId === registration.hostId &&

@@ -423,7 +423,7 @@ function checkDispatchInstance(root, host, worker, configuration, save) {
     };
     Connection.lazy = ({address,tls}) => {
       writeFileSync(${JSON.stringify(closed)},'opened');
-      assert.equal(address,'127.0.0.1:7233');
+      assert.equal(address,process.env.EXPECTED_ADDRESS ?? '127.0.0.1:7233');
       assert.deepEqual(tls,{serverRootCACertificate:Buffer.from('ca'),clientCertPair:{crt:Buffer.from('cert'),key:Buffer.from('key')}});
       let i=0;
       return {
@@ -545,16 +545,45 @@ function checkDispatchInstance(root, host, worker, configuration, save) {
   const initial = readFileSync(project.file);
   const registered = JSON.parse(initial);
   const proof = { sha256: 'a'.repeat(64), bytes: 1 };
-  function current(env = {}) {
-    const configuration = JSON.parse(
-      execFileSync(process.execPath, [worker, '--check-pollers', host]),
-    );
+  const pollerArgs = [worker, '--check-pollers', host];
+  const describe = () => JSON.parse(execFileSync(process.execPath, pollerArgs));
+  function current(env = {}, configuration = describe()) {
     const identity = owner.pid + '@aw-' + owner.id + '-' + configuration.configurationSha256;
     return invoke(JSON.stringify({ ...row, configuration, identity }) + '\n', {
       ...env,
       OBSERVED_IDENTITY: identity,
     });
   }
+  const protectedAddress = '127.0.0.1:17243';
+  save(project.file, { ...registered, address: protectedAddress });
+  function rejectPollers() {
+    const result = spawnSync(process.execPath, pollerArgs, { encoding: 'utf8' });
+    assert.deepEqual(
+      [result.status, result.stdout, result.stderr.trim()],
+      [1, '', 'pollers-unverified'],
+    );
+  }
+  rejectPollers();
+  save(settings, { ...parsed, temporalTls: tls });
+  const protectedConfig = describe();
+  assert.equal(protectedConfig.address, protectedAddress);
+  writeFileSync(settings, original);
+  failed(invoke());
+  assert.throws(() => readFileSync(closed), { code: 'ENOENT' });
+  assert.equal(current({ EXPECTED_ADDRESS: protectedAddress }, protectedConfig).status, 0);
+  save(join(host, 'dispatch.json'), {});
+  failed(current({ EXPECTED_ADDRESS: protectedAddress }, protectedConfig));
+  assert.throws(() => readFileSync(closed), { code: 'ENOENT' });
+  save(join(host, 'dispatch.json'), { temporalTls: tls });
+  save(settings, { ...parsed, temporalTls: tls });
+  for (const address of ['0.0.0.0:17243', 'other:17243', '127.0.0.1:17244']) {
+    save(project.file, { ...registered, address });
+    rejectPollers();
+    failed(current({ EXPECTED_ADDRESS: address }, { ...protectedConfig, address }));
+    assert.throws(() => readFileSync(closed), { code: 'ENOENT' });
+  }
+  writeFileSync(project.file, initial);
+  writeFileSync(settings, original);
   const approval = {
     socket: '/socket',
     threadId: 'different',
@@ -1037,6 +1066,17 @@ test('actual package keeps CLI, SDK and versioned instructions without developme
       assert.ok(closure.reachable.includes(entry), 'unreachable runtime source: ' + entry);
     run('/usr/bin/tar', ['-xzf', archive, '-C', temporary]);
     const root = join(temporary, 'package');
+    const guide = 'docs/temporal-operation.md';
+    const section = 'Подготовленный старт из чата';
+    const anchor = section.toLowerCase().replaceAll(' ', '-');
+    assert.ok(
+      readFileSync(join(root, 'CURRENT-CHAT.md'), 'utf8').includes(`](${guide}#${anchor})`),
+    );
+    assert.ok(
+      readFileSync(join(root, guide), 'utf8')
+        .split('\n')
+        .includes('### ' + section),
+    );
     // Check file contents as well as names: a public guide can acquire a machine-local path.
     for (const entry of entries) {
       const path = join(temporary, entry);

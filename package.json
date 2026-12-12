@@ -75,6 +75,7 @@
     "docs/current-chat/*.md",
     "docs/design/api-contract.md",
     "docs/quality/agent-workflow-contracts.md",
+    "docs/temporal-operation.md",
     "docs/temporal-sdk.md",
     ".agents/README.md",
     ".agents/skills/**/*.md",

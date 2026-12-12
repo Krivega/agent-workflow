@@ -1,3 +1,8 @@
+import {
+  preparedChatNativeSource,
+  type PinnedPreparedTaskSource,
+} from '../adapters/codex/nativeTaskSource.js';
+import { answerPreparedChat, type PreparedChatPipes } from '../client/preparedHostChannel.js';
 import { createHmac, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, renameSync } from 'node:fs';
 import { createServer, type ServerOptions } from 'node:https';
@@ -1169,6 +1174,96 @@ export function createTaskDispatchService(settings: {
   // Local trusted host only. These methods are deliberately absent from dispatch()
   // and grant no additional operation to remote peers.
   return Object.assign(server, {
+    preparedChat(
+      host: Omit<Parameters<typeof hostStartAdmission>[0], 'directory' | 'source'> & {
+        source: Parameters<typeof hostStartAdmission>[0]['source'] | PinnedPreparedTaskSource;
+      },
+      fingerprint: string,
+      temporalTls: PrivateTlsFiles,
+      pipes: PreparedChatPipes,
+      deadline: Date,
+    ) {
+      const { workflowId } = host.scope.target;
+      const until = new Date(Math.min(deadline.getTime(), Date.now() + 120_000));
+      return answerPreparedChat(pipes, async (request) => {
+        let gate: ReturnType<typeof hostStartAdmission> | undefined;
+        let submitting = false;
+        try {
+          requireContract(Date.now() < until.getTime(), 'task-prepared-host-expired');
+          const preparation = host.preparation;
+          requireContract(
+            request.workflowId === workflowId && preparation && host.currentInstance,
+            'task-prepared-host-binding',
+          );
+          // Recheck the caller's references against host-owned inputs inside the gate locks.
+          gate = hostStartAdmission({
+            ...host,
+            source: preparedChatNativeSource(host.source),
+            directory: root,
+            preparation: {
+              readInput() {
+                const value = preparation.readInput();
+                requireContract(
+                  digest(JSON.stringify(value)) === request.inputHash,
+                  'task-prepared-host-input',
+                );
+                return value;
+              },
+              consent() {
+                const consent = preparation.consent();
+                requireContract(
+                  request.action === 'start' && same(consent.signature, request.templateApproval),
+                  'task-prepared-host-approval',
+                );
+                return consent;
+              },
+            },
+          });
+          const sender = trialSender(fingerprint);
+          requireContract(
+            sender.authorize(host.scope.target).preparedWorkflowVersion === 2,
+            'task-prepared-host-registration',
+          );
+          if (request.action === 'preview') {
+            gate.registerVerifiedPreparation();
+            const { revoke, previewDigest, publicationText, approvalText } = gate.preview();
+            requireContract(
+              previewDigest && publicationText && approvalText,
+              'task-prepared-host-preview',
+            );
+            return {
+              status: 'preview',
+              workflowId,
+              revoke,
+              previewDigest,
+              publicationText,
+              approvalText,
+            };
+          }
+          requireContract(
+            request.previewDigest === host.scope.summary.sha256,
+            'task-prepared-host-preview',
+          );
+          const trial = gate.verifiedTrial(sender, temporalTls);
+          const nonce = await gate.reserveVerified(until);
+          submitting = true;
+          const { runId } = await trial.send(nonce, until);
+          const { receipt } = await trial.record(nonce, runId);
+          requireContract(receipt, 'task-dispatch-origin-unknown');
+          return { status: 'accepted', workflowId, runId, receipt };
+        } catch (error) {
+          const unknown =
+            submitting ||
+            (error instanceof Error && error.message === 'task-dispatch-origin-unknown') ||
+            (request.action === 'start' && gate?.status(null).mayHaveSent !== false);
+          return {
+            status: unknown ? 'unknown' : 'refused',
+            workflowId: request.workflowId,
+            reason: unknown ? 'task-dispatch-origin-unknown' : 'task-prepared-host-refused',
+          };
+        }
+      });
+    },
     preparedRevocation(host: Omit<Parameters<typeof hostStartAdmission>[0], 'directory'>) {
       return hostStartAdmission({ ...host, directory: root }).receiveRevocation;
     },

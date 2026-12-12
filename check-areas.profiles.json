@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
   "baseline": {
-    "rootFiles": 270,
-    "workflowOwnedRootFiles": 265,
+    "rootFiles": 272,
+    "workflowOwnedRootFiles": 267,
     "harness2OwnedRootFiles": 1,
-    "standaloneFiles": 90,
+    "standaloneFiles": 92,
     "toolingFiles": 4
   },
   "temporal": {
@@ -65,6 +65,7 @@
         "files": [
           "tests/temporal/backup.test.ts",
           "tests/temporal/legacyArchive.test.ts",
+          "tests/temporal/preparedHostChannel.test.ts",
           "tests/temporal/readerStatus.test.ts",
           "tests/temporal/retention.test.ts",
           "tests/temporal/taskBackendClient.test.ts",
@@ -102,6 +103,7 @@
           "tests/temporal/nativeQuestion.test.ts",
           "tests/temporal/nativeWorkspace.test.ts",
           "tests/temporal/observedLoad.test.ts",
+          "tests/temporal/pinnedPreparedTaskSource.test.ts",
           "tests/temporal/preparation.test.ts",
           "tests/temporal/preparedCheckExecutor.test.ts",
           "tests/temporal/preparedExecutorMessage.test.ts",
@@ -437,9 +439,11 @@
           "tests/temporal/nativeQuestion.test.ts",
           "tests/temporal/nativeWorkspace.test.ts",
           "tests/temporal/observedLoad.test.ts",
+          "tests/temporal/pinnedPreparedTaskSource.test.ts",
           "tests/temporal/preparation.test.ts",
           "tests/temporal/preparedCheckExecutor.test.ts",
           "tests/temporal/preparedExecutorMessage.test.ts",
+          "tests/temporal/preparedHostChannel.test.ts",
           "tests/temporal/preparedSuccessorDelivery.test.ts",
           "tests/temporal/preparedSuccessorRoster.test.ts",
           "tests/temporal/progressAudit.test.ts",

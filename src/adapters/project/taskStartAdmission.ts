@@ -24,6 +24,16 @@ import { taskHumanCanonical } from '../../policy/taskHuman.js';
 import { artifactStore, digest, readProjectFile } from '../artifacts/files.js';
 import { cardCriteria } from './cardCriteria.js';
 
+export const preparedHostSummaryKind = 'host-start-preparation/2';
+
+export function preparedHostPublication(content: { target: { taskId: string } }) {
+  const bytes = Buffer.from(taskHumanCanonical(content));
+  const previewDigest = digest(bytes);
+  const approvalText = 'Подтверждаю запуск задачи ' + content.target.taskId + ' ' + previewDigest;
+  const publicationText = taskHumanCanonical({ content, previewDigest, approvalText });
+  return { bytes, preview: { previewDigest, approvalText, publicationText } };
+}
+
 function scope(registration: TaskStartRegistration, value: PreparationInput) {
   const input = parsePreparation(value);
   checkRegistration(input, registration);

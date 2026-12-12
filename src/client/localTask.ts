@@ -1,3 +1,8 @@
+import {
+  inheritedPreparedChatPipes,
+  requestPreparedChat,
+  type PreparedChatPipes,
+} from './preparedHostChannel.js';
 import { readWithPreparedOrigin } from './preparedTaskOrigin.js';
 import { parsePreparedTaskRegistration } from './preparedTaskRegistration.js';
 import {
@@ -68,6 +73,7 @@ import {
 } from './taskStartPreview.js';
 
 export { parsePreparedTaskRegistration };
+export { requestInheritedPreparedChat } from './preparedHostChannel.js';
 
 export async function startLocalTask(
   client: Client,
@@ -148,6 +154,64 @@ function preparedTaskStart(
     );
   }
   return { policy, route, input, ...(templateResult === undefined ? {} : { templateResult }) };
+}
+
+/** The launcher binds this one-use exchange to its local preparation. The CLI
+ * never receives sender TLS credentials, the reservation nonce, or an RPC handle. */
+export async function taskChatPreparedHost(
+  workspace: string,
+  value: unknown,
+  config: unknown,
+  options: {
+    registrationPath: string;
+    action: 'preview' | 'start';
+    previewDigest?: string;
+    templateApproval?: ArtifactRef;
+    checkFiles(): void;
+  },
+  pipes: () => PreparedChatPipes = inheritedPreparedChatPipes,
+) {
+  requireContract(
+    options.action === 'preview' || options.action === 'start',
+    'task-chat-action-required',
+  );
+  requireContract(
+    options.action !== 'preview' ||
+      (options.previewDigest === undefined && options.templateApproval === undefined),
+    'task-chat-temporal-input-required',
+  );
+  options.checkFiles();
+  const prepared = preparedTaskStart(workspace, value, config, options.registrationPath);
+  requireContract(
+    prepared.route.registration.preparedWorkflowVersion === 2,
+    'task-prepared-host-version',
+  );
+  requireContract(prepared.policy.bindings !== undefined, 'backend-registration-binding');
+  const workflowId = localTaskKey(prepared.input);
+  const inputHash = digest(JSON.stringify(value));
+  if (prepared.templateResult === undefined)
+    requireOrdinaryTaskCard(workspace, prepared.input.admission.preparation.card);
+  if (options.action === 'preview')
+    return requestPreparedChat(pipes(), { action: 'preview', workflowId, inputHash });
+  const previewDigest = options.previewDigest;
+  requireContract(
+    previewDigest !== undefined && /^[a-f0-9]{64}$/u.test(previewDigest),
+    'task-chat-temporal-preview-digest',
+  );
+  requireContract(
+    (prepared.templateResult !== undefined) === (options.templateApproval !== undefined),
+    'task-template-approval-required',
+  );
+  options.checkFiles();
+  return requestPreparedChat(pipes(), {
+    action: 'start',
+    workflowId,
+    inputHash,
+    previewDigest,
+    ...(options.templateApproval !== undefined && {
+      templateApproval: controlRef(options.templateApproval),
+    }),
+  });
 }
 
 function preparedTaskAuthority(registration: LocalProjectRegistration, threadId: string) {
@@ -760,6 +824,10 @@ export async function startPreparedLocalTask(
   }
   const prepared = preparedTaskStart(workspace, value, config, options?.registrationPath);
   requireContract(prepared.policy.bindings !== undefined, 'backend-registration-binding');
+  requireContract(
+    prepared.route.registration.preparedWorkflowVersion !== 2,
+    'task-prepared-host-required',
+  );
   const {
     route: { address, namespace, taskQueue, registration },
   } = prepared;

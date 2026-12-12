@@ -5,7 +5,7 @@ import { isDeepStrictEqual as same } from 'node:util';
 import { deliverPreparedExecutorStops } from './preparedExecutorStops.js';
 import { inspectPreparedExecutorStops } from '../client/preparedExecutorStops.js';
 import type {
-  nativeTaskSource,
+  PreparedChatSource,
   NativeTaskPrimarySource,
 } from '../adapters/codex/nativeTaskSource.js';
 import {
@@ -117,7 +117,7 @@ function recoverySummary(evidence: ReturnType<typeof recoveryEvidence>) {
   return { version, actor, role, decision: { hostId, projectId, policyOwner, decisionId } };
 }
 
-type Source = ReturnType<typeof nativeTaskSource>;
+type Source = PreparedChatSource;
 type Journal = ReturnType<Source['read']>;
 type Checked = ReturnType<typeof inspectHostPreparation>;
 const unknown = 'task-dispatch-origin-unknown';
