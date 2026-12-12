@@ -158,8 +158,8 @@ const diagnostics = (results) =>
       ),
     ),
   );
-async function lint(cwd, pass) {
-  const { engine, files } = await prepareEslintPass({ cwd, pass });
+async function lint(cwd, pass, concurrency) {
+  const { engine, files } = await prepareEslintPass({ cwd, pass, concurrency });
   return files.length ? engine.lintFiles(files) : [];
 }
 
@@ -215,6 +215,7 @@ test('ESLint split preserves diagnostics, inline directives, ignored files and a
     const full = await lint(cwd, 'full');
     const cached = await lint(cwd, 'cached');
     assert.deepEqual(diagnostics([...full, ...cached]), diagnostics(expected));
+    assert.deepEqual(diagnostics(await lint(cwd, 'full', 2)), diagnostics(full));
     assert.ok(!cached.some((r) => r.filePath.includes('[directives]')));
     assert.ok(
       full.some((r) => r.messages.some((m) => m.message.includes('Unused eslint-disable'))),

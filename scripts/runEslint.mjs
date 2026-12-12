@@ -1,3 +1,4 @@
+import { availableParallelism, totalmem } from 'node:os';
 import { performance } from 'node:perf_hooks';
 
 import { prepareEslintPass } from './lib/eslint-passes.mjs';
@@ -12,7 +13,12 @@ if (args.length === 1 && args[0] === '--help') {
 } else {
   try {
     const started = performance.now();
-    const { engine, files } = await prepareEslintPass({ cwd: process.cwd(), pass: args[0] });
+    const pass = args[0];
+    // Each thread builds its own TypeScript program. Keep the cached and smaller-host runs single-threaded.
+    const memory = Math.min(totalmem(), process.constrainedMemory() || Infinity);
+    const concurrency =
+      pass === 'full' && availableParallelism() >= 4 && memory >= 12 * 1024 ** 3 ? 2 : 'off';
+    const { engine, files } = await prepareEslintPass({ cwd: process.cwd(), pass, concurrency });
     const results = files.length ? await engine.lintFiles(files) : [];
     const output = (await engine.loadFormatter('stylish')).format(results);
     if (output) console.log(output);

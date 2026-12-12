@@ -4,6 +4,19 @@ import { externalToolSlots, usesExternalTools } from './vitestToolDependencies.m
 // One budget is shared by both projects. Waiting tools retain Vitest's worker lifecycle,
 // RPC, cancellation and coverage; their total workers stay within maxWorkers.
 const budgets = new WeakMap();
+const suiteKey = (project, file) => `${project}\0${file}`;
+
+function toolBudget(ctx) {
+  if (!budgets.has(ctx)) budgets.set(ctx, { active: 0, queue: [], workers: ctx.config.maxWorkers });
+  return budgets.get(ctx);
+}
+
+export function registerOrdinarySuites(ctx, suites) {
+  toolBudget(ctx).ordinary = new Set(
+    suites.map((suite) => suiteKey(suite.project.name, suite.moduleId)),
+  );
+}
+
 class ToolAwareWorker extends ForksPoolWorker {
   name = 'tool-aware';
   reportMemory = true;
@@ -17,14 +30,8 @@ class ToolAwareWorker extends ForksPoolWorker {
         ? { ...options, execArgv: [...options.execArgv, '--no-sparkplug'] }
         : options,
     );
-    const ctx = options.project.vitest;
-    if (!budgets.has(ctx))
-      budgets.set(ctx, {
-        active: 0,
-        queue: [],
-        limit: externalToolSlots(ctx.config.maxWorkers),
-      });
-    this.budget = budgets.get(ctx);
+    this.budget = toolBudget(options.project.vitest);
+    this.projectName = options.project.name;
   }
   async start() {
     await super.start();
@@ -38,25 +45,34 @@ class ToolAwareWorker extends ForksPoolWorker {
     if (!this.release) return;
     this.release = false;
     this.budget.active -= 1;
-    this.budget.queue.shift()?.();
+    this.dispatchNext();
+  }
+  dispatchNext() {
+    const { active, queue, ordinary, workers } = this.budget;
+    // Once all ordinary suites have been dispatched, Vitest's own total worker limit suffices.
+    const limit = ordinary?.size === 0 ? workers : externalToolSlots(workers);
+    if (active < limit) queue.shift()?.();
   }
   send(message) {
-    const tool =
-      (message.type === 'run' || message.type === 'collect') &&
-      message.context.files.some(({ filepath }) => usesExternalTools(filepath));
-    if (!tool) return super.send(message);
-    const dispatch = () => {
+    if (message.type !== 'run' && message.type !== 'collect') return super.send(message);
+    const { files } = message.context;
+    const tool = files.some(({ filepath }) => usesExternalTools(filepath));
+    for (const { filepath } of files)
+      this.budget.ordinary?.delete(suiteKey(this.projectName, filepath));
+    if (!tool) {
+      super.send(message);
+      this.dispatchNext();
+      return;
+    }
+    this.pending = () => {
       this.pending = undefined;
       if (this.stopped) return;
       this.budget.active += 1;
       this.release = true;
       super.send(message);
     };
-    if (this.budget.active < this.budget.limit) dispatch();
-    else {
-      this.pending = dispatch;
-      this.budget.queue.push(dispatch);
-    }
+    this.budget.queue.push(this.pending);
+    this.dispatchNext();
   }
   retire() {
     this.stopped = true;

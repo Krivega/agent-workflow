@@ -58,7 +58,12 @@ export function cacheFingerprint(cwd, files) {
   return digest.digest('hex');
 }
 
-export async function prepareEslintPass({ cwd, pass, targets = eslintTargets }) {
+export async function prepareEslintPass({
+  cwd,
+  pass,
+  targets = eslintTargets,
+  concurrency = 'off',
+}) {
   if (!['full', 'cached'].includes(pass)) throw new Error(`Unknown ESLint pass: ${pass}`);
   const options = {
     cwd,
@@ -112,6 +117,7 @@ export async function prepareEslintPass({ cwd, pass, targets = eslintTargets }) 
   const engine = new ESLint({
     ...options,
     overrideConfig,
+    concurrency,
     cache: pass === 'cached',
     cacheStrategy: 'content',
     cacheLocation: join(

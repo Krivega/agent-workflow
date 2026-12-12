@@ -385,3 +385,61 @@ throw new Error('CPU files were starved by queued native tools');`
   }
   expect(f.run(['--maxWorkers=4', '--coverage'], false).status).toBe(0);
 });
+
+it('keeps the CPU worker available when the cache prioritizes failed tool files', () => {
+  const f = fixture(['tool-a', 'tool-b', 'tool-c', 'tool-d', 'cpu-a', 'cpu-b']);
+  const firstRun = join(f.root, 'first-run');
+  writeFileSync(firstRun, '');
+  for (const file of f.paths) {
+    const tool = basename(file).startsWith('tool');
+    writeFileSync(
+      file,
+      `import { existsSync, readdirSync, writeFileSync } from 'node:fs';
+${tool ? "import 'node:child_process';" : ''}
+test('rerun scheduling', async () => {
+  const firstRun = existsSync(${JSON.stringify(firstRun)});
+  ${
+    tool
+      ? `if (firstRun) throw new Error('Failure to seed the Vitest cache');
+  for (let step = 0; step < 100; step++) {
+    if (readdirSync(${JSON.stringify(f.root)}).filter(name => name.endsWith('.ready')).length === 2) return;
+    await new Promise(done => setTimeout(done, 20));
+  }
+  throw new Error('Cached failures blocked the CPU worker');`
+      : `if (!firstRun) writeFileSync(${JSON.stringify(file + '.ready')}, '');`
+  }
+});`,
+    );
+  }
+  const args = ['--maxWorkers=3'];
+  const initial = f.run(args, false);
+  expect(initial.status, initial.stdout + initial.stderr).toBe(1);
+  expect(initial.stderr).toContain('Failure to seed the Vitest cache');
+  rmSync(firstRun);
+  const rerun = f.run(args, false);
+  expect(rerun.status, rerun.stdout + rerun.stderr).toBe(0);
+}, 10_000);
+
+it('uses all workers for tools when no ordinary files need the reserved worker', () => {
+  const f = fixture(['tool-a', 'tool-b', 'tool-c', 'tool-d']);
+  for (const file of f.paths) {
+    writeFileSync(
+      file,
+      `import { spawnSync } from 'node:child_process';
+import { readdirSync, writeFileSync } from 'node:fs';
+test('all tool files can start', async () => {
+  writeFileSync(${JSON.stringify(file + '.ready')}, '');
+  for (let step = 0; step < 150; step++) {
+    if (readdirSync(${JSON.stringify(f.root)}).filter(name => name.endsWith('.ready')).length === 4) {
+      expect(spawnSync(process.execPath, ['-e', '']).status).toBe(0);
+      return;
+    }
+    await new Promise(done => setTimeout(done, 20));
+  }
+  throw new Error('A tool file is waiting for an unused worker slot');
+});`,
+    );
+  }
+  const result = f.run(['--maxWorkers=4'], false);
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+}, 10_000);
