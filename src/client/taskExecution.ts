@@ -30,6 +30,9 @@ export { nativeTaskHumanAuthority } from '../adapters/codex/taskHumanAuthority.j
 export {
   nativeTaskResumeAuthority,
   prepareTaskResumeGrant,
+  type TaskResumeGrantAuthority,
+  type TaskResumeGrantContext,
+  type TaskResumeGrantDeclaration,
 } from '../adapters/codex/taskResumeGrant.js';
 export { nativeTaskSource } from '../adapters/codex/nativeTaskSource.js';
 export type { TaskTokenUsage, TokenTotals, UsageStage } from '../contracts/taskTokenUsage.js';

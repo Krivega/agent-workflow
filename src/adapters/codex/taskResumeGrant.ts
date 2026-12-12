@@ -41,6 +41,9 @@ export interface TaskResumeGrantDeclaration {
   approvalWorkspace?: string;
 }
 
+export type TaskResumeGrantContext = TaskResumeGrantScope;
+export type TaskResumeGrantAuthority = ReturnType<typeof nativeTaskResumeAuthority>;
+
 type TaskResumeGrant = TaskResumeGrantDeclaration & {
   schemaVersion: 1;
   kind: 'task-resume-grant';
