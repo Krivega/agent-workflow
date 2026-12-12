@@ -7,6 +7,7 @@ import { exactFields, identifier, object, requireContract, text } from '../../co
 import { controlRef } from '../../policy/readerControl.js';
 import { digest, readPrivateFile } from '../artifacts/files.js';
 import type { artifactStore } from '../artifacts/files.js';
+import { taskBackendHome } from '../project/taskBackend.js';
 import {
   comparisonDesktopHistory,
   hasNativeDesktopInboundDelivery,
@@ -36,11 +37,20 @@ export interface NativeTaskRow {
 export function nativeTaskSource(
   store: ReturnType<typeof artifactStore>,
   issuer: NativeTaskIssuer,
+  approvalWorkspace?: string,
 ) {
   const sessionsRoot = realpathSync(issuer.sessionsRoot),
     workspace = realpathSync(issuer.chatWorkspace),
     threadId = identifier(issuer.threadId),
     owner = identifier(issuer.owner);
+  if (approvalWorkspace !== undefined) {
+    requireContract(
+      isAbsolute(approvalWorkspace) &&
+        realpathSync(approvalWorkspace) === approvalWorkspace &&
+        taskBackendHome(approvalWorkspace) === taskBackendHome(workspace),
+      'task-native-approval-workspace',
+    );
+  }
   function assertCurrentHost() {
     requireContract(
       process.env.CODEX_THREAD_ID === threadId && realpathSync(process.cwd()) === workspace,
@@ -126,7 +136,7 @@ export function nativeTaskSource(
       .filter((row) => row.record.type === 'turn_context')
       .map((row) => object(row.record.payload));
     requireContract(
-      nativeDesktopCommandTurn(contexts, source.turnId, workspace) &&
+      nativeDesktopCommandTurn(contexts, source.turnId, approvalWorkspace ?? workspace) &&
         !hasNativeDesktopInboundDelivery(
           observed.rows.map((row) => row.record),
           source.turnId,

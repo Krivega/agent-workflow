@@ -609,6 +609,7 @@ export async function ManagedTaskWorkflow(
               readyForRollover()),
         );
         if (resumed !== null || requested !== null) break;
+        if (budgetFailure !== '' && patched('task-held-budget-reconcile-v1')) await finalBudget();
         checkpointFailure = '';
         progress.phase = 'waiting-human';
       }

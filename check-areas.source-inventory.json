@@ -1011,6 +1011,10 @@
       "owner": "workflow"
     },
     {
+      "path": "tests/temporal/taskResumeGrant.test.ts",
+      "owner": "workflow"
+    },
+    {
       "path": "tests/temporal/taskStartAdmission.test.ts",
       "owner": "workflow"
     },

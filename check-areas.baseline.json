@@ -975,6 +975,10 @@
       "project": "unit"
     },
     {
+      "path": "tests/temporal/taskResumeGrant.test.ts",
+      "project": "unit"
+    },
+    {
       "path": "tests/temporal/taskStartAdmission.test.ts",
       "project": "unit"
     },

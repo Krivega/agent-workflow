@@ -6,6 +6,7 @@ import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmdirSync } from 'n
 import { dirname, isAbsolute, join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { Context } from '@temporalio/activity';
 import { NativeConnection, Runtime } from '@temporalio/worker';
 import { register } from 'tsx/esm/api';
 import { createReaderHost } from '../../dist/worker/readerHost.js';
@@ -13,6 +14,7 @@ import { parsePreparedTaskRegistration } from '../../dist/client/localTask.js';
 import { artifactStore, privateDirectory } from '../../dist/adapters/artifacts/files.js';
 import { nativeReaderAuthority } from '../../dist/adapters/codex/readerAuthority.js';
 import { nativeTaskSource } from '../../dist/adapters/codex/nativeTaskSource.js';
+import { nativeTaskResumeAuthority } from '../../dist/adapters/codex/taskResumeGrant.js';
 import { nativeTaskHumanAuthority } from '../../dist/adapters/codex/taskHumanAuthority.js';
 import { checkTaskStartAdmission } from '../../dist/adapters/project/taskStartAdmission.js';
 import { checkWriterInventory } from '../../dist/adapters/codex/taskWriter.js';
@@ -51,7 +53,7 @@ assert(
     disabledServers.every((name) => typeof name === 'string' && /^[A-Za-z0-9_-]+$/u.test(name)),
 );
 assert(config.projects.length > 0);
-const entries = config.projects.map(({ file, threadId }) => {
+const entries = config.projects.map(({ file, threadId, resumeGrant }) => {
   const settings = json(file);
   const { registration, ...route } = parsePreparedTaskRegistration(
     settings,
@@ -59,7 +61,20 @@ const entries = config.projects.map(({ file, threadId }) => {
   );
   assert(typeof threadId === 'string' && threadId.length);
   assert.equal(route.address, '127.0.0.1:7233');
-  return { route, threadId, registration };
+  const resumeAuthority =
+    resumeGrant === undefined
+      ? undefined
+      : nativeTaskResumeAuthority(
+          artifactStore(registration.artifactRoot, { existingOnly: true }),
+          {
+            sessionsRoot,
+            chatWorkspace: registration.workspaceRoot,
+            threadId,
+            owner: registration.owner,
+          },
+          resumeGrant,
+        );
+  return { route, threadId, registration, resumeAuthority };
 });
 const { route } = entries[0];
 const projectIds = new Set();
@@ -182,16 +197,29 @@ if (action === '--plist') {
     const readers = [];
     try {
       const projects = [];
-      for (const { registration, threadId } of entries) {
+      for (const { registration, threadId, resumeAuthority } of entries) {
         const { workspaceRoot, artifactRoot, owner } = registration;
         const store = artifactStore(artifactRoot);
         const issuer = { sessionsRoot, workspaceRoot, threadId, owner };
         const authority = nativeReaderAuthority(store, issuer);
         const observer = nativeTaskSource(store, { ...issuer, chatWorkspace: workspaceRoot });
+        const startAdmissionAuthority = {
+          ...observer,
+          async verify(binding) {
+            if (
+              await resumeAuthority?.verifyRevisionPrincipal(
+                binding,
+                Context.current().info.workflowExecution,
+              )
+            )
+              return;
+            await observer.verify(binding);
+          },
+        };
         const humanAuthority = nativeTaskHumanAuthority(store, observer, (input) =>
           checkTaskStartAdmission(
             registration,
-            observer,
+            startAdmissionAuthority,
             input.startAdmission,
             input.admission.preparation,
             undefined,
@@ -209,7 +237,8 @@ if (action === '--plist') {
             profile,
             disabledServers,
             createRuntime: writerTransport,
-            startAdmissionAuthority: observer,
+            startAdmissionAuthority,
+            ...(resumeAuthority === undefined ? {} : { resumeGrant: resumeAuthority }),
             humanAuthority,
           },
         });

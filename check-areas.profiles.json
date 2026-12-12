@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "baseline": {
-    "rootFiles": 260,
-    "workflowOwnedRootFiles": 255,
+    "rootFiles": 261,
+    "workflowOwnedRootFiles": 256,
     "harness2OwnedRootFiles": 1,
     "standaloneFiles": 78,
     "toolingFiles": 4
@@ -132,6 +132,7 @@
           "tests/temporal/taskHumanLocalTask.test.ts",
           "tests/temporal/taskPermissionLock.test.ts",
           "tests/temporal/taskRecovery.test.ts",
+          "tests/temporal/taskResumeGrant.test.ts",
           "tests/temporal/taskStartAdmission.test.ts",
           "tests/temporal/taskWriter.integration.test.ts",
           "tests/temporal/taskWriter.test.ts",
@@ -468,6 +469,7 @@
           "tests/temporal/taskHumanWorkflow.test.ts",
           "tests/temporal/taskPermissionLock.test.ts",
           "tests/temporal/taskRecovery.test.ts",
+          "tests/temporal/taskResumeGrant.test.ts",
           "tests/temporal/taskStartAdmission.test.ts",
           "tests/temporal/taskWriter.integration.test.ts",
           "tests/temporal/taskWriter.test.ts",

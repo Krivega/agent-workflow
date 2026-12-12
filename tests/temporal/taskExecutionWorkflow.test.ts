@@ -1115,6 +1115,45 @@ describe('active task Workflow interruption and draining', () => {
     });
     expect(sdk.executeChild).not.toHaveBeenCalled();
   });
+  it.each([true, false])(
+    'reconciles the held budget only with the new workflow branch: %s',
+    async (patched) => {
+      const f = fixture();
+      const budget = { limit: 15, used: 2, manifest: f.proof };
+      sdk.patched = patched;
+      sdk.executeChild.mockResolvedValueOnce({
+        status: 'reviewed',
+        complete: false,
+        manifest: f.proof,
+      });
+      sdk.captureTaskExecutionBudget
+        .mockResolvedValueOnce({ ...budget, used: 0 })
+        .mockRejectedValueOnce(new Error('task-native-history-changed'))
+        .mockResolvedValue(budget);
+      const run = ManagedTaskWorkflow(f.input);
+      await until(() => f.status().waiting);
+      await expect(f.control(f.executionCommand('resume', 0))).rejects.toThrow(
+        'task-budget-or-checkpoint-unknown',
+      );
+      sdk.handlers.get('localTaskReconcile')!();
+      flush();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(sdk.captureTaskExecutionBudget).toHaveBeenCalledTimes(patched ? 3 : 2);
+      const status = sdk.handlers.get('localTaskStatus')!() as { diagnostics: unknown[] };
+      expect(status).toMatchObject({
+        phase: 'waiting-human',
+        budget: patched ? budget : null,
+      });
+      expect(status.diagnostics).toContainEqual({
+        phase: 'budget-unknown',
+        error: 'Error: task-native-history-changed',
+      });
+      expect(sdk.executeChild).toHaveBeenCalledOnce();
+      await f.control(f.executionCommand('cancel', 0));
+      await until(() => f.status().phase === 'cancelled');
+      expect(await run).toMatchObject({ status: 'cancelled' });
+    },
+  );
   it('does not roll over a checkpoint snapshot superseded by an accepted RESUME during its save', async () => {
     const f = fixture(),
       saving = deferred<typeof f.proof>();
