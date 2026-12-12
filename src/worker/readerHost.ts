@@ -36,10 +36,13 @@ import type {
   ReaderControlActivities,
 } from '../contracts/readerControl.js';
 import type { LocalProjectRegistration } from '../activities/preparation.js';
+import type { PreparationActivities } from '../contracts/preparation.js';
+import type { LocalAdmissionActivities } from '../contracts/localAdmission.js';
 import type { CodexRpc } from '../activities/reader.js';
 import { readerActivities } from '../activities/reader.js';
 import { readerControlActivities } from '../activities/readerControl.js';
 import { preparationActivities } from '../activities/preparation.js';
+import { localAdmissionActivities } from '../activities/localAdmission.js';
 import { reviewActivities } from '../activities/review.js';
 import { reviewProof } from '../adapters/codex/reviewProof.js';
 import { requireScoped } from '../policy/review.js';
@@ -166,7 +169,7 @@ export async function createReaderHost(
       audits: ReturnType<typeof auditorActivities> | null;
     }
   >();
-  let modelWorker: Worker, controlWorker: Worker;
+  const workers: Worker[] = [];
   function release() {
     requireContract(readPrivateFile(ownerFile).equals(owner), 'reader-host-owner-changed');
     unlinkSync(ownerFile);
@@ -347,11 +350,23 @@ export async function createReaderHost(
     }
     const modelActivities: ControlledReaderActivities &
       ReviewActivities &
+      PreparationActivities &
+      LocalAdmissionActivities &
       LocalTaskActivities &
       AuditorActivities &
       TaskAuditActivities &
       TaskStageAuditActivities &
       TaskProgressAuditActivities = {
+      prepareProject(input) {
+        requireContract(!closing && continued === null, 'reader-host-closing');
+        return preparationActivities(project({ preparation: input }).registration).prepareProject(
+          input,
+        );
+      },
+      prepareLocalAdmission(input) {
+        requireContract(!closing && continued === null, 'reader-host-closing');
+        return localAdmissionActivities(project(input).registration).prepareLocalAdmission(input);
+      },
       prepareTaskProgressAudit(...args) {
         return readerHeartbeat(() =>
           audit({
@@ -763,25 +778,38 @@ export async function createReaderHost(
         return project(input).controls.stopReader(input, permit, revision);
       },
     };
-    controlWorker = await Worker.create({
+    const queues = new Set([taskQueue]);
+    for (const { registration } of projects)
+      for (const [role, queue] of Object.entries(registration.taskDispatch?.roleQueues ?? {}))
+        if (role !== 'FinalizationWorkflow') queues.add(queue);
+    requireContract(
+      [...queues].every((queue) => !queues.has(queue + '.control')),
+      'task-dispatch-role-queue',
+    );
+    const workerOptions = {
       connection,
       namespace,
-      taskQueue: taskQueue + '.control',
-      activities: controlActivities,
       maxConcurrentActivityTaskExecutions: 1,
       shutdownGraceTime: '5 seconds',
       shutdownForceTime: '10 seconds',
-    });
-    modelWorker = await Worker.create({
-      connection,
-      namespace,
-      taskQueue,
-      workflowsPath,
-      activities: modelActivities,
-      maxConcurrentActivityTaskExecutions: 1,
-      shutdownGraceTime: '5 seconds',
-      shutdownForceTime: '10 seconds',
-    });
+    } as const;
+    for (const queue of queues) {
+      workers.push(
+        await Worker.create({
+          ...workerOptions,
+          taskQueue: queue + '.control',
+          activities: controlActivities,
+        }),
+      );
+      workers.push(
+        await Worker.create({
+          ...workerOptions,
+          taskQueue: queue,
+          workflowsPath,
+          activities: modelActivities,
+        }),
+      );
+    }
   } catch (failure) {
     if (continued === null) release();
     else continued.restoreFormer();
@@ -790,9 +818,8 @@ export async function createReaderHost(
   return {
     taskAdmissionsDirectory,
     async runUntil<T>(run: () => Promise<T>): Promise<T> {
-      const modelRun = modelWorker.run(),
-        controlRun = controlWorker.run();
-      const stopped = Promise.all([modelRun, controlRun]).then(() => {
+      const runs = workers.map((worker) => worker.run());
+      const stopped = Promise.all(runs).then(() => {
         throw new Error('reader-host-stopped');
       });
       try {
@@ -810,9 +837,8 @@ export async function createReaderHost(
           }
           confirmed = true;
         } finally {
-          modelWorker.shutdown();
-          controlWorker.shutdown();
-          await Promise.allSettled([modelRun, controlRun]);
+          for (const worker of workers) worker.shutdown();
+          await Promise.allSettled(runs);
           if (confirmed) release();
         }
       }

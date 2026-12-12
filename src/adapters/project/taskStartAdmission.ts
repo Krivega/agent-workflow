@@ -119,12 +119,21 @@ async function verifyChain(
   owner: string,
   ref: ArtifactRef,
   admission: TaskStartAdmission,
+  consentWorkspace?: string,
 ) {
   let initial = { ref, admission };
   while (true) {
     const value = initial.admission;
     requireContract(value.principal.owner === owner, 'task-start-principal-owner');
-    await authority.verify(value.principal);
+    if (consentWorkspace !== undefined && value.previous === null) {
+      const { target, card, previous } = value;
+      await authority.verify(value.principal, {
+        workspace: consentWorkspace,
+        target,
+        card,
+        previous,
+      });
+    } else await authority.verify(value.principal);
     if (value.previous === null) return initial;
     const prior = readDeclaration(store, value.previous);
     requireContract(
@@ -145,7 +154,7 @@ export async function checkTaskStartAdmission(
   ref: ArtifactRef,
   preparation: PreparationInput,
   assignment?: TaskStartAssignment,
-  options: { card: 'current' | 'retained' } = { card: 'current' },
+  options: { card: 'current' | 'retained'; requireConsent?: boolean } = { card: 'current' },
 ): Promise<VerifiedStartAdmission> {
   requireContract(authority !== undefined, 'task-start-principal-required');
   requireContract(
@@ -158,7 +167,14 @@ export async function checkTaskStartAdmission(
     same(admission.target, taskStartTarget(input)) && admission.card.path === input.card,
     'task-start-binding',
   );
-  const initial = await verifyChain(store, authority, registration.owner, ref, admission);
+  const initial = await verifyChain(
+    store,
+    authority,
+    registration.owner,
+    ref,
+    admission,
+    options.requireConsent ? registration.workspaceRoot : undefined,
+  );
   if (assignment !== undefined)
     requireContract(
       assignment.projectId === input.project.projectId &&

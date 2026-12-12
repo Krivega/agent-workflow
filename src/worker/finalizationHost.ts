@@ -12,10 +12,12 @@ export function createFinalizationWorker(
   registration: LocalProjectRegistration,
   authority: ReaderAuthority,
   directory: string,
+  namespace = 'default',
 ) {
   const actual = finalizationActivities(registration, authority, directory);
   return Worker.create({
     connection,
+    namespace,
     taskQueue,
     workflowsPath,
     activities: {

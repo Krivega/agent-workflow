@@ -1,7 +1,8 @@
+import { digest } from '../../src/adapters/artifacts/files.js';
 import { join } from 'node:path';
 import { readFileSync, writeFileSync, readdirSync, mkdirSync, unlinkSync } from 'node:fs';
 import { declareBackendFixture } from '../backendPolicyFixture.js';
-import { reserveTaskBackend, taskBackendHome } from '../../src/adapters/project/taskBackend.js';
+import { taskBackendHome } from '../../src/adapters/project/taskBackend.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { localTaskFixture } from './localTaskFixture.js';
 import type { LocalTaskInput } from '../../src/contracts/localTask.js';
@@ -30,14 +31,23 @@ describe('complete local B1 boundary', { timeout: 15000 }, () => {
       join(home, 'backend-policy.json'),
       JSON.stringify({ schemaVersion: 1, newTasks: 'temporal' }),
     );
-    reserveTaskBackend(f.workspace, {
-      schemaVersion: 1,
-      projectId: 'neutral',
-      taskId: 'one',
-      backend: 'temporal',
-      cardName: 'one.md',
-      origin: 'a'.repeat(64),
-    });
+    {
+      const assignment = {
+        schemaVersion: 1,
+        projectId: 'neutral',
+        taskId: 'one',
+        backend: 'temporal',
+        cardName: 'one.md',
+        origin: digest(readFileSync(join(f.workspace, f.input.admission.preparation.card))),
+      };
+      const directory = join(
+        taskBackendHome(f.workspace),
+        'backend-assignments',
+        assignment.projectId,
+      );
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, assignment.taskId + '.json'), JSON.stringify(assignment));
+    }
     await f.service.activities.prepareLocalTask(f.input);
     unlinkSync(join(home, 'backend-policy.json'));
     await expect(f.service.activities.prepareLocalTask(f.input)).rejects.toThrow(

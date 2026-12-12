@@ -6,7 +6,8 @@ import { taskBackendHome } from '../../src/adapters/project/taskBackend.js';
 import { prepareTaskStartAdmission } from '../../src/adapters/project/taskStartAdmission.js';
 import { nativeTaskSource } from '../../src/adapters/codex/nativeTaskSource.js';
 import type { HumanManagedTaskInput } from '../../src/contracts/localTask.js';
-import { declareBackendFixture } from '../backendPolicyFixture.js';
+import { pinBackendFixture } from '../backendPolicyFixture.js';
+import { taskStartConsentText, taskStartTarget } from '../../src/policy/taskStartAdmission.js';
 import { substantialTaskFixture } from './substantialTaskFixture.js';
 
 export async function preparedTaskCliFixture(card: string, human: string, taskId = 'one') {
@@ -31,7 +32,12 @@ export async function preparedTaskCliFixture(card: string, human: string, taskId
     turnId = 'prepared-start-turn',
     sessionsRoot = join(f.root, 'sessions'),
     transcript = join(sessionsRoot, 'rollout-' + threadId + '.jsonl'),
-    message = 'Start this prepared task.';
+    message = taskStartConsentText({
+      workspace: f.workspace,
+      target: taskStartTarget(preparation),
+      previous: null,
+      card: { path: preparation.card, sha256: digest(card), bytes: Buffer.byteLength(card) },
+    });
   mkdirSync(sessionsRoot, { mode: 0o700 });
   vi.spyOn(process, 'cwd').mockReturnValue(f.workspace);
   vi.stubEnv('CODEX_HOME', f.root);
@@ -90,16 +96,6 @@ export async function preparedTaskCliFixture(card: string, human: string, taskId
     { preparation, previous: null, human: [human], inapplicable: [] },
   );
   const home = taskBackendHome(f.workspace);
-  declareBackendFixture(f.workspace);
-  mkdirSync(home, { recursive: true });
-  writeFileSync(
-    join(home, 'backend-policy.json'),
-    JSON.stringify({
-      schemaVersion: 2,
-      newTasks: 'temporal',
-      startAdmission: 'task-start-admission/1',
-    }),
-  );
   const input: HumanManagedTaskInput = {
     ...f.substantialInput,
     admission: { ...declaration, plan: { ...declaration.plan, sha256: digest(plan) } },
@@ -114,10 +110,17 @@ export async function preparedTaskCliFixture(card: string, human: string, taskId
     taskQueue: 'prepared-tasks',
     registration,
   };
+  const registrationPath = join(f.root, 'private registration.json');
+  function pin(settings = config) {
+    pinBackendFixture(f.workspace, registrationPath, settings, preparation);
+  }
+  pin();
   return {
     ...f,
     input,
     config,
+    pin,
+    registrationPath,
     home,
     transcript,
     threadId,

@@ -3,6 +3,8 @@ import type { TaskProgressAuditActivities } from '../../src/contracts/progressAu
 import type { TaskContinuationControls } from '../../src/contracts/taskContinuation.js';
 import type { TaskExecutionControls } from '../../src/contracts/taskExecution.js';
 import type { TaskHumanActivities } from '../../src/contracts/taskHuman.js';
+import type { LocalAdmissionActivities } from '../../src/contracts/localAdmission.js';
+import type { PreparationActivities } from '../../src/contracts/preparation.js';
 import type { TaskStageAuditActivities } from '../../src/contracts/stageAudit.js';
 import type { TaskAuditActivities } from '../../src/contracts/taskAudit.js';
 import type { TaskPlanningProgressActivities } from '../../src/contracts/taskAudit.js';
@@ -81,6 +83,54 @@ async function fixture(clientVersion = '0.154.0') {
   return { ...f, root, host, controls, models };
 }
 describe('shared reader host', () => {
+  it('starts queues for its assigned roles and refuses new preparations after shutdown', async () => {
+    const f = controlFixture();
+    const registration = {
+      ...f.registration,
+      taskDispatch: {
+        url: 'https://localhost/',
+        ca: '/unused',
+        cert: '/unused',
+        key: '/unused',
+        serverFingerprint: 'a'.repeat(64),
+        roleQueues: { ControlledReaderWorkflow: 'dedicated', FinalizationWorkflow: 'archive' },
+      },
+    };
+    const host = await createReaderHost(
+      connection,
+      'primary',
+      'workflows.js',
+      [{ registration, rpc: f.rpc, authority: f.authority }],
+      f.profile,
+      join(f.root, 'host'),
+      2,
+    );
+    expect(sdk.create.mock.calls.map(([options]) => options.taskQueue)).toEqual([
+      'primary.control',
+      'primary',
+      'dedicated.control',
+      'dedicated',
+    ]);
+    const activities = sdk.create.mock.calls.at(-1)![0].activities as PreparationActivities &
+      LocalAdmissionActivities;
+    const { preparation } = f.input;
+    const admission = {
+      schemaVersion: 1 as const,
+      preparation,
+      plan: { path: 'tasks/one.md', sha256: '0'.repeat(64) },
+      acceptance: f.proof,
+    };
+    await host.runUntil(async () => {
+      await expect(activities.prepareProject(preparation)).resolves.toMatchObject({
+        status: 'prepared',
+      });
+      await expect(activities.prepareLocalAdmission(admission)).rejects.toThrow(
+        'local-plan-source-changed',
+      );
+    });
+    expect(() => activities.prepareProject(preparation)).toThrow('reader-host-closing');
+    expect(() => activities.prepareLocalAdmission(admission)).toThrow('reader-host-closing');
+  });
   it('hands the original B1 Activity to the configured observer without creating a local Writer', async () => {
     const f = localTaskFixture(),
       dispatchObservedWrite = vi.fn(async () => {});

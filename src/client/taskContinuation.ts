@@ -1,4 +1,4 @@
-import { requireClientTaskBackend } from './taskBackend.js';
+import { withTaskBackendHandle } from './taskBackend.js';
 import type { Client } from '@temporalio/client';
 import type { PayloadReaderCommand, ReaderCommandAck } from '../contracts/readerControl.js';
 import { parsePayloadReaderCommand, readerCommandText } from '../policy/readerControl.js';
@@ -28,12 +28,11 @@ export async function controlTaskPlanning(
       digest(readerCommandText(command)) === command.hash,
     'task-command-hash-invalid',
   );
-  requireClientTaskBackend(client, command.target);
-  const ack = await client.workflow
-    .getHandle(workflowId)
-    .executeUpdate<ReaderCommandAck, [PayloadReaderCommand]>('taskPlanningControl', {
+  const ack = await withTaskBackendHandle(client, command.target, (handle) =>
+    handle.executeUpdate<ReaderCommandAck, [PayloadReaderCommand]>('taskPlanningControl', {
       args: [command],
-    });
+    }),
+  );
   requireContract(
     ack.commandId === command.commandId &&
       ack.hash === command.hash &&

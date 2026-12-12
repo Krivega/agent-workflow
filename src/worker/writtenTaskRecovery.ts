@@ -13,6 +13,7 @@ import {
 import { inspectTaskWriter, interruptedWriterTurn } from '../adapters/codex/taskWriter.js';
 import { NativeWriterProcesses } from '../adapters/codex/writerProcesses.js';
 import { taskFiles } from '../adapters/project/taskFiles.js';
+import { taskBackendPolicy } from '../adapters/project/taskBackend.js';
 import { taskGateBinding } from '../adapters/project/taskGate.js';
 import {
   takeTaskRecoveryLock,
@@ -30,6 +31,7 @@ import type { ReaderExecution } from '../contracts/readerControl.js';
 export interface WrittenTaskExecution {
   workflowId: string;
   runId: string;
+  compatibilityPolicy?: { sha256: string; bytes: number };
 }
 
 // Bind the local result to the SDK Activity that returned it to this run.
@@ -176,6 +178,20 @@ export async function claimWrittenTask(
     );
     checkRegistration(input.admission.preparation, project.registration);
     const { registration } = project;
+    function verifyCompatibilityPolicy() {
+      if (execution.compatibilityPolicy === undefined) return;
+      const policy = taskBackendPolicy(registration.workspaceRoot);
+      requireContract(
+        policy !== null && policy.bindings === undefined && policy.newTasks === 'blocked',
+        'written-task-policy-not-quiesced',
+      );
+      const bytes = readPrivateFile(join(policy.home, 'backend-policy.json'));
+      requireContract(
+        same({ sha256: digest(bytes), bytes: bytes.length }, execution.compatibilityPolicy),
+        'written-task-policy-changed',
+      );
+    }
+    verifyCompatibilityPolicy();
     const files = taskFiles(registration.artifactRoot, { existingOnly: true });
     const source = files.binding(registration.workspaceRoot);
     const grantFor = (id: string) =>
@@ -190,6 +206,7 @@ export async function claimWrittenTask(
     const sameGrant = host.id === instance;
     const projectId = digest(input.admission.preparation.project.projectId);
     const verifyFiles = () => {
+      verifyCompatibilityPolicy();
       const current = taskPermissionBytes(ownerPath);
       requireContract(
         current.identity === former.identity && current.bytes.equals(former.bytes),
@@ -302,6 +319,13 @@ export async function claimWrittenTask(
     const before = files.store.publish(former.bytes);
     const handoff = {
       execution,
+      reservations: {
+        source: { path: binding.reservation, ...grant },
+        admission: {
+          path: join(priorAdmissions, admission),
+          ...files.store.publish(readPrivateFile(join(priorAdmissions, admission))),
+        },
+      },
       snapshot: snapshotRef,
       result,
       former: before,

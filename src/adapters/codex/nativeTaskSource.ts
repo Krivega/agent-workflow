@@ -1,11 +1,24 @@
-import { lstatSync, realpathSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  type BigIntStats,
+} from 'node:fs';
 import { isAbsolute, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { TaskStartPrincipalBinding } from '../../contracts/taskStartAdmission.js';
-import type { ArtifactRef } from '../../contracts/preparation.js';
+import type {
+  TaskStartConsent,
+  TaskStartPrincipalBinding,
+} from '../../contracts/taskStartAdmission.js';
+import type { ArtifactRef, TemplateApprovalAuthority } from '../../contracts/preparation.js';
 import { exactFields, identifier, object, requireContract, text } from '../../contracts/project.js';
 import { controlRef } from '../../policy/readerControl.js';
-import { digest, readPrivateFile } from '../artifacts/files.js';
+import { taskStartConsentText } from '../../policy/taskStartAdmission.js';
+import { digest } from '../artifacts/files.js';
 import type { artifactStore } from '../artifacts/files.js';
 import {
   comparisonDesktopHistory,
@@ -32,6 +45,19 @@ export interface NativeTaskRow {
   record: Record<string, unknown>;
 }
 
+function journalSnapshot(stat: BigIntStats) {
+  return [
+    stat.dev,
+    stat.ino,
+    stat.uid,
+    stat.mode,
+    stat.nlink,
+    stat.size,
+    stat.mtimeNs,
+    stat.ctimeNs,
+  ];
+}
+
 /** Reads actual private Desktop records; a historical proof grants no new action. */
 export function nativeTaskSource(
   store: ReturnType<typeof artifactStore>,
@@ -55,27 +81,33 @@ export function nativeTaskSource(
         realpathSync(transcript) === transcript,
       'task-native-private-path',
     );
-    const before = lstatSync(transcript);
-    requireContract(
-      before.isFile() &&
-        before.nlink === 1 &&
-        before.uid === process.getuid?.() &&
-        (before.mode & 0o077) === 0,
-      'task-native-private-file',
-    );
-    const actual = readPrivateFile(transcript),
-      after = lstatSync(transcript);
-    requireContract(
-      before.dev === after.dev &&
-        before.ino === after.ino &&
-        before.mode === after.mode &&
-        after.nlink === 1 &&
-        before.size === after.size &&
-        before.mtimeMs === after.mtimeMs &&
-        before.ctimeMs === after.ctimeMs &&
-        actual.length === after.size,
-      'task-native-history-changed',
-    );
+    const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+    const file = openSync(transcript, flags);
+    let before: BigIntStats, actual: Buffer;
+    try {
+      before = fstatSync(file, { bigint: true });
+      requireContract(
+        before.isFile() &&
+          before.nlink === 1n &&
+          Number(before.uid) === process.getuid?.() &&
+          (before.mode & 0o077n) === 0n,
+        'task-native-private-file',
+      );
+      const snapshot = journalSnapshot(before);
+      requireContract(
+        isDeepStrictEqual(journalSnapshot(lstatSync(transcript, { bigint: true })), snapshot),
+        'task-native-history-changed',
+      );
+      actual = readFileSync(file);
+      requireContract(
+        BigInt(actual.length) === before.size &&
+          isDeepStrictEqual(journalSnapshot(fstatSync(file, { bigint: true })), snapshot) &&
+          isDeepStrictEqual(journalSnapshot(lstatSync(transcript, { bigint: true })), snapshot),
+        'task-native-history-changed',
+      );
+    } finally {
+      closeSync(file);
+    }
     const ref = prefixRef === undefined ? null : controlRef(prefixRef),
       bytes = ref === null ? actual : actual.subarray(0, ref.bytes);
     requireContract(
@@ -105,7 +137,17 @@ export function nativeTaskSource(
         session.cwd === workspace,
       'task-native-session',
     );
-    return { transcript, bytes, rows, session };
+    const identity = {
+      uid: Number(before.uid),
+      device: Number(before.dev),
+      inode: Number(before.ino),
+    };
+    const snapshot = {
+      bytes: actual.length,
+      written: String(before.mtimeNs),
+      changed: String(before.ctimeNs),
+    };
+    return { transcript, bytes, rows, session, identity, snapshot };
   }
   function primary(source: NativeTaskPrimarySource, prefixRef?: ArtifactRef) {
     exactFields(object(source), ['transcript', 'turnId', 'user']);
@@ -256,7 +298,11 @@ export function nativeTaskSource(
       );
       return { ...base, proof };
     },
-    async verify(binding: TaskStartPrincipalBinding): Promise<void> {
+    async verify(
+      binding: TaskStartPrincipalBinding,
+      consent?: TaskStartConsent,
+      journal?: TemplateApprovalAuthority['journal'],
+    ): Promise<void> {
       requireContract(
         binding.owner === owner && binding.threadId === threadId,
         'task-native-principal-owner',
@@ -294,6 +340,25 @@ export function nativeTaskSource(
           user: { line: Number(user.line), sha256: text(user.sha256) },
         },
         observed = primary(source, controlRef(proof.prefix));
+      if (journal !== undefined) {
+        requireContract(
+          source.transcript === journal.path &&
+            sessionsRoot === journal.sessionsRoot &&
+            isDeepStrictEqual(observed.identity, {
+              uid: journal.uid,
+              device: journal.device,
+              inode: journal.inode,
+            }) &&
+            isDeepStrictEqual(
+              {
+                sha256: digest(observed.bytes.subarray(0, journal.prefix.bytes)),
+                bytes: Math.min(observed.bytes.length, journal.prefix.bytes),
+              },
+              journal.prefix,
+            ),
+          'task-template-approval-journal',
+        );
+      }
       requireContract(
         isDeepStrictEqual(observed.selected.ref, binding.source) &&
           isDeepStrictEqual(controlRef(proof.prefix), {
@@ -302,6 +367,16 @@ export function nativeTaskSource(
           }),
         'task-native-principal-prefix',
       );
+      if (consent !== undefined) {
+        const selected = object(observed.selected.record.payload);
+        requireContract(
+          consent.workspace === workspace &&
+            isDeepStrictEqual(selected.content, [
+              { type: 'input_text', text: taskStartConsentText(consent) },
+            ]),
+          'task-start-consent',
+        );
+      }
     },
   };
 }

@@ -1,3 +1,5 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { digest } from '../src/adapters/artifacts/files.js';
 // @vitest-defer: multi-step CLI scenarios need the machine after other tool suites finish.
 import process from 'node:process';
 import type { ChatCheckProof } from '../adapters/project/chatChecks.js';
@@ -16,8 +18,8 @@ import {
 } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { declareBackendFixture } from './backendPolicyFixture.js';
-import { reserveTaskBackend } from '../src/adapters/project/taskBackend.js';
-import { resolve, dirname } from 'node:path';
+import { taskBackendHome } from '../src/adapters/project/taskBackend.js';
+import { resolve, dirname, join } from 'node:path';
 import metadata from '../package.json' with { type: 'json' };
 import { executionEvent, designReviewFixture, workflowFixture } from './workflowFixtures.js';
 import { runTaskChatCommand } from '../cli/taskChatCommand.js';
@@ -51,7 +53,11 @@ import type { EvidenceGrant, TechnicalState } from '../core/evidence.js';
 import * as messages from '../application/chatMessages.js';
 import type { Mock } from 'vitest';
 import type { runTaskChatCouncil } from '../cli/taskChatCouncil.js';
-import type { previewPreparedLocalTask, startPreparedLocalTask } from '../src/client/localTask.js';
+import type {
+  prepareTemplatedLocalTask,
+  previewPreparedLocalTask,
+  startPreparedLocalTask,
+} from '../src/client/localTask.js';
 import type { readPreparedLocalTask } from '../src/client/localTaskRead.js';
 import { saveCouncilProgress } from '../cli/councilProgress.js';
 import { localPlanningRisks } from '../core/localRun.js';
@@ -67,11 +73,13 @@ vi.mock('../cli/taskChatCouncil.js', () => ({
   runTaskChatCouncil: backend.council,
 }));
 const temporalStart = vi.hoisted(() => vi.fn<typeof startPreparedLocalTask>());
+const temporalPrepare = vi.hoisted(() => vi.fn<typeof prepareTemplatedLocalTask>());
 const temporalPreview = vi.hoisted(() => vi.fn<typeof previewPreparedLocalTask>());
 const temporalRead = vi.hoisted(() => vi.fn<typeof readPreparedLocalTask>());
 vi.mock('@krivega/agent-workflow/local-task', () => ({
   startPreparedLocalTask: temporalStart,
   previewPreparedLocalTask: temporalPreview,
+  prepareTemplatedLocalTask: temporalPrepare,
 }));
 vi.mock('@krivega/agent-workflow/task-execution', () => ({ readPreparedLocalTask: temporalRead }));
 let f: Awaited<ReturnType<typeof workflowFixture>>, state: string, transcript: string;
@@ -213,15 +221,19 @@ it.each(['missing', 'temporal'] as const)(
       '.git/agent-workflow/backend-policy.json',
       JSON.stringify({ schemaVersion: 1, newTasks: 'temporal' }),
     );
-    if (backend === 'temporal')
-      reserveTaskBackend(f.root, {
+    if (backend === 'temporal') {
+      const assignment = {
         schemaVersion: 1,
         projectId: 'project',
         taskId: 'task',
         backend,
         cardName: 'task.md',
-        origin: 'a'.repeat(64),
-      });
+        origin: digest(await readFile(resolve(f.root, f.card.locator))),
+      };
+      const directory = join(taskBackendHome(f.root), 'backend-assignments', assignment.projectId);
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, assignment.taskId + '.json'), JSON.stringify(assignment));
+    }
     const before = await readdir(state);
     const result = await start();
     expect(result.code).toBe(1);
@@ -243,14 +255,19 @@ it('checks saved managed identity for continue and repeated start before any wri
     '.git/agent-workflow/backend-policy.json',
     JSON.stringify({ schemaVersion: 1, newTasks: 'temporal' }),
   );
-  reserveTaskBackend(f.root, {
-    schemaVersion: 1,
-    projectId: identity.project_id,
-    taskId: identity.task_id,
-    backend: 'temporal',
-    cardName: 'task.md',
-    origin: 'a'.repeat(64),
-  });
+  {
+    const assignment = {
+      schemaVersion: 1,
+      projectId: identity.project_id,
+      taskId: identity.task_id,
+      backend: 'temporal',
+      cardName: 'task.md',
+      origin: digest(await readFile(resolve(f.root, f.card.locator))),
+    };
+    const directory = join(taskBackendHome(f.root), 'backend-assignments', assignment.projectId);
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, assignment.taskId + '.json'), JSON.stringify(assignment));
+  }
   for (const action of ['continue', 'start']) {
     expect((await invoke(action)).errors.join('\n')).toContain('backend-route-conflict');
     expect(await readFile(path, 'utf8')).toBe(before);
@@ -496,6 +513,51 @@ describe('task-chat Temporal start', () => {
     expect(result).toEqual({ code: 0, errors: [], output: [JSON.stringify(summary)] });
     expect(temporalPreview).toHaveBeenCalledExactlyOnceWith(f.root, input, registration);
     expect(temporalStart).not.toHaveBeenCalled();
+  });
+
+  it('forwards preparation, pinned preview and a separate private template approval', async () => {
+    await f.file(policyPath, JSON.stringify({ ...policy, schemaVersion: 3, bindings: [] }));
+    await chmod(resolve(f.root, policyPath), 0o600);
+    const prepared = {
+      kind: 'templated-task-start',
+      result: { sha256: 'a'.repeat(64), bytes: 12 },
+    };
+    temporalPrepare.mockResolvedValueOnce(
+      prepared as Awaited<ReturnType<typeof prepareTemplatedLocalTask>>,
+    );
+    expect(await invokeTaskChat(['prepare-template', ...flags()])).toMatchObject({
+      code: 0,
+      output: [JSON.stringify(prepared)],
+    });
+    expect(temporalPrepare).toHaveBeenCalledExactlyOnceWith(f.root, input, registration, {
+      registrationPath: settingsPath(),
+    });
+    const summary = { status: 'preview', previewDigest: 'b'.repeat(64) };
+    temporalPreview.mockResolvedValueOnce(
+      summary as Awaited<ReturnType<typeof previewPreparedLocalTask>>,
+    );
+    expect(await invokeTaskChat(['preview', ...flags()])).toMatchObject({
+      code: 0,
+      output: [JSON.stringify(summary)],
+    });
+    expect(temporalPreview).toHaveBeenCalledExactlyOnceWith(f.root, input, registration, {
+      registrationPath: settingsPath(),
+    });
+    const approval = { sha256: 'c'.repeat(64), bytes: 82 };
+    const approvalPath = resolve(state, 'approval.json');
+    await writeFile(approvalPath, JSON.stringify(approval), { mode: 0o600 });
+    temporalStart.mockImplementationOnce(async (_root, _input, _registration, options) => {
+      expect(options).toMatchObject({
+        registrationPath: settingsPath(),
+        templateApproval: approval,
+      });
+      expect(options?.previewDigest).toBeUndefined();
+      options!.checkFiles!();
+      throw new Error('template-route-execution-unavailable');
+    });
+    expect(
+      await invokeTaskChat(['start', ...flags(), '--template-approval', approvalPath]),
+    ).toMatchObject({ code: 1, errors: ['template-route-execution-unavailable'] });
   });
 
   it.each<[string, ...string[]]>([
@@ -880,14 +942,19 @@ it('starts from Markdown and resumes the same SQLite owner and inventoried Legac
     '.git/agent-workflow/backend-policy.json',
     JSON.stringify({ schemaVersion: 1, newTasks: 'temporal' }),
   );
-  reserveTaskBackend(f.root, {
-    schemaVersion: 1,
-    projectId: identity.project_id,
-    taskId: identity.task_id,
-    backend: 'legacy',
-    cardName: 'task.md',
-    origin: 'a'.repeat(64),
-  });
+  {
+    const assignment = {
+      schemaVersion: 1,
+      projectId: identity.project_id,
+      taskId: identity.task_id,
+      backend: 'legacy',
+      cardName: 'task.md',
+      origin: digest(await readFile(resolve(f.root, f.card.locator))),
+    };
+    const directory = join(taskBackendHome(f.root), 'backend-assignments', assignment.projectId);
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, assignment.taskId + '.json'), JSON.stringify(assignment));
+  }
   await loadAll();
   const result = await invoke('continue');
   expect(result.errors).toEqual([]);
@@ -2175,7 +2242,7 @@ describe.each(['substantial', 'local'])('neutral %s task with a project-owned pr
   beforeEach(async () => {
     await f.file(
       'quality.mjs',
-      "import { readFileSync } from 'node:fs'; import assert from 'node:assert/strict'; assert.equal(readFileSync('answer.txt','utf8'), '42');",
+      "import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'; import assert from 'node:assert/strict'; assert.equal(readFileSync('answer.txt','utf8'), '42');",
     );
     const fresh = {
       ...f.connection,

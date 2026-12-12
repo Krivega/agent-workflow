@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
   "baseline": {
-    "rootFiles": 260,
-    "workflowOwnedRootFiles": 255,
+    "rootFiles": 262,
+    "workflowOwnedRootFiles": 257,
     "harness2OwnedRootFiles": 1,
-    "standaloneFiles": 78,
+    "standaloneFiles": 82,
     "toolingFiles": 4
   },
   "temporal": {
@@ -61,6 +61,8 @@
           "tests/temporal/readerStatus.test.ts",
           "tests/temporal/retention.test.ts",
           "tests/temporal/taskBackendClient.test.ts",
+          "tests/temporal/taskDispatchCommand.test.ts",
+          "tests/temporal/taskDispatchHandle.test.ts",
           "tests/temporal/taskExecutionClient.test.ts"
         ],
         "command": "yarn test:areas:client",
@@ -452,6 +454,8 @@
           "tests/temporal/taskCompletionRecovery.test.ts",
           "tests/temporal/taskContinuation.test.ts",
           "tests/temporal/taskContinuationWorkflow.test.ts",
+          "tests/temporal/taskDispatchCommand.test.ts",
+          "tests/temporal/taskDispatchHandle.test.ts",
           "tests/temporal/taskExecution.test.ts",
           "tests/temporal/taskExecutionClient.test.ts",
           "tests/temporal/taskExecutionWorkflow.test.ts",

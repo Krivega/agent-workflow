@@ -2,11 +2,17 @@ import {
   bindTaskBackendClient,
   requireClientTaskStart,
   reserveNewTaskBackend,
+  startOnTaskBackend,
+  followTaskBackendRuns,
+  protectedTaskHandle,
+  taskBackendHistoryRegistration,
 } from './taskBackend.js';
 import { Client, Connection } from '@temporalio/client';
 import { WorkflowIdConflictPolicy, WorkflowIdReusePolicy } from '@temporalio/common';
 import { homedir } from 'node:os';
-import { resolve } from 'node:path';
+import { isDeepStrictEqual as same } from 'node:util';
+import { dirname, resolve } from 'node:path';
+import { lstatSync } from 'node:fs';
 import type { LocalTaskInput } from '../contracts/localTask.js';
 import type {
   ArtifactRef,
@@ -19,6 +25,8 @@ import type {
 } from '../contracts/taskStartAdmission.js';
 import type { LocalTaskWorkflow } from '../workflows/localTask.js';
 import { localTaskKey, parseLocalTask } from '../policy/localTask.js';
+import { checkRegistration } from '../policy/preparation.js';
+import { finishedTask } from './localTaskResult.js';
 import {
   exactFields,
   identifier,
@@ -27,9 +35,33 @@ import {
   requireContract,
   text,
 } from '../contracts/project.js';
-import { nativeTaskSource } from '../adapters/codex/nativeTaskSource.js';
-import { artifactStore, digest } from '../adapters/artifacts/files.js';
-import { taskBackendPolicy } from '../adapters/project/taskBackend.js';
+import {
+  nativeTaskSource,
+  type NativeTaskPrimarySource,
+} from '../adapters/codex/nativeTaskSource.js';
+import type { TemplatedTaskStart } from '../contracts/taskTemplates.js';
+import { parseTaskTemplateCatalog } from '../policy/taskTemplates.js';
+import {
+  connectTaskDispatch,
+  parsePrivateTlsFiles,
+  parseTaskDispatchEndpoint,
+  temporalClientTls,
+} from './taskDispatch.js';
+import { controlRef } from '../policy/readerControl.js';
+import { artifactStore, digest, readPrivateFile } from '../adapters/artifacts/files.js';
+import {
+  taskBackendPolicy,
+  privateBackendFileOwner,
+  taskDispatchOriginPath,
+  requireOrdinaryTaskCard,
+  trustedTaskBackendRegistration,
+} from '../adapters/project/taskBackend.js';
+import {
+  resolveRegisteredTaskTemplate,
+  taskTemplateApproval,
+  taskTemplateArtifacts,
+  templateStartPrincipalAuthority,
+} from '../adapters/project/taskTemplates.js';
 import { checkTaskStartAdmission } from '../adapters/project/taskStartAdmission.js';
 import { checkSubstantialStartInputs } from '../activities/substantialTask.js';
 import { buildPreparedTaskPreview } from './taskStartPreview.js';
@@ -47,17 +79,26 @@ export async function startLocalTask(
       input.continuation.attempt === 0,
     'task-continuation-start-forbidden',
   );
+  if (input.schemaVersion === 12) {
+    const historical = await archivedLocalTaskHandle(client, input);
+    if (historical !== undefined) return historical;
+  }
   await requireClientTaskStart(client, input, taskQueue);
-  checkInputs?.();
   const workflowId = localTaskKey(input);
-  onSubmit?.(workflowId);
-  const handle = await client.workflow.start<typeof LocalTaskWorkflow>('LocalTaskWorkflow', {
-    args: [input],
-    taskQueue,
-    workflowId,
-    workflowIdConflictPolicy: WorkflowIdConflictPolicy.USE_EXISTING,
-    workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
-  });
+  const handle = await startOnTaskBackend<typeof LocalTaskWorkflow>(
+    client,
+    input.admission.preparation,
+    'LocalTaskWorkflow',
+    {
+      args: [input],
+      taskQueue,
+      workflowId,
+      workflowIdConflictPolicy: WorkflowIdConflictPolicy.USE_EXISTING,
+      workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
+    },
+    checkInputs,
+    onSubmit === undefined ? undefined : () => onSubmit(workflowId),
+  );
   const current = await handle.query<LocalTaskInput>('localTaskInput');
   requireContract(
     JSON.stringify(parseLocalTask(current)) === JSON.stringify(input),
@@ -77,6 +118,9 @@ function preparedRegistration(value: unknown, workspace: string): LocalProjectRe
     'artifactRoot',
     'commands',
     'taskBackend',
+    ...(Object.hasOwn(row, 'taskTemplates') ? ['taskTemplates'] : []),
+    ...(Object.hasOwn(row, 'taskDispatch') ? ['taskDispatch'] : []),
+    ...(Object.hasOwn(row, 'temporalReadTls') ? ['temporalReadTls'] : []),
   ]);
   const generation = row.generation;
   requireContract(row.workspaceRoot === workspace, 'task-chat-temporal-workspace');
@@ -120,6 +164,15 @@ function preparedRegistration(value: unknown, workspace: string): LocalProjectRe
     artifactRoot: text(row.artifactRoot),
     commands,
     taskBackend: 'required',
+    ...(row.taskTemplates === undefined
+      ? {}
+      : { taskTemplates: parseTaskTemplateCatalog(row.taskTemplates) }),
+    ...(row.taskDispatch === undefined
+      ? {}
+      : { taskDispatch: parseTaskDispatchEndpoint(row.taskDispatch) }),
+    ...(row.temporalReadTls === undefined
+      ? {}
+      : { temporalReadTls: parsePrivateTlsFiles(row.temporalReadTls) }),
   };
 }
 
@@ -134,18 +187,57 @@ export function parsePreparedTaskRegistration(config: unknown, workspace: string
   return { address, namespace, taskQueue, registration };
 }
 
-function preparedTaskStart(workspace: string, value: unknown, config: unknown) {
+function preparedTaskStart(
+  workspace: string,
+  value: unknown,
+  config: unknown,
+  registrationPath?: string,
+) {
   const policy = taskBackendPolicy(workspace);
   requireContract(policy?.startAdmission !== undefined, 'task-start-policy-required');
   requireContract(policy.newTasks === 'temporal', 'backend-new-tasks-blocked');
+  const envelope = object(value);
+  let templateResult: ArtifactRef | undefined;
+  if (envelope.kind === 'templated-task-start') {
+    exactFields(envelope, ['schemaVersion', 'kind', 'input', 'result']);
+    requireContract(envelope.schemaVersion === 1, 'task-template-input-version');
+    templateResult = controlRef(envelope.result);
+    value = envelope.input;
+  }
   const route = parsePreparedTaskRegistration(config, workspace);
   const input = parseLocalTask(value);
   requireContract(input.schemaVersion === 12, 'task-chat-temporal-input-version');
   requireContract(input.continuation.attempt === 0, 'task-continuation-start-forbidden');
-  return { policy, route, input };
+  const preparation = input.admission.preparation;
+  if (
+    policy.bindings !== undefined ||
+    templateResult !== undefined ||
+    route.registration.taskTemplates !== undefined
+  ) {
+    const trusted = trustedTaskBackendRegistration(
+      policy,
+      workspace,
+      {
+        ...preparation.project,
+        taskId: preparation.taskId,
+        card: preparation.card,
+      },
+      registrationPath,
+    );
+    requireContract(
+      same(route, parsePreparedTaskRegistration(trusted, workspace)),
+      'backend-registration-binding',
+    );
+  }
+  return { policy, route, input, ...(templateResult === undefined ? {} : { templateResult }) };
 }
 
 function preparedTaskAuthority(registration: LocalProjectRegistration, threadId: string) {
+  const approval = registration.taskTemplates?.approval;
+  if (approval !== undefined) {
+    requireContract(approval.threadId === threadId, 'task-native-principal-owner');
+    return templateStartPrincipalAuthority(approval);
+  }
   return nativeTaskSource(artifactStore(registration.artifactRoot, { existingOnly: true }), {
     sessionsRoot: resolve(process.env.CODEX_HOME ?? resolve(homedir(), '.codex'), 'sessions'),
     chatWorkspace: registration.workspaceRoot,
@@ -175,14 +267,63 @@ function checkedPreview(
   prepared: ReturnType<typeof preparedTaskStart>,
   admission: VerifiedStartAdmission,
 ) {
-  const { route, input } = prepared;
+  const { route, input, templateResult } = prepared;
   const { summary, fingerprint } = buildPreparedTaskPreview(route.registration, input, admission);
-  const previewDigest = digest(JSON.stringify({ ...prepared, fingerprint }));
-  return { summary, previewDigest };
+  if (templateResult === undefined) {
+    requireOrdinaryTaskCard(route.registration.workspaceRoot, input.admission.preparation.card);
+    const previewDigest = digest(JSON.stringify({ ...prepared, fingerprint }));
+    return { summary, previewDigest };
+  }
+  const expected = registeredTemplate(prepared);
+  const { sha256, bytes } = admission.admission.card;
+  requireContract(same(expected.target.content, { sha256, bytes }), 'task-start-card-changed');
+  const result = taskTemplateArtifacts(route.registration, prepared.policy.home).verify(
+    templateResult,
+    expected,
+  );
+  const templated = {
+    ...summary,
+    taskTemplate: result,
+    effects: {
+      preview: summary.effects.preview,
+      start: 'Сверяет итог и подтверждение. Исполнение маршрута недоступно на этапе 2.',
+      worker: [],
+    },
+  };
+  const previewDigest = digest(JSON.stringify({ ...prepared, fingerprint, summary: templated }));
+  const approvalText =
+    'Подтверждаю сводку задачи ' + input.admission.preparation.taskId + ' ' + previewDigest;
+  const publicationText = JSON.stringify({ summary: templated, previewDigest, approvalText });
+  return { summary: templated, previewDigest, approvalText, publicationText };
 }
 
-export async function previewPreparedLocalTask(workspace: string, value: unknown, config: unknown) {
-  const prepared = preparedTaskStart(workspace, value, config);
+function registeredTemplate(prepared: ReturnType<typeof preparedTaskStart>) {
+  const {
+    route: { registration },
+    input,
+  } = prepared;
+  requireContract(registration.taskTemplates !== undefined, 'task-template-catalog-required');
+  return resolveRegisteredTaskTemplate(
+    registration,
+    input.admission.preparation,
+    registration.taskTemplates,
+  );
+}
+
+function checkTemplateInputs(
+  prepared: ReturnType<typeof preparedTaskStart>,
+  workspace: string,
+  value: unknown,
+  config: unknown,
+  registrationPath?: string,
+) {
+  requireContract(
+    same(prepared, preparedTaskStart(workspace, value, config, registrationPath)),
+    'task-chat-temporal-preview-changed',
+  );
+}
+
+async function initialTaskAdmission(prepared: ReturnType<typeof preparedTaskStart>) {
   const {
     input,
     route: { registration },
@@ -195,12 +336,384 @@ export async function previewPreparedLocalTask(workspace: string, value: unknown
     input.admission.preparation,
   );
   requireContract(admission.admission.previous === null, 'task-start-initial-required');
+  return { authority, admission };
+}
+
+export async function prepareTemplatedLocalTask(
+  workspace: string,
+  value: unknown,
+  config: unknown,
+  options?: { registrationPath?: string },
+): Promise<TemplatedTaskStart> {
+  const prepared = preparedTaskStart(workspace, value, config, options?.registrationPath);
+  requireContract(prepared.templateResult === undefined, 'task-template-already-prepared');
+  const { admission } = await initialTaskAdmission(prepared);
+  checkTemplateInputs(prepared, workspace, value, config, options?.registrationPath);
+  buildPreparedTaskPreview(prepared.route.registration, prepared.input, admission);
+  const result = registeredTemplate(prepared);
+  requireContract(
+    same(result.target.content, {
+      sha256: admission.admission.card.sha256,
+      bytes: admission.admission.card.bytes,
+    }),
+    'task-chat-temporal-preview-changed',
+  );
+  checkTemplateInputs(prepared, workspace, value, config, options?.registrationPath);
+  return {
+    schemaVersion: 1,
+    kind: 'templated-task-start',
+    input: prepared.input,
+    result: taskTemplateArtifacts(prepared.route.registration, prepared.policy.home).publish(
+      result,
+    ),
+  };
+}
+
+export async function previewPreparedLocalTask(
+  workspace: string,
+  value: unknown,
+  config: unknown,
+  options?: { registrationPath?: string },
+) {
+  const prepared = preparedTaskStart(workspace, value, config, options?.registrationPath);
+  const { admission } = await initialTaskAdmission(prepared);
+  const preview = checkedPreview(prepared, admission);
+  if (prepared.templateResult !== undefined) {
+    checkTemplateInputs(prepared, workspace, value, config, options?.registrationPath);
+  }
   return {
     status: 'preview',
     backend: 'temporal',
-    workflowId: localTaskKey(input),
-    ...checkedPreview(prepared, admission),
+    workflowId: localTaskKey(prepared.input),
+    ...preview,
   };
+}
+
+export async function approveTemplatedLocalTask(
+  workspace: string,
+  value: unknown,
+  config: unknown,
+  source: NativeTaskPrimarySource,
+  options?: { registrationPath?: string },
+) {
+  const prepared = preparedTaskStart(workspace, value, config, options?.registrationPath);
+  const { admission } = await initialTaskAdmission(prepared);
+  const preview = checkedPreview(prepared, admission);
+  requireContract(
+    'approvalText' in preview && preview.approvalText !== undefined,
+    'task-template-prepared-input-required',
+  );
+  const authority = prepared.route.registration.taskTemplates?.approval;
+  requireContract(authority !== undefined, 'task-template-approval-authority-required');
+  return taskTemplateApproval(prepared.route.registration, authority, preview).issue(source, () => {
+    checkTemplateInputs(prepared, workspace, value, config, options?.registrationPath);
+    requireContract(
+      checkedPreview(prepared, admission).previewDigest === preview.previewDigest,
+      'task-chat-temporal-preview-changed',
+    );
+  });
+}
+
+function readOriginFile(path: string) {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat === undefined) return;
+  requireContract(
+    stat.isFile() &&
+      stat.nlink === 1 &&
+      privateBackendFileOwner(path, stat) &&
+      lstatSync(dirname(path)).uid === stat.uid &&
+      lstatSync(dirname(dirname(path))).uid === stat.uid,
+    'task-start-origin-unknown',
+  );
+  return object(JSON.parse(readPrivateFile(path).toString('utf8')) as unknown);
+}
+
+export function readTaskDispatchOrigin(workspace: string, config: unknown, workflowId: string) {
+  return readTaskOrigin(
+    workspace,
+    workflowId,
+    () => parsePreparedTaskRegistration(config, workspace).registration,
+  );
+}
+
+function readTaskOrigin(
+  workspace: string,
+  workflowId: string,
+  identity: () => Pick<LocalProjectRegistration, 'project' | 'owner'>,
+) {
+  const path = taskDispatchOriginPath(workspace, workflowId);
+  const row = readOriginFile(path + '.json');
+  const receipt = readOriginFile(path + '.run.json');
+  if (row === undefined) {
+    requireContract(receipt === undefined, 'task-start-origin-unknown');
+    return;
+  }
+  exactFields(row, [
+    'config',
+    'workflowId',
+    'argumentsHash',
+    'startNonce',
+    ...(Object.hasOwn(row, 'optionsHash') ? ['optionsHash'] : []),
+  ]);
+  const current = identity();
+  const original = parsePreparedTaskRegistration(row.config, workspace);
+  const { registration, address, namespace, taskQueue } = original;
+  requireContract(
+    workflowId === row.workflowId &&
+      same(parseProject(current.project), registration.project) &&
+      current.owner === registration.owner &&
+      workflowId.startsWith('aw/task/' + parseProject(registration.project).projectId + '/'),
+    'task-start-origin-unknown',
+  );
+  return {
+    registration,
+    workflowId,
+    optionsHash: row.optionsHash === undefined ? undefined : text(row.optionsHash),
+    origin: {
+      workflowType: 'LocalTaskWorkflow',
+      argumentsHash: text(row.argumentsHash),
+      startNonce: text(row.startNonce),
+      route: { address, namespace, taskQueue },
+      runId: receipt === undefined ? undefined : text(receipt.runId),
+    },
+  };
+}
+
+async function archivedLocalTaskHandle(
+  current: Client,
+  input: Extract<LocalTaskInput, { schemaVersion: 12 }>,
+) {
+  const preparation = input.admission.preparation;
+  const identity = taskBackendHistoryRegistration(current, preparation);
+  const workflowId = localTaskKey(input);
+  const archive = readTaskOrigin(identity.workspaceRoot, workflowId, () => identity);
+  if (archive === undefined) return;
+  const { registration, origin, optionsHash } = archive;
+  requireContract(
+    digest(JSON.stringify([input])) === origin.argumentsHash,
+    'backend-assignment-conflict',
+  );
+  checkRegistration(preparation, registration);
+  const connection = Connection.lazy({
+    address: origin.route.address,
+    ...(registration.temporalReadTls === undefined
+      ? {}
+      : { tls: temporalClientTls(registration.temporalReadTls) }),
+  });
+  try {
+    const client = new Client({ connection, namespace: origin.route.namespace });
+    requireContract(
+      optionsHash !== undefined && registration.taskDispatch !== undefined,
+      'task-start-origin-unknown',
+    );
+    const endpoint = registration.taskDispatch;
+    return await connection.withDeadline(Date.now() + 5000, async () => {
+      const runId = await taskOriginRunId(client, workflowId, origin.runId);
+      await followTaskBackendRuns(
+        client,
+        workflowId,
+        { ...origin, runId },
+        async (args) => {
+          requireContract(same(args, [input]), 'task-start-origin-unknown');
+        },
+        true,
+      );
+      const { projectId, workspaceId } = preparation.project;
+      const { taskId, hostId, generation, owner } = preparation;
+      const confirmed = {
+        runId,
+        request: {
+          workflowId,
+          workflowType: origin.workflowType,
+          argumentsHash: origin.argumentsHash,
+          optionsHash,
+          route: origin.route,
+          target: { projectId, workspaceId, taskId, hostId, generation, owner },
+        },
+      };
+      const sender = connectTaskDispatch(endpoint);
+      if (origin.runId === undefined) await sender.reconcile?.(confirmed).catch(() => {});
+      return protectedTaskHandle<typeof LocalTaskWorkflow>(client, confirmed, sender);
+    });
+  } catch (cause) {
+    try {
+      await connection.close();
+    } catch {
+      // Preserve the uncertain historical outcome.
+    }
+    throw Object.assign(new Error('task-start-origin-unknown', { cause }), {
+      status: 'unknown' as const,
+      workflowId,
+    });
+  }
+}
+
+async function taskOriginRunId(client: Client, workflowId: string, runId?: string) {
+  return (
+    runId ??
+    text(
+      (await client.workflow.getHandle(workflowId).fetchHistory()).events?.[0]
+        ?.workflowExecutionStartedEventAttributes?.firstExecutionRunId,
+    )
+  );
+}
+
+export async function readDispatchedLocalTask(
+  workspace: string,
+  config: unknown,
+  workflowId: string,
+  action: 'status' | 'result' | 'start',
+  originalInput?: LocalTaskInput,
+) {
+  const unknown = { status: 'unknown', reason: 'task-start-origin-unknown', workflowId } as const;
+  let archive: ReturnType<typeof readTaskDispatchOrigin>;
+  try {
+    archive = readTaskDispatchOrigin(workspace, config, workflowId);
+  } catch {
+    return unknown;
+  }
+  if (archive === undefined) return;
+  const { origin, registration } = archive;
+  if (originalInput !== undefined)
+    requireContract(
+      digest(JSON.stringify([originalInput])) === origin.argumentsHash,
+      'backend-assignment-conflict',
+    );
+  const connection = Connection.lazy({
+    address: origin.route.address,
+    ...(registration.temporalReadTls === undefined
+      ? {}
+      : { tls: temporalClientTls(registration.temporalReadTls) }),
+  });
+  try {
+    const client = new Client({ connection, namespace: origin.route.namespace });
+    return await connection.withDeadline(Date.now() + 5000, async () => {
+      const runId = await taskOriginRunId(client, workflowId, origin.runId);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let initial: LocalTaskInput | undefined;
+        const { handle, description } = await followTaskBackendRuns(
+          client,
+          workflowId,
+          { ...origin, runId },
+          async (args, previous) => {
+            const input = parseLocalTask(args[0]);
+            checkRegistration(input.admission.preparation, registration);
+            requireContract(
+              input.schemaVersion === 12 && localTaskKey(input) === workflowId,
+              'task-start-origin-unknown',
+            );
+            if (previous === undefined) {
+              requireContract(
+                args.length === 1 && input.continuation.attempt === 0,
+                'task-start-origin-unknown',
+              );
+              const stored = artifactStore(registration.artifactRoot, { existingOnly: true });
+              const admission = object(
+                JSON.parse(stored.read(input.startAdmission).toString('utf8')) as unknown,
+              );
+              const threadId = identifier(object(admission.principal).threadId);
+              const admitted = await checkTaskStartAdmission(
+                registration,
+                preparedTaskAuthority(registration, threadId),
+                input.startAdmission,
+                input.admission.preparation,
+                undefined,
+                { card: 'retained' },
+              );
+              requireContract(admitted.admission.previous === null, 'task-start-origin-unknown');
+              initial = input;
+            } else {
+              requireContract(
+                args.length === 2 && same(input, initial),
+                'task-start-origin-unknown',
+              );
+              const store = artifactStore(registration.artifactRoot, { existingOnly: true });
+              const checkpoint = object(
+                JSON.parse(store.read(controlRef(args[1])).toString('utf8')) as unknown,
+              );
+              requireContract(
+                checkpoint.schemaVersion === 2 &&
+                  same(checkpoint.producer, { workflowId, runId: previous }) &&
+                  same(parseLocalTask(checkpoint.initial), initial),
+                'task-start-origin-unknown',
+              );
+              const current = parseLocalTask(checkpoint.input);
+              requireContract(
+                current.schemaVersion === 12 && localTaskKey(current) === workflowId,
+                'task-start-origin-unknown',
+              );
+              const admission = object(
+                JSON.parse(store.read(current.startAdmission).toString('utf8')) as unknown,
+              );
+              const threadId = identifier(object(admission.principal).threadId);
+              const verified = await checkTaskStartAdmission(
+                registration,
+                preparedTaskAuthority(registration, threadId),
+                current.startAdmission,
+                current.admission.preparation,
+                undefined,
+                { card: 'retained' },
+              );
+              requireContract(
+                same(verified.initial.ref, input.startAdmission),
+                'task-start-origin-unknown',
+              );
+            }
+          },
+        );
+        if (action === 'start')
+          return { status: 'accepted', backend: 'temporal', workflowId } as const;
+        const execution = {
+          workflowId,
+          runId: description.runId,
+          executionStatus: description.status.name,
+        };
+        if (execution.executionStatus === 'RUNNING' || execution.executionStatus === 'PAUSED') {
+          const state = await handle
+            .query('localTaskStatus')
+            .then(object, async (error: unknown) => {
+              if ((await handle.describe()).status.name === 'CONTINUED_AS_NEW') return null;
+              throw error;
+            });
+          if (state === null || (await handle.describe()).status.name === 'CONTINUED_AS_NEW')
+            continue;
+          requireContract(state.runId === execution.runId, 'task-start-origin-unknown');
+          const phase = text(state.phase);
+          const reason =
+            [state.stopFailure, state.checkpointFailure, state.error, state.budgetFailure].find(
+              (item): item is string => typeof item === 'string' && item.length > 0,
+            ) ??
+            (
+              {
+                'waiting-human-gates': 'task-human-decision-required',
+                'waiting-human': 'task-execution-held',
+                'human-paused': 'task-human-paused',
+              } as Record<string, string>
+            )[phase] ??
+            null;
+          return {
+            ...execution,
+            status: action === 'result' ? 'pending' : 'running',
+            phase,
+            reason,
+          } as const;
+        }
+        return {
+          ...execution,
+          ...(await finishedTask(client, workflowId, execution.runId, execution.executionStatus)),
+        };
+      }
+      return unknown;
+    });
+  } catch {
+    return unknown;
+  } finally {
+    try {
+      await connection.close();
+    } catch {
+      // Connection cleanup cannot replace the primary observation.
+    }
+  }
 }
 
 /** Submit an initial task with an already issued primary admission. */
@@ -211,24 +724,63 @@ export async function startPreparedLocalTask(
   options?: {
     onSubmit?: (workflowId: string) => void;
     previewDigest?: string;
+    registrationPath?: string;
+    templateApproval?: ArtifactRef;
     checkFiles?: () => void;
   },
 ) {
-  const prepared = preparedTaskStart(workspace, value, config);
+  if (options?.registrationPath !== undefined && object(value).schemaVersion === 12) {
+    const input = parseLocalTask(value);
+    options.checkFiles?.();
+    const replay = await readDispatchedLocalTask(
+      workspace,
+      config,
+      localTaskKey(input),
+      'start',
+      input,
+    );
+    if (replay !== undefined) return replay;
+  }
+  const prepared = preparedTaskStart(workspace, value, config, options?.registrationPath);
+  requireContract(prepared.policy.bindings !== undefined, 'backend-registration-binding');
   const {
     input,
     route: { address, namespace, taskQueue, registration },
   } = prepared;
   checkSubstantialStartInputs(registration, input);
-  const authority = preparedTaskAuthority(registration, identifier(process.env.CODEX_THREAD_ID));
+  const { authority, admission } = await initialTaskAdmission(prepared);
   const preparation = input.admission.preparation;
-  const admission = await checkTaskStartAdmission(
-    registration,
-    authority,
-    input.startAdmission,
-    preparation,
+  if (prepared.templateResult !== undefined) {
+    const preview = checkedPreview(prepared, admission);
+    requireContract(
+      'approvalText' in preview && preview.approvalText !== undefined,
+      'task-template-prepared-input-required',
+    );
+    requireContract(
+      options?.previewDigest === undefined || options.previewDigest === preview.previewDigest,
+      'task-chat-temporal-preview-changed',
+    );
+    requireContract(options?.templateApproval !== undefined, 'task-template-approval-required');
+    const publisher = registration.taskTemplates?.approval;
+    requireContract(publisher !== undefined, 'task-template-approval-authority-required');
+    taskTemplateApproval(registration, publisher, preview).verify(
+      controlRef(options.templateApproval),
+    );
+    const fresh = preparedTaskStart(workspace, value, config, options.registrationPath);
+    requireContract(
+      same(fresh.policy, prepared.policy) &&
+        checkedPreview(fresh, admission).previewDigest === preview.previewDigest,
+      'task-chat-temporal-preview-changed',
+    );
+    options.checkFiles?.();
+    throw new Error('template-route-execution-unavailable');
+  }
+  requireContract(options?.templateApproval === undefined, 'task-template-prepared-input-required');
+  requireContract(
+    options?.registrationPath === undefined || registration.taskDispatch !== undefined,
+    'task-dispatch-not-configured',
   );
-  requireContract(admission.admission.previous === null, 'task-start-initial-required');
+  requireOrdinaryTaskCard(workspace, preparation.card);
   const checkInputs = () => {
     options?.checkFiles?.();
     if (options?.previewDigest === undefined) {
@@ -242,7 +794,13 @@ export async function startPreparedLocalTask(
     );
   };
   if (options?.previewDigest !== undefined) checkInputs();
-  const connection = Connection.lazy({ address });
+  const connection = Connection.lazy({
+    address,
+    ...(registration.temporalReadTls === undefined
+      ? {}
+      : { tls: temporalClientTls(registration.temporalReadTls) }),
+  });
+  let workflowId: string;
   try {
     const client = bindTaskBackendClient(
       new Client({ connection, namespace }),
@@ -254,8 +812,15 @@ export async function startPreparedLocalTask(
       checkInputs,
     });
     const handle = await startLocalTask(client, input, taskQueue, checkInputs, options?.onSubmit);
-    return { status: 'accepted', backend: 'temporal', workflowId: handle.workflowId };
-  } finally {
-    await connection.close();
+    workflowId = handle.workflowId;
+  } catch (error) {
+    try {
+      await connection.close();
+    } catch {
+      // Preserve the original refusal or uncertain start outcome.
+    }
+    throw error;
   }
+  await connection.close();
+  return { status: 'accepted', backend: 'temporal', workflowId };
 }

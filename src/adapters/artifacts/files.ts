@@ -7,6 +7,7 @@ import {
   realpathSync,
   writeFileSync,
   fsyncSync,
+  fchmodSync,
   mkdirSync,
   linkSync,
   unlinkSync,
@@ -51,12 +52,13 @@ export function readProjectFile(root: string, path: string): Buffer {
   }
 }
 
-export function publishFile(path: string, bytes: Uint8Array): void {
+export function publishFile(path: string, bytes: Uint8Array, mode = 0o600): void {
   const temporary = join(dirname(path), `.pending-${randomUUID()}`);
-  const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+  const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, mode);
   try {
     try {
       writeFileSync(fd, bytes);
+      fchmodSync(fd, mode);
       fsyncSync(fd);
     } finally {
       closeSync(fd);

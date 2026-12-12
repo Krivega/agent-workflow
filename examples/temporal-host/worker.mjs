@@ -6,16 +6,32 @@ import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmdirSync } from 'n
 import { dirname, isAbsolute, join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { once } from 'node:events';
+import { Client, Connection } from '@temporalio/client';
 import { NativeConnection, Runtime } from '@temporalio/worker';
 import { register } from 'tsx/esm/api';
 import { createReaderHost } from '../../dist/worker/readerHost.js';
+import { createFinalizationWorker } from '../../dist/worker/finalizationHost.js';
 import { parsePreparedTaskRegistration } from '../../dist/client/localTask.js';
 import { artifactStore, privateDirectory } from '../../dist/adapters/artifacts/files.js';
 import { nativeReaderAuthority } from '../../dist/adapters/codex/readerAuthority.js';
 import { nativeTaskSource } from '../../dist/adapters/codex/nativeTaskSource.js';
 import { nativeTaskHumanAuthority } from '../../dist/adapters/codex/taskHumanAuthority.js';
 import { checkTaskStartAdmission } from '../../dist/adapters/project/taskStartAdmission.js';
+import {
+  publishTaskTemplateCatalog,
+  templateStartPrincipalAuthority,
+} from '../../dist/adapters/project/taskTemplates.js';
+import { controlRef } from '../../dist/policy/readerControl.js';
 import { checkWriterInventory } from '../../dist/adapters/codex/taskWriter.js';
+import { readDispatchTls, temporalClientTls } from '../../dist/client/taskDispatch.js';
+import {
+  createTaskDispatchService,
+  changeTaskDispatchPolicy,
+  parseDispatchRights,
+  quiesceTaskDispatch,
+  reopenTaskDispatch,
+} from '../../dist/worker/taskDispatch.js';
 import {
   isCodexAlpha13,
   readerExecution,
@@ -35,8 +51,18 @@ function json(path) {
 
 const [action, root, ...extra] = process.argv.slice(2);
 assert(
-  ['--check', '--check-writer', '--plist', '--run'].includes(action) && !extra.length,
-  'Use --check|--check-writer|--plist|--run HOST_DIRECTORY',
+  [
+    '--check',
+    '--check-writer',
+    '--plist',
+    '--run',
+    '--dispatch',
+    '--quiesce-dispatch',
+    '--upgrade-dispatch-policy',
+    '--restore-dispatch-policy',
+    '--reopen-dispatch',
+  ].includes(action) && !extra.length,
+  'Use --check|--check-writer|--plist|--run|--dispatch|--quiesce-dispatch|--upgrade-dispatch-policy|--restore-dispatch-policy|--reopen-dispatch HOST_DIRECTORY',
 );
 privatePath(root, true);
 const config = json(join(root, 'worker.json'));
@@ -99,13 +125,115 @@ if (action === '--plist') {
     }),
   );
 } else if (action === '--check') {
+  const queues = new Set([route.taskQueue, route.taskQueue + '.control']);
+  for (const { registration } of entries) {
+    for (const [role, queue] of Object.entries(registration.taskDispatch?.roleQueues ?? {})) {
+      queues.add(queue);
+      if (role !== 'FinalizationWorkflow') queues.add(queue + '.control');
+    }
+  }
   console.log(
     JSON.stringify({
       ...route,
-      queues: [route.taskQueue, route.taskQueue + '.control'],
+      queues: [...queues],
       projects: entries.length,
     }),
   );
+} else if (action === '--quiesce-dispatch') {
+  const outcome = quiesceTaskDispatch(join(root, 'dispatch-journal'));
+  console.log(JSON.stringify(outcome));
+  process.exitCode = outcome.status === 'quiesced' ? 0 : 1;
+} else if (action === '--reopen-dispatch') {
+  assert.equal(entries.length, 1, 'Reopening requires an exact project');
+  const { policy } = json(join(root, 'dispatch-reopen.json'));
+  console.log(
+    JSON.stringify(
+      reopenTaskDispatch(
+        join(root, 'dispatch-journal'),
+        entries[0].registration.workspaceRoot,
+        policy,
+      ),
+    ),
+  );
+} else if (action === '--upgrade-dispatch-policy' || action === '--restore-dispatch-policy') {
+  const { workflowId, runId, successorId, workerDirectory, upgrade, readerInventory } = json(
+    join(root, 'dispatch-transition.json'),
+  );
+  assert.equal(entries.length, 1, 'Transition requires an exact project');
+  const { workspaceRoot, artifactRoot } = entries[0].registration;
+  const receipt = changeTaskDispatchPolicy({
+    dispatchDirectory: join(root, 'dispatch-journal'),
+    workerDirectory: realpathSync(workerDirectory),
+    workspace: workspaceRoot,
+    artifactRoot,
+    workflowId,
+    runId,
+    successorId,
+    readerInventory: controlRef(readerInventory),
+    ...(action === '--upgrade-dispatch-policy'
+      ? { upgrade: readFileSync(privatePath(upgrade, false)) }
+      : {}),
+  });
+  console.log(JSON.stringify(receipt));
+} else if (action === '--dispatch') {
+  process.umask(0o077);
+  const gateway = json(join(root, 'dispatch.json'));
+  for (const { registration } of entries)
+    if (registration.taskTemplates !== undefined)
+      publishTaskTemplateCatalog(registration, registration.taskTemplates);
+  const upstream = readDispatchTls(gateway.temporalTls);
+  const connection = await Connection.connect({
+    address: route.address,
+    tls: {
+      serverRootCACertificate: upstream.ca,
+      clientCertPair: { crt: upstream.cert, key: upstream.key },
+    },
+  });
+  function startAuthority(registration, threadId) {
+    const approval = registration.taskTemplates?.approval;
+    if (approval !== undefined) {
+      assert.equal(threadId, approval.threadId);
+      return templateStartPrincipalAuthority(approval);
+    }
+    const historical = nativeTaskSource(artifactStore(registration.artifactRoot), {
+      sessionsRoot,
+      chatWorkspace: registration.workspaceRoot,
+      threadId,
+      owner: registration.owner,
+    });
+    return {
+      verify(principal, consent) {
+        if (consent !== undefined) throw new Error('task-start-protected-observer-required');
+        return historical.verify(principal);
+      },
+    };
+  }
+  const server = createTaskDispatchService({
+    tls: readDispatchTls(gateway.serverTls),
+    client: new Client({ connection, namespace: route.namespace }),
+    taskQueue: route.taskQueue,
+    root: join(root, 'dispatch-journal'),
+    rights: () => parseDispatchRights(json(join(root, 'dispatch.json')).rights),
+    projects: entries.map(({ registration, threadId }) => ({
+      registration,
+      authority: startAuthority(registration, threadId),
+      archiveAuthority: nativeReaderAuthority(artifactStore(registration.artifactRoot), {
+        sessionsRoot,
+        workspaceRoot: registration.workspaceRoot,
+        threadId,
+        owner: registration.owner,
+      }),
+    })),
+  });
+  const stop = () => server.close();
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  try {
+    server.listen(gateway.port, gateway.host);
+    await once(server, 'close');
+  } finally {
+    await connection.close();
+  }
 } else {
   process.umask(0o077);
   process.env.CODEX_HOME = codexHome;
@@ -178,7 +306,10 @@ if (action === '--plist') {
     const { promise: stopped, resolve: stop } = Promise.withResolvers();
     process.on('SIGINT', stop);
     process.on('SIGTERM', stop);
-    const connection = await NativeConnection.connect({ address: route.address });
+    const connection = await NativeConnection.connect({
+      address: route.address,
+      ...(config.temporalTls === undefined ? {} : { tls: temporalClientTls(config.temporalTls) }),
+    });
     const readers = [];
     try {
       const projects = [];
@@ -209,7 +340,10 @@ if (action === '--plist') {
             profile,
             disabledServers,
             createRuntime: writerTransport,
-            startAdmissionAuthority: observer,
+            startAdmissionAuthority:
+              registration.taskTemplates?.approval === undefined
+                ? observer
+                : templateStartPrincipalAuthority(registration.taskTemplates.approval),
             humanAuthority,
           },
         });
@@ -217,6 +351,17 @@ if (action === '--plist') {
       const workflowsPath = fileURLToPath(
         new URL('../../dist/workflows/localTask.js', import.meta.url),
       );
+      const resumeWritten = config.resumeWritten;
+      if (resumeWritten !== undefined) {
+        assert.deepEqual(Object.keys(resumeWritten).sort(), [
+          'compatibilityPolicy',
+          'runId',
+          'workflowId',
+        ]);
+        assert.match(resumeWritten.workflowId, /^aw\/task\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/u);
+        assert.match(resumeWritten.runId, /^[a-f0-9-]{36}$/u);
+        controlRef(resumeWritten.compatibilityPolicy);
+      }
       const host = await createReaderHost(
         connection,
         route.taskQueue,
@@ -225,10 +370,41 @@ if (action === '--plist') {
         profile,
         join(root, 'state'),
         maxTurnStarts,
-        undefined,
+        resumeWritten,
         route.namespace,
       );
-      await host.runUntil(() => stopped);
+      const finalizers = [];
+      for (const { registration, authority } of projects) {
+        const queue = registration.taskDispatch?.roleQueues?.FinalizationWorkflow;
+        if (queue === undefined) continue;
+        assert.equal(projects.length, 1, 'Finalization requires its own project Worker');
+        assert.notEqual(queue, route.taskQueue);
+        assert.notEqual(queue, route.taskQueue + '.control');
+        const roleQueues = registration.taskDispatch.roleQueues;
+        assert(
+          Object.entries(roleQueues).every(
+            ([role, own]) =>
+              role === 'FinalizationWorkflow' || (queue !== own && queue !== own + '.control'),
+          ),
+          'Finalization queue must be exclusive',
+        );
+        finalizers.push(
+          await createFinalizationWorker(
+            connection,
+            queue,
+            fileURLToPath(new URL('../../dist/workflows/finalization.js', import.meta.url)),
+            registration,
+            authority,
+            privatePath(config.finalizationDirectory, true),
+            route.namespace,
+          ),
+        );
+      }
+      await host.runUntil(async () => {
+        const [finalizer] = finalizers;
+        if (finalizer === undefined) await stopped;
+        else await finalizer.runUntil(() => stopped);
+      });
     } finally {
       for (const rpc of readers) rpc.close();
       await connection.close();

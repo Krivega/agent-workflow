@@ -10,12 +10,12 @@ import {
 } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { declareBackendFixture } from '../backendPolicyFixture.js';
-import { reserveTaskBackend, taskBackendHome } from '../../src/adapters/project/taskBackend.js';
+import { taskBackendHome } from '../../src/adapters/project/taskBackend.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readerActivities } from '../../src/activities/reader.js';
-import { artifactStore } from '../../src/adapters/artifacts/files.js';
+import { artifactStore, digest } from '../../src/adapters/artifacts/files.js';
 import { readerBoundary } from '../../src/adapters/codex/readerBoundary.js';
 import { ReaderWorkflow } from '../../src/workflows/reader.js';
 import type { ReaderInput } from '../../src/contracts/reader.js';
@@ -169,14 +169,19 @@ describe('Temporal Codex reader activities', () => {
       join(home, 'backend-policy.json'),
       JSON.stringify({ schemaVersion: 1, newTasks: 'temporal' }),
     );
-    reserveTaskBackend(f.root, {
-      schemaVersion: 1,
-      projectId: 'neutral',
-      taskId: 'one',
-      backend: 'temporal',
-      cardName: 'one.md',
-      origin: 'a'.repeat(64),
-    });
+    {
+      const assignment = {
+        schemaVersion: 1,
+        projectId: 'neutral',
+        taskId: 'one',
+        backend: 'temporal',
+        cardName: 'one.md',
+        origin: digest(readFileSync(join(f.root, f.input.preparation.card))),
+      };
+      const directory = join(taskBackendHome(f.root), 'backend-assignments', assignment.projectId);
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, assignment.taskId + '.json'), JSON.stringify(assignment));
+    }
     const activities = f.create();
     const prepared = await activities.prepareProject(f.input.preparation);
     const original = f.rpc.request.getMockImplementation()!;

@@ -2,23 +2,21 @@ import {
   Client,
   Connection,
   ServiceError,
-  WorkflowFailedError,
   WorkflowNotFoundError,
   isGrpcServiceError,
-  type WorkflowExecutionStatusName,
 } from '@temporalio/client';
 import { defaultPayloadConverter } from '@temporalio/common';
 import { isDeepStrictEqual as same } from 'node:util';
 import { basename } from 'node:path';
 import { artifactStore } from '../adapters/artifacts/files.js';
 import { taskBackendGuard } from '../adapters/project/taskBackend.js';
-import type { TaskExecutionCompletion } from '../contracts/taskExecution.js';
 import { object, parseProject, requireContract } from '../contracts/project.js';
 import { localTaskKey, parseLocalTask } from '../policy/localTask.js';
 import { checkRegistration } from '../policy/preparation.js';
-import { controlRef } from '../policy/readerControl.js';
 import { parseTaskStartAdmission, taskStartTarget } from '../policy/taskStartAdmission.js';
 import { parsePreparedTaskRegistration, verifyPreparedTaskAdmission } from './localTask.js';
+import { temporalClientTls } from './taskDispatch.js';
+import { finishedTask } from './localTaskResult.js';
 
 function localAssignment(
   guard: ReturnType<typeof taskBackendGuard>,
@@ -30,50 +28,6 @@ function localAssignment(
   } catch (error) {
     if (error instanceof Error && error.message === 'backend-assignment-required') return null;
     throw error;
-  }
-}
-
-async function finishedTask(
-  client: Client,
-  workflowId: string,
-  runId: string,
-  executionStatus: WorkflowExecutionStatusName,
-) {
-  try {
-    const outcome = (await client.workflow
-      .getHandle(workflowId, runId, { followRuns: false })
-      .result()) as TaskExecutionCompletion;
-    const summary = {
-      history: outcome.history.map(controlRef),
-      commands: outcome.commands.map(controlRef),
-      checkpoint: outcome.checkpoint === null ? null : controlRef(outcome.checkpoint),
-    };
-    if (outcome.status === 'done')
-      return {
-        status: 'done',
-        reason: null,
-        evidence: {
-          ...summary,
-          result: controlRef(outcome.result),
-          projection: controlRef(outcome.projection),
-        },
-      } as const;
-    requireContract(outcome.status === 'cancelled', 'task-chat-temporal-result-invalid');
-    return {
-      status: 'cancelled',
-      reason: outcome.error || outcome.stopFailure || 'task-cancelled',
-      evidence: {
-        ...summary,
-        stop: controlRef(outcome.stop),
-        held: outcome.held === null ? null : controlRef(outcome.held),
-      },
-    } as const;
-  } catch (error) {
-    if (!(error instanceof WorkflowFailedError)) throw error;
-    return {
-      status: executionStatus === 'CANCELLED' ? 'cancelled' : 'failed',
-      reason: error.cause?.message ?? error.message,
-    } as const;
   }
 }
 
@@ -99,7 +53,12 @@ export async function readPreparedLocalTask(
   requireContract(projectId === project.projectId, 'task-chat-temporal-read-registration');
   const guard = taskBackendGuard(workspace, true);
   const assignment = localAssignment(guard, projectId, taskId);
-  const connection = Connection.lazy({ address });
+  const connection = Connection.lazy({
+    address,
+    ...(registration.temporalReadTls === undefined
+      ? {}
+      : { tls: temporalClientTls(registration.temporalReadTls) }),
+  });
   try {
     if (assignment !== null) {
       requireContract(

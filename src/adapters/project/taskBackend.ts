@@ -1,21 +1,51 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmdirSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+  rmdirSync,
+} from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import process from 'node:process';
+import { isDeepStrictEqual as same } from 'node:util';
 import {
   exactFields,
   identifier,
   object,
+  parseProject,
   relativePath,
   requireContract,
   text,
 } from '../../contracts/project.js';
 import { privateDirectory, publishFile, readPrivateFile } from '../artifacts/files.js';
 import { digest, readProjectFile } from '../artifacts/files.js';
-import type { ArtifactRef } from '../../contracts/preparation.js';
+import { taskTemplateBlockStart, type ArtifactRef } from '../../contracts/preparation.js';
 import type { TaskStartAdmissionContext } from '../../contracts/taskStartAdmission.js';
 import { controlRef } from '../../policy/readerControl.js';
 import { checkTaskStartAdmission } from './taskStartAdmission.js';
+import {
+  authenticatedTaskDispatch,
+  parseTaskDispatchEndpoint,
+  reserveThroughTaskDispatch,
+} from './taskDispatchTransport.js';
+
+export function requireOrdinaryTaskCard(workspace: string, card: string, allowMissing = false) {
+  let body: Buffer;
+  try {
+    body = readProjectFile(workspace, card);
+  } catch (error) {
+    if (allowMissing && (error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  requireContract(
+    taskTemplateBlockStart(body.toString('utf8').split(/\r?\n/u)) < 0,
+    'task-template-prepared-input-required',
+  );
+  return body;
+}
 
 export type TaskBackend = 'legacy' | 'temporal';
 export interface TaskBackendAssignment {
@@ -42,10 +72,52 @@ export interface TaskBackendRoute {
 }
 export type AnyTaskBackendAssignment = TaskBackendAssignment | TaskBackendAssignmentV2;
 const consumers = ['legacy', 'sdk', 'worker'] as const;
+type BackendBinding = {
+  projectId: string;
+  workspaceId: string;
+  workspaceRoot: string;
+  taskId: string;
+  card: string;
+  registration: ArtifactRef & { path: string };
+};
+
+function parseBackendBinding(value: unknown): BackendBinding {
+  const row = object(value);
+  exactFields(row, ['projectId', 'workspaceId', 'workspaceRoot', 'taskId', 'card', 'registration']);
+  const workspaceRoot = text(row.workspaceRoot);
+  const registration = object(row.registration);
+  exactFields(registration, ['path', 'sha256', 'bytes']);
+  const path = text(registration.path);
+  requireContract(
+    isAbsolute(workspaceRoot) &&
+      resolve(workspaceRoot) === workspaceRoot &&
+      isAbsolute(path) &&
+      resolve(path) === path &&
+      path !== workspaceRoot &&
+      !path.startsWith(workspaceRoot + sep),
+    'backend-registration-binding',
+  );
+  return {
+    projectId: identifier(row.projectId),
+    workspaceId: identifier(row.workspaceId),
+    workspaceRoot,
+    taskId: identifier(row.taskId),
+    card: relativePath(row.card),
+    registration: {
+      path,
+      ...controlRef({ sha256: registration.sha256, bytes: registration.bytes }),
+    },
+  };
+}
 
 export function taskBackendHome(workspace: string): string {
   const root = realpathSync(workspace);
-  const common = execFileSync('git', ['rev-parse', '--git-common-dir'], {
+  const common = backendGit(root, ['rev-parse', '--git-common-dir']).trim();
+  return join(realpathSync(resolve(root, common)), 'agent-workflow');
+}
+
+function backendGit(root: string, args: string[]) {
+  return execFileSync('git', args, {
     cwd: root,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -54,8 +126,15 @@ export function taskBackendHome(workspace: string): string {
       NODE_ENV: process.env.NODE_ENV,
       LC_ALL: 'C',
     },
-  }).trim();
-  return join(realpathSync(resolve(root, common)), 'agent-workflow');
+  });
+}
+
+export function taskBackendWorktrees(workspace: string) {
+  return backendGit(workspace, ['worktree', 'list', '--porcelain', '-z'])
+    .split('\0')
+    .filter((line) => line.startsWith('worktree '))
+    .map((line) => realpathSync(line.slice('worktree '.length)))
+    .sort();
 }
 
 function backendLocation(workspace: string) {
@@ -75,7 +154,50 @@ export function taskBackendPolicy(workspace: string) {
   return readBackendPolicy(workspaceRequired, backendLocation(workspace));
 }
 
-function readBackendPolicy(workspaceRequired: boolean, home: string | null) {
+export function taskDispatchOriginPath(workspace: string, workflowId: string) {
+  const match =
+    /^aw\/task\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$/u.exec(
+      workflowId,
+    );
+  requireContract(match !== null, 'task-chat-temporal-workflow-id');
+  return join(taskBackendHome(workspace), 'backend-starts', match[1]!, match[2]!);
+}
+
+export function taskDispatchControlPath(workspace: string, projectId: string, workflowId: string) {
+  return join(
+    taskBackendHome(workspace),
+    'backend-starts',
+    identifier(projectId),
+    '.origin-' + digest(workflowId),
+  );
+}
+
+type TaskBackendPolicy = {
+  home: string;
+  newTasks: 'temporal' | 'blocked';
+  startAdmission?: 'task-start-admission/1';
+  bindings?: BackendBinding[];
+};
+
+export function privateBackendFileOwner(path: string, stat: { uid: number; mode: number }) {
+  if (stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0) return true;
+  if (stat.uid !== 0 || (stat.mode & 0o037) !== 0) return false;
+  // A root-owned file can be read by distinct service accounts through a read-only group.
+  for (let parent = dirname(path); ; parent = dirname(parent)) {
+    const directory = lstatSync(parent);
+    const worldWritable = (directory.mode & 0o002) !== 0;
+    const groupCanReplaceEntry = (directory.mode & 0o020) !== 0 && (directory.mode & 0o1000) === 0;
+    // A sticky state directory allows group writes without allowing replacement of root-owned pins.
+    if (!directory.isDirectory() || directory.uid !== 0 || worldWritable || groupCanReplaceEntry)
+      return false;
+    if (dirname(parent) === parent) return true;
+  }
+}
+
+function readBackendPolicy(
+  workspaceRequired: boolean,
+  home: string | null,
+): TaskBackendPolicy | null {
   if (home === null) {
     requireContract(!workspaceRequired, 'backend-policy-required');
     return null;
@@ -92,23 +214,82 @@ function readBackendPolicy(workspaceRequired: boolean, home: string | null) {
   }
   requireContract(workspaceRequired || commonRequired, 'backend-activation-required');
   requireContract(metadata.nlink === 1, 'backend-policy-linked');
-  const value = object(JSON.parse(readPrivateFile(path).toString()));
+  const policy = parseTaskBackendPolicy(home, readPrivateFile(path));
+  if (policy.bindings !== undefined) {
+    requireContract(
+      metadata.isFile() && privateBackendFileOwner(path, metadata),
+      'backend-policy-private',
+    );
+  }
+  return policy;
+}
+
+export function parseTaskBackendPolicy(home: string, bytes: Buffer): TaskBackendPolicy {
+  const value = object(JSON.parse(bytes.toString()));
+  const v3 = value.schemaVersion === 3;
+  const admitted = value.schemaVersion === 2 || (v3 && Object.hasOwn(value, 'startAdmission'));
   exactFields(value, [
     'schemaVersion',
     'newTasks',
-    ...(value.schemaVersion === 2 ? ['startAdmission'] : []),
+    ...(admitted ? ['startAdmission'] : []),
+    ...(v3 ? ['bindings'] : []),
   ]);
   requireContract(
-    (value.schemaVersion === 1 ||
-      (value.schemaVersion === 2 && value.startAdmission === 'task-start-admission/1')) &&
+    (value.schemaVersion === 1 || value.schemaVersion === 2 || v3) &&
+      (!admitted || value.startAdmission === 'task-start-admission/1') &&
       (value.newTasks === 'temporal' || value.newTasks === 'blocked'),
     'backend-policy-invalid',
   );
-  return {
+  const policy: TaskBackendPolicy = {
     home,
     newTasks: value.newTasks,
-    ...(value.schemaVersion === 2 ? { startAdmission: 'task-start-admission/1' as const } : {}),
+    ...(admitted ? { startAdmission: 'task-start-admission/1' as const } : {}),
   };
+  if (!v3) return policy;
+  requireContract(Array.isArray(value.bindings), 'backend-policy-private');
+  const bindings = value.bindings.map(parseBackendBinding);
+  requireContract(
+    new Set(bindings.map(({ projectId, taskId }) => projectId + '/' + taskId)).size ===
+      bindings.length,
+    'backend-binding-duplicate',
+  );
+  return { ...policy, bindings };
+}
+
+export function trustedTaskBackendRegistration(
+  policy: NonNullable<ReturnType<typeof taskBackendPolicy>>,
+  workspaceRoot: string,
+  target: Pick<BackendBinding, 'projectId' | 'workspaceId' | 'taskId' | 'card'>,
+  registrationPath?: string,
+): unknown {
+  const binding = policy.bindings?.find(
+    ({ projectId, taskId }) => projectId === target.projectId && taskId === target.taskId,
+  );
+  requireContract(
+    binding !== undefined &&
+      binding.workspaceRoot === workspaceRoot &&
+      binding.workspaceId === target.workspaceId &&
+      binding.card === target.card &&
+      (registrationPath === undefined || registrationPath === binding.registration.path),
+    'backend-registration-binding',
+  );
+  const { path, sha256, bytes } = binding.registration;
+  const previous = lstatSync(path);
+  requireContract(
+    previous.isFile() && previous.nlink === 1 && privateBackendFileOwner(path, previous),
+    'backend-registration-private',
+  );
+  const value = readPrivateFile(path);
+  const current = lstatSync(path);
+  requireContract(
+    previous.dev === current.dev &&
+      previous.ino === current.ino &&
+      previous.ctimeMs === current.ctimeMs &&
+      value.length === bytes &&
+      digest(value) === sha256,
+    'backend-registration-changed',
+  );
+  return JSON.parse(value.toString('utf8')) as unknown;
 }
 
 function declaration(path: string): boolean {
@@ -187,6 +368,77 @@ function projectDirectory(home: string, projectId: string) {
 function assignmentPath(home: string, projectId: string, taskId: string) {
   return join(projectDirectory(home, projectId), identifier(taskId) + '.json');
 }
+function bindingPath(
+  home: string,
+  { projectId, taskId }: Pick<BackendBinding, 'projectId' | 'taskId'>,
+) {
+  return join(home, 'backend-bindings', identifier(projectId), identifier(taskId) + '.json');
+}
+
+function assignmentBinding(
+  row: AnyTaskBackendAssignment,
+  target: { workspaceRoot: string; workspaceId: string; card: string },
+) {
+  const bytes = Buffer.from(JSON.stringify(row));
+  return Buffer.from(
+    JSON.stringify({
+      schemaVersion: 1,
+      workspaceRoot: target.workspaceRoot,
+      workspaceId: target.workspaceId,
+      projectId: row.projectId,
+      taskId: row.taskId,
+      card: target.card,
+      assignment: { sha256: digest(bytes), bytes: bytes.length },
+    }),
+  );
+}
+
+export function requireTaskBackendBinding(
+  policy: TaskBackendPolicy,
+  workspaceRoot: string,
+  target: Pick<BackendBinding, 'projectId' | 'workspaceId' | 'taskId' | 'card'>,
+  row: AnyTaskBackendAssignment,
+) {
+  const registration = trustedTaskBackendRegistration(policy, workspaceRoot, target);
+  checkAssignmentBinding(policy.home, row, { ...target, workspaceRoot });
+  return registration;
+}
+
+function checkAssignmentBinding(
+  home: string,
+  row: AnyTaskBackendAssignment,
+  target: { workspaceRoot: string; workspaceId: string; card: string },
+) {
+  const path = bindingPath(home, row);
+  requireContract(existsSync(path), 'backend-assignment-binding-required');
+  safeParent(dirname(path));
+  const current = readPrivateFile(path);
+  requireContract(
+    lstatSync(path).nlink === 1 && current.equals(assignmentBinding(row, target)),
+    'backend-assignment-binding-conflict',
+  );
+}
+
+function sealTaskBackendBinding(
+  home: string,
+  row: AnyTaskBackendAssignment,
+  target: { workspaceRoot: string; workspaceId: string; card: string },
+) {
+  const path = bindingPath(home, row);
+  const bytes = assignmentBinding(row, target);
+  safeParent(dirname(path));
+  const mode = prepareBackendInventory(home, dirname(path));
+  try {
+    publishFile(path, bytes, mode);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
+  requireContract(
+    lstatSync(path).nlink === 1 && readPrivateFile(path).equals(bytes),
+    'backend-assignment-binding-conflict',
+  );
+}
+
 function readAssignment(path: string) {
   requireContract(lstatSync(path).nlink === 1, 'backend-assignment-linked');
   const bytes = readPrivateFile(path);
@@ -203,10 +455,56 @@ function safeParent(path: string): void {
   requireContract(existing.isDirectory() && realpathSync(path) === path, 'backend-parent-unsafe');
 }
 
+function sharedBackendHome(home: string) {
+  const stat = lstatSync(home, { throwIfNoEntry: false });
+  return stat?.uid === 0 && (stat.mode & 0o1000) !== 0;
+}
+
+export function prepareBackendInventory(home: string, directory: string) {
+  if (!sharedBackendHome(home)) {
+    privateDirectory(directory);
+    return 0o600;
+  }
+  const parent = dirname(directory);
+  function assertProtected(path: string) {
+    const stat = lstatSync(path);
+    requireContract(
+      stat.uid === 0 &&
+        stat.isDirectory() &&
+        (stat.mode & 0o027) === 0 &&
+        realpathSync(path) === path,
+      'backend-inventory-protection',
+    );
+  }
+  if (parent !== home) assertProtected(parent);
+  else requireContract(realpathSync(home) === home, 'backend-inventory-protection');
+  if (!existsSync(directory)) {
+    mkdirSync(directory, { mode: 0o750 });
+    chmodSync(directory, 0o2750);
+  }
+  assertProtected(directory);
+  return 0o640;
+}
+
 // Explicit inventory/creation only; this records a route and grants no execution authority.
+export function historicalTaskBackendV1(home: string, projectId: string, taskId: string) {
+  const path = assignmentPath(home, projectId, taskId);
+  safeParent(dirname(path));
+  if (!existsSync(path)) return null;
+  const row = readAssignment(path);
+  requireContract(
+    row.projectId === projectId && row.taskId === taskId,
+    'backend-assignment-location',
+  );
+  return row.schemaVersion === 1 ? row : null;
+}
+
+export type TaskBackendCardContext = { card: string };
+
 export function reserveTaskBackend(
   workspace: string,
   value: TaskBackendAssignment,
+  context?: TaskBackendCardContext,
 ): TaskBackendAssignment;
 export function reserveTaskBackend(
   workspace: string,
@@ -216,13 +514,86 @@ export function reserveTaskBackend(
 export function reserveTaskBackend(
   workspace: string,
   value: AnyTaskBackendAssignment,
-  context?: TaskStartAdmissionContext,
+  context?: TaskStartAdmissionContext | TaskBackendCardContext,
+): AnyTaskBackendAssignment | Promise<TaskBackendAssignmentV2> {
+  const row = assignment(value);
+  const card = context && ('preparation' in context ? context.preparation.card : context.card);
+  if (row.schemaVersion === 1) {
+    const existing = historicalTaskBackendV1(taskBackendHome(workspace), row.projectId, row.taskId);
+    if (existing !== null) {
+      requireContract(same(existing, row), 'backend-assignment-conflict');
+      return existing;
+    }
+  }
+  const policy = taskBackendPolicy(workspace);
+  const binding = policy?.bindings?.find(
+    ({ projectId, taskId }) => projectId === row.projectId && taskId === row.taskId,
+  );
+  if (policy && binding && card !== undefined) {
+    const pinned = object(
+      object(
+        trustedTaskBackendRegistration(policy, realpathSync(workspace), {
+          ...binding,
+          card,
+        }),
+      ).registration,
+    );
+    if (pinned.taskDispatch !== undefined) {
+      const endpoint = parseTaskDispatchEndpoint(pinned.taskDispatch);
+      const request = { card, assignment: row };
+      if (row.schemaVersion === 1)
+        return reservationReceipt(reserveThroughTaskDispatch(endpoint, request), row);
+      requireContract(
+        context !== undefined && 'preparation' in context,
+        'task-start-context-required',
+      );
+      context.checkInputs?.();
+      return authenticatedTaskDispatch(endpoint)('reserve', {
+        ...request,
+        preparation: context.preparation,
+      }).then((receipt) => reservationReceipt(receipt, row));
+    }
+    requireContract(
+      row.schemaVersion === 2 && existsSync(assignmentPath(policy.home, row.projectId, row.taskId)),
+      'task-dispatch-not-configured',
+    );
+  }
+  return reserveTaskBackendOnHost(workspace, row, context);
+}
+
+function reservationReceipt<T extends AnyTaskBackendAssignment>(value: unknown, expected: T): T {
+  const receipt = assignment(value);
+  requireContract(same(receipt, expected), 'task-dispatch-reservation-unknown');
+  return expected;
+}
+
+export function reserveTaskBackendOnHost(
+  workspace: string,
+  value: TaskBackendAssignment,
+  context?: TaskBackendCardContext,
+): TaskBackendAssignment;
+export function reserveTaskBackendOnHost(
+  workspace: string,
+  value: TaskBackendAssignmentV2,
+  context: TaskStartAdmissionContext,
+): Promise<TaskBackendAssignmentV2>;
+export function reserveTaskBackendOnHost(
+  workspace: string,
+  value: unknown,
+  context?: TaskStartAdmissionContext | TaskBackendCardContext,
+): AnyTaskBackendAssignment | Promise<TaskBackendAssignmentV2>;
+export function reserveTaskBackendOnHost(
+  workspace: string,
+  value: unknown,
+  context?: TaskStartAdmissionContext | TaskBackendCardContext,
 ): AnyTaskBackendAssignment | Promise<TaskBackendAssignmentV2> {
   const row = assignment(value);
   const home = taskBackendHome(workspace);
   if (row.schemaVersion === 2) {
     requireContract(
-      context !== undefined && realpathSync(workspace) === context.registration.workspaceRoot,
+      context !== undefined &&
+        'preparation' in context &&
+        realpathSync(workspace) === context.registration.workspaceRoot,
       'task-start-context-required',
     );
     const guard = taskBackendGuard(workspace);
@@ -231,45 +602,126 @@ export function reserveTaskBackend(
       requireContract(policy?.startAdmission !== undefined, 'task-start-policy-required');
       return policy;
     }
+    const startContext = context;
+    const selectedRoute = row.route;
+    const initialPolicy = startPolicy();
+    const existing = existsSync(assignmentPath(home, row.projectId, row.taskId));
+    requireContract(initialPolicy.newTasks === 'temporal' || existing, 'backend-new-tasks-blocked');
     requireContract(
-      startPolicy().newTasks === 'temporal' ||
-        existsSync(assignmentPath(home, row.projectId, row.taskId)),
-      'backend-new-tasks-blocked',
+      existing || initialPolicy.bindings !== undefined,
+      'backend-registration-binding',
     );
+    function checkCard() {
+      requireContract(
+        row.cardName === basename(startContext.preparation.card) &&
+          digest(requireOrdinaryTaskCard(workspace, startContext.preparation.card)!) === row.origin,
+        'task-start-card-changed',
+      );
+      if (initialPolicy.bindings === undefined) return;
+      const input = startContext.preparation;
+      const policy = startPolicy();
+      requireContract(policy.newTasks === 'temporal' || existing, 'backend-new-tasks-blocked');
+      requireContract(same(policy, initialPolicy), 'backend-policy-changed');
+      const trusted = object(
+        trustedTaskBackendRegistration(policy, workspace, {
+          ...input.project,
+          taskId: input.taskId,
+          card: input.card,
+        }),
+      );
+      const bound = object(trusted.registration);
+      requireContract(
+        same(parseProject(bound.project), parseProject(startContext.registration.project)) &&
+          bound.hostId === startContext.registration.hostId &&
+          bound.owner === startContext.registration.owner &&
+          bound.generation === startContext.registration.generation &&
+          bound.workspaceRoot === startContext.registration.workspaceRoot &&
+          bound.artifactRoot === startContext.registration.artifactRoot,
+        'backend-registration-binding',
+      );
+      requireContract(
+        same(
+          selectedRoute,
+          parseTaskBackendRoute({
+            address: trusted.address,
+            namespace: trusted.namespace,
+            taskQueue: trusted.taskQueue,
+          }),
+        ),
+        'task-start-route-conflict',
+      );
+    }
     return checkTaskStartAdmission(
       context.registration,
       context.authority,
       row.startAdmission,
       context.preparation,
       row,
+      { card: 'current', requireConsent: !existing },
     ).then((verified) => {
       startPolicy();
       requireContract(verified.admission.previous === null, 'task-start-initial-required');
-      requireContract(
-        digest(readProjectFile(context.registration.workspaceRoot, context.preparation.card)) ===
-          row.origin,
-        'task-start-card-changed',
+      checkCard();
+      const binding = initialPolicy.bindings?.find(
+        ({ projectId, taskId }) => projectId === row.projectId && taskId === row.taskId,
       );
-      return reserveAssignment(home, row, () => {
-        requireContract(startPolicy().newTasks === 'temporal', 'backend-new-tasks-blocked');
-        context.checkInputs?.();
-      }) as TaskBackendAssignmentV2;
+      return reserveAssignment(
+        home,
+        row,
+        () => {
+          const policy = startPolicy();
+          requireContract(policy.newTasks === 'temporal', 'backend-new-tasks-blocked');
+          requireContract(policy.bindings !== undefined, 'backend-registration-binding');
+          checkCard();
+          context.checkInputs?.();
+        },
+        binding === undefined ? undefined : () => sealTaskBackendBinding(home, row, binding),
+      ) as TaskBackendAssignmentV2;
     });
   }
-  if (
-    !existsSync(assignmentPath(home, row.projectId, row.taskId)) &&
-    existsSync(join(home, 'backend-policy.json'))
-  )
-    requireContract(
-      taskBackendPolicy(workspace)?.startAdmission === undefined,
-      'task-start-admission-required',
-    );
-  return reserveAssignment(home, row);
+  let currentBinding: BackendBinding;
+  return reserveAssignment(
+    home,
+    row,
+    () => {
+      const policy = taskBackendPolicy(workspace);
+      requireContract(policy !== null, 'backend-policy-required');
+      requireContract(policy.startAdmission === undefined, 'task-start-admission-required');
+      requireContract(policy.newTasks === 'temporal', 'backend-new-tasks-blocked');
+      requireContract(context !== undefined && 'card' in context, 'backend-card-context-required');
+      const card = relativePath(context.card);
+      const binding = policy.bindings?.find(
+        (entry) => entry.projectId === row.projectId && entry.taskId === row.taskId,
+      );
+      requireContract(binding !== undefined, 'backend-registration-binding');
+      const workspaceRoot = realpathSync(workspace);
+      const pinned = object(
+        trustedTaskBackendRegistration(policy, workspaceRoot, { ...binding, card }),
+      );
+      const registration = object(pinned.registration);
+      const project = parseProject(registration.project);
+      requireContract(
+        registration.workspaceRoot === workspaceRoot &&
+          project.projectId === row.projectId &&
+          project.workspaceId === binding.workspaceId,
+        'backend-registration-binding',
+      );
+      requireContract(card.startsWith(project.cardRoot + '/'), 'card-outside-root');
+      currentBinding = binding;
+      const contents = requireOrdinaryTaskCard(workspace, card);
+      requireContract(
+        basename(card) === row.cardName && digest(contents!) === row.origin,
+        'backend-card-conflict',
+      );
+    },
+    () => sealTaskBackendBinding(home, row, currentBinding),
+  );
 }
 function reserveAssignment(
   home: string,
   row: AnyTaskBackendAssignment,
   assertNewTaskAllowed?: () => void,
+  bindAssignment?: () => void,
 ): AnyTaskBackendAssignment {
   const directory = projectDirectory(home, row.projectId);
   safeParent(directory);
@@ -286,7 +738,7 @@ function reserveAssignment(
     return readAssignment(path);
   }
   assertNewTaskAllowed?.();
-  privateDirectory(directory);
+  const mode = prepareBackendInventory(home, directory);
   const identity = lstatSync(directory, { bigint: true });
   const lock = join(directory, 'assignment-lock');
   mkdirSync(lock, { mode: 0o700 });
@@ -304,8 +756,9 @@ function reserveAssignment(
       );
     }
     assertNewTaskAllowed?.();
+    bindAssignment?.();
     try {
-      publishFile(path, bytes);
+      publishFile(path, bytes, mode);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }

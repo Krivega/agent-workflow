@@ -1,10 +1,11 @@
+import { digest } from '../src/adapters/artifacts/files.js';
 import * as fs from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { declareBackendFixture } from './backendPolicyFixture.js';
-import { existsSync } from 'node:fs';
-import { reserveTaskBackend } from '../src/adapters/project/taskBackend.js';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { taskBackendHome } from '../src/adapters/project/taskBackend.js';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { dirname, resolve, join } from 'node:path';
 import { FileProjectCards } from '../adapters/project/fileProjectCards.js';
 import { indexChatCard } from '../adapters/project/chatCardIndex.js';
 import { connectChatTask } from '../adapters/project/chatTaskConnection.js';
@@ -49,14 +50,19 @@ it('rejects an unregistered connection and new card before journal creation on a
     }),
   ).rejects.toThrow('backend-consumer-not-qualified');
   expect(existsSync(request.journal)).toBe(false);
-  reserveTaskBackend(f.root, {
-    schemaVersion: 1,
-    projectId: 'project',
-    taskId: 'task',
-    backend: 'legacy',
-    cardName: 'task.md',
-    origin: 'a'.repeat(64),
-  });
+  {
+    const assignment = {
+      schemaVersion: 1,
+      projectId: 'project',
+      taskId: 'task',
+      backend: 'legacy',
+      cardName: 'task.md',
+      origin: digest(await readFile(resolve(f.root, f.card.locator))),
+    };
+    const directory = join(taskBackendHome(f.root), 'backend-assignments', assignment.projectId);
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, assignment.taskId + '.json'), JSON.stringify(assignment));
+  }
   expect((await connectChatTask(f.root, request)).receipt.phase).toBe('enabled');
 });
 it('connects the selected existing card once, preserves unknown/manual fields, backup and stable identity', async () => {

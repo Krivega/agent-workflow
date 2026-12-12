@@ -4,15 +4,15 @@ import { exactFields, object, requireContract, text } from '../contracts/project
 import { controlRef, parseArchiveCommand } from './readerControl.js';
 import { parsePreparation } from './preparation.js';
 
-export function finalizationKey(
-  input: Pick<FinalizationInput, 'preparation' | 'result' | 'command'>,
-): string {
+type FinalizationIdentity = Pick<FinalizationInput, 'preparation' | 'result'> & {
+  command: Pick<FinalizationInput['command'], 'commandId'>;
+};
+
+export function finalizationKey(input: FinalizationIdentity): string {
   const p = input.preparation;
   return `aw/finalization/${p.project.projectId}/${p.taskId}/${input.result.sha256}/${input.command.commandId}`;
 }
-export function finalizationTarget(
-  input: Pick<FinalizationInput, 'preparation' | 'result' | 'command'>,
-): ReaderTarget {
+export function finalizationTarget(input: FinalizationIdentity): ReaderTarget {
   const p = input.preparation;
   return {
     workflowId: finalizationKey(input),

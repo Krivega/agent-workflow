@@ -1,6 +1,7 @@
 import type { PreparationInput } from '../contracts/preparation.js';
 import type {
   TaskStartAdmission,
+  TaskStartConsent,
   TaskStartPrincipalBinding,
 } from '../contracts/taskStartAdmission.js';
 import type { TaskHumanTarget } from '../contracts/taskHuman.js';
@@ -13,7 +14,12 @@ import {
 } from '../contracts/project.js';
 import { parsePreparation } from './preparation.js';
 import { controlRef } from './readerControl.js';
-import { parseTaskHumanCriterion, parseTaskHumanTarget } from './taskHuman.js';
+import { parseTaskHumanCriterion, parseTaskHumanTarget, taskHumanCanonical } from './taskHuman.js';
+
+export function taskStartConsentText(consent: TaskStartConsent): string {
+  const { workspace, target, card, previous } = consent;
+  return 'Подтверждаю запуск задачи\n' + taskHumanCanonical({ workspace, target, card, previous });
+}
 
 function nonempty(value: unknown): string {
   requireContract(typeof value === 'string' && value.length > 0, 'task-start-text');

@@ -1,9 +1,14 @@
-import { lstatSync, realpathSync } from 'node:fs';
-import { resolve, sep } from 'node:path';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { join, resolve, sep } from 'node:path';
 import { isDeepStrictEqual as sameValue } from 'node:util';
 import { requireWorkflow } from '../src/contracts/localValues.js';
 import { readPrivateFile } from '../src/adapters/artifacts/files.js';
-import { taskBackendPolicy } from '../src/adapters/project/taskBackend.js';
+import { controlRef } from '../src/policy/readerControl.js';
+import {
+  privateBackendFileOwner,
+  taskBackendHome,
+  taskBackendPolicy,
+} from '../src/adapters/project/taskBackend.js';
 import {
   chatDiagnostic,
   taskChatHelpRequested,
@@ -15,14 +20,15 @@ import {
 const inputFlag = '--temporal-input';
 const registrationFlag = '--temporal-registration';
 const previewFlag = '--preview-digest';
+const approvalFlag = '--template-approval';
 const workflowFlag = '--workflow-id';
 
 export function isTemporalTaskChat(args: readonly string[]) {
   return (
     taskChatHelpRequested(args) ||
-    ['preview', 'status', 'result'].includes(args[0]!) ||
+    ['prepare-template', 'preview', 'status', 'result'].includes(args[0]!) ||
     (args[0] === 'start' &&
-      args.some((arg) => [inputFlag, registrationFlag, previewFlag].includes(arg)))
+      args.some((arg) => [inputFlag, registrationFlag, previewFlag, approvalFlag].includes(arg)))
   );
 }
 
@@ -30,14 +36,14 @@ function options(
   args: readonly string[],
   flags: readonly string[],
   reason: string,
-  optional?: string,
+  optional: readonly string[],
 ) {
   const values = new Map<string, string>();
   for (let i = 1; i < args.length; i += 2) {
     const key = args[i]!,
       value = args[i + 1];
     requireWorkflow(
-      (flags.includes(key) || key === optional) &&
+      (flags.includes(key) || optional.includes(key)) &&
         !values.has(key) &&
         value &&
         !value.startsWith('--'),
@@ -52,14 +58,15 @@ function options(
   return values;
 }
 
-export function privateConfigBytes(registration: string) {
+export function privateConfigBytes(registration: string, shared = false) {
   const stat = lstatSync(registration);
   requireWorkflow(
     realpathSync(registration) === registration &&
       stat.isFile() &&
       stat.nlink === 1 &&
-      stat.uid === process.getuid?.() &&
-      (stat.mode & 0o077) === 0,
+      (shared
+        ? privateBackendFileOwner(registration, stat)
+        : stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0),
     'task-chat-temporal-registration-private',
   );
   const bytes = readPrivateFile(registration);
@@ -79,7 +86,7 @@ function registrationBytes(root: string, registration: string) {
     registration !== root && !registration.startsWith(root + sep),
     'task-chat-temporal-registration-private',
   );
-  return privateConfigBytes(registration);
+  return privateConfigBytes(registration, true);
 }
 
 function temporalReason(cause: unknown) {
@@ -124,14 +131,14 @@ export async function runTemporalTaskChat(
   let registration: string | undefined;
   try {
     requireWorkflow(
-      reading || action === 'start' || action === 'preview',
+      reading || action === 'start' || action === 'preview' || action === 'prepare-template',
       'task-chat-action-required',
     );
     const values = options(
       args,
       reading ? [workflowFlag, registrationFlag] : [inputFlag, registrationFlag],
       reading ? 'task-chat-temporal-read-input-required' : 'task-chat-temporal-input-required',
-      action === 'start' ? previewFlag : undefined,
+      action === 'start' ? [previewFlag, approvalFlag] : [],
     );
     const previewDigest = values.get(previewFlag);
     requireWorkflow(
@@ -139,8 +146,10 @@ export async function runTemporalTaskChat(
       'task-chat-temporal-preview-digest',
     );
     root = realpathSync(root);
-    if (!reading) {
-      const policy = taskBackendPolicy(root);
+    const policy = reading ? null : taskBackendPolicy(root);
+    const hasArchive =
+      (reading || action === 'start') && existsSync(join(taskBackendHome(root), 'backend-starts'));
+    if (!reading && !hasArchive) {
       requireWorkflow(policy?.startAdmission !== undefined, 'task-start-policy-required');
       requireWorkflow(policy.newTasks === 'temporal', 'backend-new-tasks-blocked');
     }
@@ -151,7 +160,13 @@ export async function runTemporalTaskChat(
     if (reading) {
       const workflowId = values.get(workflowFlag)!;
       const { readPreparedLocalTask } = await import('@krivega/agent-workflow/task-execution');
-      const observation = await readPreparedLocalTask(root, settings, workflowId, action);
+      const archived = hasArchive
+        ? await (
+            await import('@krivega/agent-workflow/local-task')
+          ).readDispatchedLocalTask(root, settings, workflowId, action)
+        : undefined;
+      const observation =
+        archived ?? (await readPreparedLocalTask(root, settings, workflowId, action));
       write(
         JSON.stringify({
           ...observation,
@@ -161,30 +176,56 @@ export async function runTemporalTaskChat(
                   observation.phase,
                   readCommand('status', workflowId, registrationPath),
                 )
-              : action === 'status'
-                ? readCommand('result', workflowId, registrationPath)
-                : null,
+              : observation.status === 'unknown'
+                ? readCommand('status', workflowId, registrationPath)
+                : action === 'status'
+                  ? readCommand('result', workflowId, registrationPath)
+                  : null,
         }),
       );
-      return 0;
+      return observation.status === 'unknown' ? 1 : 0;
     }
     const inputPath = resolve(root, values.get(inputFlag)!);
     const inputBytes = readPrivateFile(inputPath);
     const input = JSON.parse(inputBytes.toString('utf8')) as unknown;
     const { previewPreparedLocalTask, startPreparedLocalTask } =
       await import('@krivega/agent-workflow/local-task');
-    if (action === 'preview') {
-      write(JSON.stringify(await previewPreparedLocalTask(root, input, settings)));
+    const registrationOptions =
+      policy?.bindings === undefined && action !== 'start' ? undefined : { registrationPath };
+    if (action === 'prepare-template') {
+      const { prepareTemplatedLocalTask } = await import('@krivega/agent-workflow/local-task');
+      write(
+        JSON.stringify(await prepareTemplatedLocalTask(root, input, settings, registrationOptions)),
+      );
       return 0;
     }
+    if (action === 'preview') {
+      write(
+        JSON.stringify(
+          await (registrationOptions === undefined
+            ? previewPreparedLocalTask(root, input, settings)
+            : previewPreparedLocalTask(root, input, settings, registrationOptions)),
+        ),
+      );
+      return 0;
+    }
+    const approvalPath = values.get(approvalFlag);
+    const templateApproval =
+      approvalPath === undefined
+        ? undefined
+        : controlRef(
+            JSON.parse(privateConfigBytes(resolve(root, approvalPath)).toString('utf8')) as unknown,
+          );
     const result = await startPreparedLocalTask(root, input, settings, {
+      ...registrationOptions,
+      ...(templateApproval === undefined ? {} : { templateApproval }),
       onSubmit(workflowId) {
         submitted = workflowId;
       },
-      ...(previewDigest === undefined
+      ...(previewDigest === undefined && templateApproval === undefined
         ? {}
         : {
-            previewDigest,
+            ...(previewDigest === undefined ? {} : { previewDigest }),
             checkFiles() {
               requireWorkflow(
                 settingsBytes.equals(registrationBytes(root, registrationPath)) &&
@@ -200,7 +241,7 @@ export async function runTemporalTaskChat(
         next_action: readCommand('status', result.workflowId, registrationPath),
       }),
     );
-    return 0;
+    return result.status === 'unknown' ? 1 : 0;
   } catch (cause) {
     const reason = temporalReason(cause);
     const status =

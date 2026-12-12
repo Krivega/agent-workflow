@@ -1,8 +1,8 @@
-import { requireClientTaskBackend } from './taskBackend.js';
+import { withTaskBackendHandle } from './taskBackend.js';
 import type { Client } from '@temporalio/client';
 import type { PayloadReaderCommand, ReaderCommandAck } from '../contracts/readerControl.js';
 import { parsePayloadReaderCommand, readerCommandText } from '../policy/readerControl.js';
-import { identifier, requireContract } from '../contracts/project.js';
+import { requireContract } from '../contracts/project.js';
 import { digest } from '../adapters/artifacts/files.js';
 import { isDeepStrictEqual } from 'node:util';
 import type {
@@ -72,16 +72,14 @@ export async function controlTaskExecution(
       digest(readerCommandText(command)) === command.hash,
     'task-command-hash-invalid',
   );
-  requireClientTaskBackend(client, command.target);
-  const handle =
-    runId === undefined
-      ? client.workflow.getHandle(workflowId)
-      : client.workflow.getHandle(workflowId, identifier(runId));
-  const ack = await handle.executeUpdate<ReaderCommandAck, [PayloadReaderCommand]>(
-    'taskExecutionControl',
-    {
-      args: [command],
-    },
+  const ack = await withTaskBackendHandle(
+    client,
+    command.target,
+    (handle) =>
+      handle.executeUpdate<ReaderCommandAck, [PayloadReaderCommand]>('taskExecutionControl', {
+        args: [command],
+      }),
+    runId,
   );
   requireContract(
     ack.commandId === command.commandId &&
@@ -105,14 +103,13 @@ export async function controlTaskHuman(
       digest(taskHumanCommandText(command)) === command.hash,
     'task-human-command-hash-invalid',
   );
-  requireClientTaskBackend(client, command.target);
-  const handle =
-    runId === undefined
-      ? client.workflow.getHandle(workflowId)
-      : client.workflow.getHandle(workflowId, identifier(runId));
-  const receipt = await handle.executeUpdate<TaskHumanReceipt, [TaskHumanCommand]>('taskHuman', {
-    args: [command],
-  });
+  const receipt = await withTaskBackendHandle(
+    client,
+    command.target,
+    (handle) =>
+      handle.executeUpdate<TaskHumanReceipt, [TaskHumanCommand]>('taskHuman', { args: [command] }),
+    runId,
+  );
   requireContract(
     receipt.commandId === command.commandId &&
       receipt.hash === command.hash &&
@@ -132,12 +129,12 @@ export async function queryTaskHuman(
 ): Promise<TaskHumanCommandContext | null> {
   const target = parseTaskHumanTarget(rawTarget);
   requireContract(target.workflowId === workflowId, 'task-human-query-target');
-  requireClientTaskBackend(client, target);
-  const handle =
-    runId === undefined
-      ? client.workflow.getHandle(workflowId)
-      : client.workflow.getHandle(workflowId, identifier(runId));
-  const context = await handle.query<TaskHumanCommandContext | null>('taskHumanState');
+  const context = await withTaskBackendHandle(
+    client,
+    target,
+    (handle) => handle.query<TaskHumanCommandContext | null>('taskHumanState'),
+    runId,
+  );
   if (context === null) return null;
   requireContract(
     context.input.schemaVersion === 12 &&

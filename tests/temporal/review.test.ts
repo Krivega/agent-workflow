@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { readFileSync, writeFileSync, rmSync, mkdirSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { declareBackendFixture } from '../backendPolicyFixture.js';
-import { reserveTaskBackend, taskBackendHome } from '../../src/adapters/project/taskBackend.js';
+import { taskBackendHome } from '../../src/adapters/project/taskBackend.js';
 import { describe, it, expect, vi } from 'vitest';
 import type { Client } from '@temporalio/client';
 import type { ArtifactRef } from '../../src/contracts/preparation.js';
@@ -36,7 +36,7 @@ import { bindTaskBackendClient } from '../../src/client/taskBackend.js';
 import { createH02TemporalFixture } from '../comparisonH02TemporalFixture.js';
 import { runH02TemporalCase } from '../comparisonH02Temporal.js';
 import * as h02TemporalModule from '../comparisonH02Temporal.js';
-import { artifactStore } from '../../src/adapters/artifacts/files.js';
+import { artifactStore, digest } from '../../src/adapters/artifacts/files.js';
 import { object } from '../../src/contracts/project.js';
 import * as reviewClientModule from '../../src/client/review.js';
 import * as readerHostModule from '../../src/worker/readerHost.js';
@@ -837,14 +837,23 @@ describe('scoped role review and reuse', () => {
         join(home, 'backend-policy.json'),
         JSON.stringify({ schemaVersion: 1, newTasks: 'temporal' }),
       );
-      reserveTaskBackend(f.workspace, {
-        schemaVersion: 1,
-        projectId: 'neutral',
-        taskId: 'one',
-        backend: mode === 'legacy' ? 'legacy' : 'temporal',
-        cardName: 'one.md',
-        origin: 'a'.repeat(64),
-      });
+      {
+        const assignment = {
+          schemaVersion: 1,
+          projectId: 'neutral',
+          taskId: 'one',
+          backend: mode === 'legacy' ? 'legacy' : 'temporal',
+          cardName: 'one.md',
+          origin: digest(readFileSync(join(f.workspace, f.input().preparation.card))),
+        };
+        const directory = join(
+          taskBackendHome(f.workspace),
+          'backend-assignments',
+          assignment.projectId,
+        );
+        mkdirSync(directory, { recursive: true });
+        writeFileSync(join(directory, assignment.taskId + '.json'), JSON.stringify(assignment));
+      }
       const activity = reviewActivities(f.registration, f.rpc, f.profile);
       const before = readdirSync(f.registration.artifactRoot).sort();
       if (mode === 'lost-during-proof') {

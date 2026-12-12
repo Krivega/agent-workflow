@@ -1,9 +1,29 @@
-import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, fork, spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { createServer } from 'node:net';
+import {
+  connect as connectHttp2,
+  createSecureServer,
+  type ServerHttp2Session,
+  type ServerHttp2Stream,
+  type IncomingHttpHeaders,
+} from 'node:http2';
+import { TLSSocket } from 'node:tls';
+import { randomUUID, X509Certificate } from 'node:crypto';
+import { once } from 'node:events';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileProjectManifestReader } from '../adapters/project/fileProjectManifestReader.js';
+import { runTemporalTaskChat } from '../cli/temporalStart.js';
 import { declareBackendFixture } from './backendPolicyFixture.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +32,12 @@ import { cancellationSignal, heartbeat } from '@temporalio/activity';
 import { TestWorkflowEnvironment } from '@temporalio/testing';
 import { Worker, bundleWorkflowCode } from '@temporalio/worker';
 import { vi } from 'vitest';
-import type { WorkflowHandle } from '@temporalio/client';
+import {
+  Client,
+  Connection,
+  WorkflowUpdateFailedError,
+  type WorkflowHandle,
+} from '@temporalio/client';
 import type { HumanManagedTaskInput } from '../src/contracts/localTask.js';
 import type { ArtifactRef } from '../src/contracts/preparation.js';
 import type {
@@ -22,8 +47,48 @@ import type {
 } from '../src/contracts/taskHuman.js';
 import type { TaskExecutionCompletion } from '../src/contracts/taskExecution.js';
 import { digest } from '../src/adapters/artifacts/files.js';
+import * as artifacts from '../src/adapters/artifacts/files.js';
 import { taskHumanCommandText } from '../src/policy/taskHuman.js';
+import { makeTaskExecutionCommand } from '../src/client/taskExecution.js';
+import { authenticatedTaskDispatch } from '../src/adapters/project/taskDispatchTransport.js';
 import { preparedTaskCliFixture } from './temporal/preparedTaskCliFixture.js';
+import {
+  readDispatchedLocalTask,
+  startPreparedLocalTask,
+  startLocalTask,
+} from '../src/client/localTask.js';
+import {
+  bindTaskBackendClient,
+  reserveNewTaskBackend,
+  withTaskBackendHandle,
+} from '../src/client/taskBackend.js';
+import { startPreparation } from '../src/client/preparation.js';
+import { startReview } from '../src/client/review.js';
+import { startAudit } from '../src/client/audit.js';
+import { controlReader, makeReaderCommand, startControlledReader } from '../src/client/reader.js';
+import { readerTarget } from '../src/policy/readerControl.js';
+import { startLocalAdmission } from '../src/client/localAdmission.js';
+import { makeArchiveCommand, startFinalization } from '../src/client/finalization.js';
+import { finalizationTarget } from '../src/policy/finalization.js';
+import { connectTaskDispatch, temporalClientTls } from '../src/client/taskDispatch.js';
+import {
+  createTaskDispatchService,
+  changeTaskDispatchPolicy,
+  parseDispatchRights,
+  quiesceTaskDispatch,
+  reopenTaskDispatch,
+} from '../src/worker/taskDispatch.js';
+import { localTaskFixture } from './temporal/localTaskFixture.js';
+import { localTaskKey } from '../src/policy/localTask.js';
+import { workflowKey } from '../src/contracts/project.js';
+import { taskBackendHome } from '../src/adapters/project/taskBackend.js';
+import * as backendInventory from '../src/adapters/project/taskBackend.js';
+import { taskAdmissionIdentity, taskAdmissionsRelativePath } from '../src/policy/taskRecovery.js';
+import {
+  claimWrittenTask,
+  recordWrittenActivity,
+  writtenActivityReceipt,
+} from '../src/worker/writtenTaskRecovery.js';
 
 const directories: string[] = [];
 const manifest = { engines: { node: '>=26.0.0' }, scripts: { validate: 'must never execute' } };
@@ -236,7 +301,7 @@ async function cli(
     ({ stdout }) => ({ stdout, status: 0 }),
     ({ stdout, code }: { stdout: string; code: unknown }) => ({ stdout, status: code }),
   );
-  expect(status).toBe(code);
+  expect(status, stdout).toBe(code);
   return JSON.parse(stdout) as Record<string, unknown>;
 }
 
@@ -257,7 +322,7 @@ it('previews from the package bin and refuses a changed registration before rese
     ['start', ...flags, '--preview-digest', String(preview.previewDigest)],
     1,
   );
-  expect(start).toMatchObject({ status: 'refused', reason: 'task-chat-temporal-preview-changed' });
+  expect(start).toMatchObject({ status: 'refused', reason: 'backend-registration-changed' });
   expect(existsSync(join(f.home, 'backend-assignments'))).toBe(false);
   expect(readdirSync(f.config.registration.artifactRoot).sort()).toEqual(before);
 });
@@ -271,12 +336,182 @@ async function phase(handle: WorkflowHandle, expected: string, formerRun?: strin
   throw Error('Expected Workflow phase ' + expected);
 }
 
+function dispatchCertificates(directory: string) {
+  const config = join(directory, 'dispatch-openssl.conf');
+  writeFileSync(
+    config,
+    '[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\nCN=localhost\n[ext]\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n',
+  );
+  const ca = join(directory, 'dispatch-ca.pem');
+  const caKey = join(directory, 'dispatch-ca.key');
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-days',
+      '1',
+      '-subj',
+      '/CN=Isolated dispatch CA',
+      '-keyout',
+      caKey,
+      '-out',
+      ca,
+    ],
+    { stdio: 'pipe' },
+  );
+  function certificate(name: string) {
+    const cert = join(directory, name + '.pem');
+    const key = join(directory, name + '.key');
+    const csr = join(directory, name + '.csr');
+    execFileSync(
+      'openssl',
+      [
+        'req',
+        '-new',
+        '-newkey',
+        'rsa:2048',
+        '-nodes',
+        '-subj',
+        '/CN=' + name,
+        '-keyout',
+        key,
+        '-out',
+        csr,
+      ],
+      { stdio: 'pipe' },
+    );
+    execFileSync(
+      'openssl',
+      [
+        'x509',
+        '-req',
+        '-in',
+        csr,
+        '-CA',
+        ca,
+        '-CAkey',
+        caKey,
+        '-CAcreateserial',
+        '-days',
+        '1',
+        '-extfile',
+        config,
+        '-extensions',
+        'ext',
+        '-out',
+        cert,
+      ],
+      { stdio: 'pipe' },
+    );
+    const bytes = readFileSync(cert);
+    return {
+      cert,
+      key,
+      bytes,
+      fingerprint: new X509Certificate(bytes).fingerprint256.replaceAll(':', '').toLowerCase(),
+    };
+  }
+  const server = certificate('dispatch-server');
+  const writer = certificate('dispatch-writer');
+  const reader = certificate('dispatch-reader');
+  const caller = certificate('dispatch-caller');
+  return { server, writer, reader, caller, ca };
+}
+
+async function temporalDispatchBoundary(
+  address: string,
+  credentials: ReturnType<typeof dispatchCertificates>,
+) {
+  const upstream = connectHttp2('http://' + address);
+  const sessions = new Set<ServerHttp2Session>();
+  const calls: { fingerprint: string; method: string; allowed: boolean }[] = [];
+  const server = createSecureServer({
+    ca: readFileSync(credentials.ca),
+    cert: credentials.server.bytes,
+    key: readFileSync(credentials.server.key),
+    requestCert: true,
+    rejectUnauthorized: true,
+  });
+  const readerMethods = new Set([
+    'GetSystemInfo',
+    'DescribeWorkflowExecution',
+    'GetWorkflowExecutionHistory',
+    'QueryWorkflow',
+    'PollWorkflowExecutionUpdate',
+  ]);
+  server.on('session', (session) => {
+    sessions.add(session);
+    session.once('close', () => sessions.delete(session));
+  });
+  server.on('stream', (incoming, headers) => {
+    const stream = incoming as ServerHttp2Stream;
+    const socket = stream.session?.socket;
+    const fingerprint =
+      socket instanceof TLSSocket
+        ? socket.getPeerCertificate().fingerprint256.replaceAll(':', '').toLowerCase()
+        : '';
+    const method = String(headers[':path']).split('/').at(-1)!;
+    const allowed =
+      fingerprint === credentials.writer.fingerprint ||
+      (fingerprint === credentials.caller.fingerprint && method === 'GetSystemInfo') ||
+      (fingerprint === credentials.reader.fingerprint && readerMethods.has(method));
+    calls.push({ fingerprint, method, allowed });
+    if (!allowed) {
+      stream.respond(
+        { ':status': 200, 'content-type': 'application/grpc' },
+        { waitForTrailers: true },
+      );
+      stream.once('wantTrailers', () =>
+        stream.sendTrailers({ 'grpc-status': '7', 'grpc-message': 'permission denied' }),
+      );
+      stream.end();
+      return;
+    }
+    const destination = upstream.request({
+      ':path': headers[':path'],
+      ':method': headers[':method'],
+      'content-type': headers['content-type'],
+      'grpc-timeout': headers['grpc-timeout'],
+      te: 'trailers',
+    });
+    let trailers: IncomingHttpHeaders = {};
+    destination.on('response', (response) => stream.respond(response, { waitForTrailers: true }));
+    destination.on('trailers', (metadata) => {
+      trailers = metadata;
+    });
+    stream.on('wantTrailers', () => stream.sendTrailers(trailers));
+    destination.on('error', (error) => stream.destroy(error));
+    stream.on('close', () => destination.close());
+    stream.pipe(destination);
+    destination.pipe(stream);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return {
+    address: '127.0.0.1:' + (server.address() as { port: number }).port,
+    calls,
+    async close() {
+      upstream.destroy();
+      for (const session of sessions) session.destroy();
+      server.close();
+      await once(server, 'close');
+    },
+  };
+}
+
 it('previews, starts and reads registered Input12 against a local Temporal service', async () => {
   const success = await preparedTaskCliFixture(card, human, 'success');
   const cancelled = await preparedTaskCliFixture(card, human, 'cancelled');
+  const terminated = await preparedTaskCliFixture(card, human, 'terminated');
+  const v1 = await preparedTaskCliFixture(card, human, 'historical-v1');
   const cases = new Map([
     ['success', success],
     ['cancelled', cancelled],
+    ['terminated', terminated],
   ]);
   const task = (input: HumanManagedTaskInput) => cases.get(input.admission.preparation.taskId)!;
   const environment = await TestWorkflowEnvironment.createLocal({
@@ -288,27 +523,151 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
       extraArgs: ['--dynamic-config-value', 'limit.historyCount.suggestContinueAsNew=40'],
     },
   });
-  const paths = (f: typeof success) => {
+  const credentials = dispatchCertificates(success.root);
+  const boundary = await temporalDispatchBoundary(environment.address, credentials);
+  const readTls = {
+    cert: credentials.reader.cert,
+    key: credentials.reader.key,
+    ca: credentials.ca,
+  };
+  const privileged = Connection.lazy({
+    address: boundary.address,
+    tls: temporalClientTls({
+      cert: credentials.writer.cert,
+      key: credentials.writer.key,
+      ca: credentials.ca,
+    }),
+  });
+  const readConnection = Connection.lazy({
+    address: boundary.address,
+    tls: temporalClientTls(readTls),
+  });
+  await Promise.all(
+    [privileged, readConnection].map((socket) =>
+      socket.withDeadline(Date.now() + 3000, () => socket.workflowService.getSystemInfo({})),
+    ),
+  );
+  const dispatchServers: ReturnType<typeof createTaskDispatchService>[] = [];
+  const roleQueue = queue + '.external-roles';
+  const roleQueues = {
+    ReviewWorkflow: roleQueue,
+    AuditWorkflow: roleQueue,
+    ControlledReaderWorkflow: roleQueue,
+    LocalAdmissionWorkflow: roleQueue,
+    FinalizationWorkflow: roleQueue,
+  };
+  const paths = async (f: typeof success) => {
     const registration = join(f.root, 'private registration.json');
     const input = join(f.root, 'input12.json');
     writeFileSync(input, JSON.stringify(f.input), { mode: 0o600 });
-    writeFileSync(
-      registration,
-      JSON.stringify({
-        ...f.config,
-        address: environment.address,
-        namespace: environment.client.options.namespace,
-        taskQueue: queue,
-      }),
-      { mode: 0o600 },
-    );
+    const privilegedClient = new Client({
+      connection: privileged,
+      namespace: environment.client.options.namespace,
+    });
+    let terminateAllowed = true;
+    let commandsAllowed = true;
+    let beforeVerifyArchive = async () => {};
+    const taskDispatch = {
+      url: 'https://127.0.0.1:1/',
+      cert: credentials.caller.cert,
+      key: credentials.caller.key,
+      ca: credentials.ca,
+      serverFingerprint: credentials.server.fingerprint,
+      roleQueues,
+    };
+    const sender = createTaskDispatchService({
+      tls: {
+        ca: readFileSync(credentials.ca),
+        cert: credentials.server.bytes,
+        key: readFileSync(credentials.server.key),
+      },
+      client: privilegedClient,
+      taskQueue: queue,
+      root: join(f.root, 'dispatch-journal'),
+      rights: () =>
+        parseDispatchRights([
+          {
+            fingerprint: credentials.caller.fingerprint,
+            projectId: 'neutral',
+            start: true,
+            terminate: terminateAllowed,
+            controls: commandsAllowed
+              ? {
+                  cancel: true,
+                  signals: ['dispatchIncrement'],
+                  updates: ['dispatchAdd', 'readerControl', 'taskHuman', 'taskExecutionControl'],
+                }
+              : { cancel: false, signals: [], updates: [] },
+          },
+          {
+            fingerprint: credentials.reader.fingerprint,
+            projectId: 'neutral',
+            start: false,
+            terminate: false,
+          },
+        ]),
+      projects: [
+        {
+          registration: { ...f.config.registration, taskDispatch },
+          authority: { verify: f.verify },
+          archiveAuthority: {
+            async verify(command) {
+              await beforeVerifyArchive();
+              return {
+                author: command.author,
+                hash: command.hash,
+                origin: 'human',
+                proof: f.proof,
+              };
+            },
+          },
+        },
+      ],
+    });
+    const requests: string[] = [];
+    sender.on('request', (request) => requests.push(request.url ?? ''));
+    sender.listen(0, '127.0.0.1');
+    dispatchServers.push(sender);
+    await once(sender, 'listening');
+    const { port } = sender.address() as { port: number };
+    taskDispatch.url = 'https://127.0.0.1:' + port + '/';
+    const settings = {
+      ...f.config,
+      address: boundary.address,
+      namespace: environment.client.options.namespace,
+      taskQueue: queue,
+      registration: { ...f.config.registration, taskDispatch, temporalReadTls: readTls },
+    };
+    f.pin(settings);
     return {
       registration,
+      settings,
+      requests,
+      privilegedClient,
+      allowCommands(value: boolean) {
+        commandsAllowed = value;
+      },
+      allowTerminate(value: boolean) {
+        terminateAllowed = value;
+      },
+      observeArchive(verify: () => Promise<void>) {
+        beforeVerifyArchive = verify;
+      },
       flags: ['--temporal-input', input, '--temporal-registration', registration],
     };
   };
-  const successful = paths(success);
-  const cancelledTask = paths(cancelled);
+  const successful = await paths(success);
+  const cancelledTask = await paths(cancelled);
+  const versionOne = await paths(v1);
+  const terminationTask = await paths(terminated);
+  let foreignConnections = 0;
+  const foreignServer = createServer((socket) => {
+    foreignConnections++;
+    socket.destroy();
+  });
+  foreignServer.listen(0, '127.0.0.1');
+  await once(foreignServer, 'listening');
+  const foreignAddress = foreignServer.address() as { port: number };
   const active = (f: typeof success, id: string) => (action: 'status' | 'result') =>
     cli(f, [
       action,
@@ -317,6 +676,56 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
       '--temporal-registration',
       join(f.root, 'private registration.json'),
     ]);
+  async function verifyV1Reservation() {
+    const policy = join(v1.home, 'backend-policy.json');
+    const active = JSON.parse(readFileSync(policy, 'utf8')) as Record<string, unknown>;
+    delete active.startAdmission;
+    writeFileSync(policy, JSON.stringify(active));
+    const preparation = v1.input.admission.preparation;
+    const row = {
+      schemaVersion: 1,
+      projectId: preparation.project.projectId,
+      taskId: preparation.taskId,
+      cardName: basename(preparation.card),
+      backend: 'temporal',
+      origin: digest(readFileSync(join(v1.workspace, preparation.card))),
+    };
+    const path = join(v1.home, 'backend-assignments/neutral', row.taskId + '.json');
+    const moduleUrl = new URL('../dist/client/taskBackend.js', import.meta.url).href;
+    const script = `
+      import { reserveTaskBackend } from ${JSON.stringify(moduleUrl)};
+      const [workspace, row, card] = process.argv.slice(1);
+      const receipt = reserveTaskBackend(workspace, JSON.parse(row), { card });
+      if (receipt instanceof Promise) throw Error('expected synchronous reservation');
+      process.stdout.write(JSON.stringify(receipt));
+    `;
+    async function reserve() {
+      const { stdout } = await exec(process.execPath, [
+        '--input-type=module',
+        '--eval',
+        script,
+        v1.workspace,
+        JSON.stringify(row),
+        preparation.card,
+      ]);
+      return JSON.parse(stdout) as unknown;
+    }
+    expect(existsSync(path)).toBe(false);
+    expect(await reserve()).toEqual(row);
+    expect(versionOne.requests).toEqual(['/reserve']);
+    const bytes = readFileSync(path);
+    writeFileSync(
+      policy,
+      JSON.stringify({
+        schemaVersion: 2,
+        newTasks: 'blocked',
+        startAdmission: 'task-start-admission/1',
+      }),
+    );
+    expect(await reserve()).toEqual(row);
+    expect(readFileSync(path)).toEqual(bytes);
+    expect(versionOne.requests).toEqual(['/reserve']);
+  }
   const ref = (input: HumanManagedTaskInput) => task(input).proof;
   let passBaseline = false;
   const controls = {
@@ -355,6 +764,7 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
 
   const closed: { f: typeof success; workflowId: string; status: string; evidence: object }[] = [];
   try {
+    await verifyV1Reservation();
     const control = await Worker.create({
       connection: environment.nativeConnection,
       taskQueue: queue + '.control',
@@ -366,6 +776,7 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
         taskQueue: queue,
         workflowBundle: await bundleWorkflowCode({ workflowsPath }),
         activities: {
+          prepareProject: () => ({ status: 'prepared', manifest: terminated.proof }),
           prepareSubstantialPlanning: (input: HumanManagedTaskInput) =>
             instructions(input, 'planning'),
           prepareReviewPlan: ({ request }: { request: ArtifactRef }) => ({
@@ -419,8 +830,24 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
             '--preview-digest',
             String(preview.previewDigest),
           ];
-          const accepted = await cli(f, start);
           const workflowId = `aw/task/neutral/${f.input.admission.preparation.taskId}`;
+          if (f === cancelled) {
+            const workspace = vi.spyOn(process, 'cwd').mockReturnValue(f.workspace);
+            vi.stubEnv('CODEX_HOME', f.root);
+            vi.stubEnv('CODEX_THREAD_ID', f.threadId);
+            const settings = JSON.parse(readFileSync(files.registration, 'utf8')) as unknown;
+            try {
+              await expect(
+                startPreparedLocalTask(f.workspace, f.input, settings, {
+                  registrationPath: files.registration,
+                  previewDigest: String(preview.previewDigest),
+                }),
+              ).resolves.toMatchObject({ status: 'accepted', workflowId });
+            } finally {
+              workspace.mockRestore();
+            }
+          }
+          const accepted = await cli(f, start);
           expect(accepted).toMatchObject({
             status: 'accepted',
             workflowId,
@@ -436,12 +863,85 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
           });
           passBaseline = true;
           const runId = await phase(handle, 'waiting-human-gates', firstRun);
+          const archive = join(
+            f.home,
+            'backend-starts/neutral',
+            f.input.admission.preparation.taskId,
+          );
+          const originalArchive = readFileSync(archive + '.json');
+          const originalReceipt = readFileSync(archive + '.run.json');
+          f.pin({
+            ...f.config,
+            address: '127.0.0.1:' + foreignAddress.port,
+            taskQueue: 'other-queue',
+          });
+          const replay = await cli(f, start);
+          expect(replay).toEqual(accepted);
+          expect(readFileSync(archive + '.json')).toEqual(originalArchive);
+          expect(readFileSync(archive + '.run.json')).toEqual(originalReceipt);
+          expect(await read('status')).toMatchObject({
+            status: 'running',
+            phase: 'waiting-human-gates',
+            runId,
+          });
           const pending = await read('result');
           expect(pending).toMatchObject({
             status: 'pending',
             reason: 'task-human-decision-required',
             runId,
           });
+          vi.stubEnv('CODEX_HOME', f.root);
+          const settings = JSON.parse(readFileSync(files.registration, 'utf8')) as unknown;
+          expect(
+            await readDispatchedLocalTask(f.workspace, settings, workflowId, 'result'),
+          ).toEqual(
+            Object.fromEntries(
+              Object.entries(pending).filter(([field]) => field !== 'next_action'),
+            ),
+          );
+          if (f === success) {
+            const written: string[] = [];
+            const output = (line: string) => {
+              written.push(line);
+            };
+            const unexpected = (failure: string) => {
+              throw new Error(failure);
+            };
+            const statusArgs = [
+              'status',
+              '--workflow-id',
+              workflowId,
+              '--temporal-registration',
+              files.registration,
+            ];
+            expect(await runTemporalTaskChat(statusArgs, f.workspace, output, unexpected)).toBe(0);
+            expect(JSON.parse(written.pop()!) as unknown).toMatchObject({
+              status: 'running',
+              runId,
+            });
+            const receiptPath = archive + '.run.json';
+            try {
+              rmSync(receiptPath);
+              expect(
+                await readDispatchedLocalTask(f.workspace, settings, workflowId, 'result'),
+              ).toMatchObject({ runId, status: 'pending' });
+              writeFileSync(receiptPath, JSON.stringify({ runId: randomUUID() }), { mode: 0o600 });
+              expect(await runTemporalTaskChat(statusArgs, f.workspace, output, unexpected)).toBe(
+                1,
+              );
+              expect(JSON.parse(written.pop()!) as unknown).toMatchObject({
+                status: 'unknown',
+                workflowId,
+              });
+              expect(await runTemporalTaskChat(start, f.workspace, output, unexpected)).toBe(1);
+              expect(JSON.parse(written.pop()!) as unknown).toMatchObject({
+                status: 'unknown',
+                workflowId,
+              });
+            } finally {
+              writeFileSync(receiptPath, originalReceipt, { mode: 0o600 });
+            }
+          }
           const assignment = join(
             f.home,
             'backend-assignments/neutral',
@@ -450,8 +950,38 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
           const prior = readFileSync(assignment);
           expect(await read('result')).toEqual(pending);
           expect(readFileSync(assignment)).toEqual(prior);
-          if (status === 'cancelled') await handle.cancel();
-          else {
+          if (status === 'cancelled') {
+            const replacement = bindTaskBackendClient(
+              new Client({
+                connection: readConnection,
+                namespace: environment.client.options.namespace,
+              }),
+              f.config.registration,
+              { verify: f.verify },
+            );
+            await expect(
+              readConnection.withDeadline(Date.now() + 2000, () =>
+                new Client({ connection: readConnection }).workflow
+                  .getHandle(workflowId, runId)
+                  .cancel(),
+              ),
+            ).rejects.toMatchObject({ cause: { code: 7 } });
+            const p = f.input.admission.preparation;
+            await withTaskBackendHandle(
+              replacement,
+              {
+                workflowId,
+                projectId: p.project.projectId,
+                workspaceId: p.project.workspaceId,
+                taskId: p.taskId,
+                hostId: p.hostId,
+                generation: p.generation,
+                owner: p.owner,
+              },
+              (selected) => selected.cancel(),
+              runId,
+            );
+          } else {
             for (const action of ['ASK', 'DECIDE'] as const) {
               const { state } = await handle.query<TaskHumanCommandContext>('taskHumanState');
               const command: TaskHumanCommand = {
@@ -469,7 +999,46 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
                 criterionId: human,
               } as TaskHumanCommand;
               command.hash = digest(taskHumanCommandText(command));
-              await handle.executeUpdate('taskHuman', { args: [command] });
+              const { project, taskId, hostId, owner, generation } = f.input.admission.preparation;
+              const authenticated = bindTaskBackendClient(
+                new Client({
+                  connection: readConnection,
+                  namespace: environment.client.options.namespace,
+                }),
+                f.config.registration,
+              );
+              await withTaskBackendHandle(
+                authenticated,
+                {
+                  workflowId,
+                  projectId: project.projectId,
+                  workspaceId: project.workspaceId,
+                  taskId,
+                  hostId,
+                  owner,
+                  generation,
+                },
+                async (exact) => {
+                  if (action === 'ASK') {
+                    const forged = makeTaskExecutionCommand({
+                      schemaVersion: 2,
+                      commandId: 'wrong-target',
+                      author: owner,
+                      target: { ...command.target, generation: generation + 1 },
+                      expectedRevision: 0,
+                      attempt: 0,
+                      action: 'pause',
+                      source: f.proof,
+                      payload: f.proof,
+                    });
+                    await expect(
+                      exact.executeUpdate('taskExecutionControl', { args: [forged] }),
+                    ).rejects.toThrow('task-dispatch-origin-conflict');
+                  }
+                  await exact.executeUpdate('taskHuman', { args: [command] });
+                },
+                runId,
+              );
             }
           }
           expect(((await handle.result()) as TaskExecutionCompletion).status).toBe(status);
@@ -481,10 +1050,654 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
               status === 'done' ? { result: f.proof, projection: f.proof } : { stop: f.proof },
           });
         }
+        const client = bindTaskBackendClient(
+          new Client({
+            connection: readConnection,
+            namespace: environment.client.options.namespace,
+          }),
+          terminated.config.registration,
+          { verify: terminated.verify },
+        );
+        await reserveNewTaskBackend(
+          client,
+          terminated.input.admission.preparation,
+          terminated.input.startAdmission,
+        );
+        const preparedInput = terminated.input.admission.preparation;
+        const preparedWorkflow = workflowKey(preparedInput.project.projectId, preparedInput.taskId);
+        const filename = digest(preparedWorkflow);
+        const journalRoot = join(terminated.root, 'dispatch-journal');
+        const intentFileBeforeStart = join(journalRoot, filename + '.intent.json');
+        const roleArchive = backendInventory.taskDispatchControlPath(
+          terminated.workspace,
+          preparedInput.project.projectId,
+          preparedWorkflow,
+        );
+        const replayPreparation = () => startPreparation(client, preparedInput, queue);
+        const preparedStarts = () =>
+          boundary.calls.filter(
+            ({ method, allowed }) => method === 'StartWorkflowExecution' && allowed,
+          ).length;
+        const beforeRoleArchive = preparedStarts();
+        const publish = artifacts.publishFile;
+        const interruptRoleArchive = vi
+          .spyOn(artifacts, 'publishFile')
+          .mockImplementation((path, bytes, mode) => {
+            if (path === roleArchive) throw new Error('test archive publication interrupted');
+            return publish(path, bytes, mode);
+          });
+        try {
+          await expect(replayPreparation()).rejects.toThrow('task-start-origin-unknown');
+        } finally {
+          interruptRoleArchive.mockRestore();
+        }
+        expect(existsSync(roleArchive)).toBe(false);
+        expect(preparedStarts()).toBe(beforeRoleArchive);
+        const roleIntent = JSON.parse(readFileSync(intentFileBeforeStart, 'utf8')) as Record<
+          string,
+          unknown
+        >;
+        expect(roleIntent.marker).toBe(roleArchive);
+        // The previous format remains replayable when its separate marker was never written.
+        const oldMarker = join(journalRoot, filename + '.sending');
+        writeFileSync(intentFileBeforeStart, JSON.stringify({ ...roleIntent, marker: oldMarker }));
+        const preparation = await replayPreparation();
+        expect(existsSync(oldMarker)).toBe(true);
+        expect(await preparation.result()).toEqual({
+          status: 'prepared',
+          manifest: terminated.proof,
+        });
+        expect((await replayPreparation()).firstExecutionRunId).toBe(
+          preparation.firstExecutionRunId,
+        );
+        const interruptedReceipt = vi
+          .spyOn(artifacts, 'publishFile')
+          .mockImplementation((path, bytes, mode) => {
+            if (path.endsWith('.run.json'))
+              throw Object.assign(new Error('fixture write denied'), { code: 'EACCES' });
+            return publish(path, bytes, mode);
+          });
+        try {
+          const failure: unknown = await replayPreparation().catch((error: unknown) => error);
+          expect(failure).toBeInstanceOf(Error);
+          expect((failure as Error).message).toBe('task-start-origin-unknown');
+          expect((failure as Error).cause).toEqual(new Error('task-dispatch-refused'));
+        } finally {
+          interruptedReceipt.mockRestore();
+        }
+        const roleWorker = await Worker.create({
+          connection: environment.nativeConnection,
+          namespace: environment.client.options.namespace,
+          taskQueue: roleQueue,
+          workflowsPath: fileURLToPath(
+            new URL('./temporal/task-dispatch-role-workflows.mjs', import.meta.url),
+          ),
+        });
+        await roleWorker.runUntil(async () => {
+          const p = terminated.input.admission.preparation;
+          const ref = terminated.proof;
+          const review = { schemaVersion: 1, preparation: p, reviewId: 'isolated', request: ref };
+          const audit = {
+            schemaVersion: 1,
+            preparation: p,
+            auditId: 'isolated',
+            card: ref,
+            preflight: ref,
+          };
+          const reader = { preparation: p, roleId: p.project.roles[0]!.id };
+          const admission = {
+            schemaVersion: 1,
+            preparation: p,
+            plan: { path: p.card, sha256: ref.sha256 },
+            acceptance: ref,
+          };
+          const command = makeArchiveCommand({
+            schemaVersion: 3,
+            action: 'archive',
+            author: p.owner,
+            commandId: 'isolated',
+            expectedRevision: 0,
+            attempt: 0,
+            source: ref,
+            payload: ref,
+            target: finalizationTarget({
+              preparation: p,
+              result: ref,
+              command: { commandId: 'isolated' },
+            }),
+          });
+          const archive = {
+            schemaVersion: 1,
+            operation: 'archive',
+            preparation: p,
+            result: ref,
+            command,
+          };
+          const progress = () =>
+            boundary.calls.filter(
+              ({ method, allowed }) => method === 'StartWorkflowExecution' && allowed,
+            ).length;
+          const before = progress();
+          await expect(startReview(client, review, queue)).rejects.toThrow(
+            'task-start-route-conflict',
+          );
+          expect(progress()).toBe(before);
+          let startArchive!: () => void;
+          let unlockArchive!: () => void;
+          const archiveEntered = new Promise<void>((ready) => {
+            startArchive = ready;
+          });
+          const archiveHeld = new Promise<void>((release) => {
+            unlockArchive = release;
+          });
+          let firstArchive = true;
+          terminationTask.observeArchive(async () => {
+            if (!firstArchive) return;
+            firstArchive = false;
+            startArchive();
+            await archiveHeld;
+          });
+          const contested = startFinalization(client, archive, roleQueue);
+          void contested.catch(() => {});
+          try {
+            await Promise.race([archiveEntered, contested]);
+            const starts = await Promise.all([
+              startReview(client, review, roleQueue),
+              startAudit(client, audit, roleQueue),
+              startControlledReader(client, reader, roleQueue),
+              startLocalAdmission(client, admission, roleQueue),
+              startFinalization(client, archive, roleQueue),
+            ]);
+            unlockArchive();
+            expect((await contested).firstExecutionRunId).toBe(starts[4].firstExecutionRunId);
+            expect(progress()).toBe(before + starts.length);
+            const roleHandle = starts[2];
+            const dispatcher = terminationTask.privilegedClient.workflow;
+            const openHandle = dispatcher.getHandle.bind(dispatcher);
+            const refusal = vi
+              .spyOn(dispatcher, 'getHandle')
+              .mockImplementation((id, run, options) => {
+                const exact = openHandle(id, run, options);
+                if (run === roleHandle.firstExecutionRunId)
+                  exact.startUpdate = async () => {
+                    throw new WorkflowUpdateFailedError('isolated update refused', undefined);
+                  };
+                return exact;
+              });
+            try {
+              await expect(
+                roleHandle.executeUpdate('dispatchAdd', { args: ['bad input'] }),
+              ).rejects.toBeInstanceOf(WorkflowUpdateFailedError);
+            } finally {
+              refusal.mockRestore();
+            }
+            await roleHandle.signal('dispatchIncrement', 3);
+            expect(await roleHandle.executeUpdate('dispatchAdd', { args: [4] })).toBe(7);
+            const update = await roleHandle.startUpdate('dispatchAdd', {
+              args: [5],
+              updateId: 'distinct-command',
+              waitForStage: 'ACCEPTED',
+            });
+            expect(update.workflowRunId).toBe(roleHandle.firstExecutionRunId);
+            expect(await update.result()).toBe(12);
+            expect(await roleHandle.getUpdateHandle('distinct-command').result()).toBe(12);
+            expect(() => roleHandle.client.getHandle(roleHandle.workflowId, randomUUID())).toThrow(
+              'task-dispatch-origin-conflict',
+            );
+            expect(() => roleHandle.client.getHandle('unrelated')).toThrow(
+              'task-dispatch-origin-conflict',
+            );
+            expect(() => roleHandle.client.start).toThrow('task-dispatch-client-operation');
+            const commands = () =>
+              boundary.calls.filter(
+                ({ method, allowed }) =>
+                  allowed &&
+                  [
+                    'SignalWorkflowExecution',
+                    'UpdateWorkflowExecution',
+                    'RequestCancelWorkflowExecution',
+                  ].includes(method),
+              ).length;
+            const priorCommands = commands();
+            terminationTask.allowCommands(false);
+            await expect(roleHandle.signal('dispatchIncrement', 8)).rejects.toThrow(
+              'task-dispatch-not-authorized',
+            );
+            await expect(roleHandle.executeUpdate('dispatchAdd', { args: [8] })).rejects.toThrow(
+              'task-dispatch-not-authorized',
+            );
+            await expect(roleHandle.cancel()).rejects.toThrow('task-dispatch-not-authorized');
+            expect(commands()).toBe(priorCommands);
+            terminationTask.allowCommands(true);
+            const alternate = Connection.lazy({ address: '127.0.0.1:' + foreignAddress.port });
+            const replacement = bindTaskBackendClient(
+              new Client({ connection: alternate, namespace: 'foreign' }),
+              terminated.config.registration,
+            );
+            terminated.pin({
+              ...terminationTask.settings,
+              address: '127.0.0.1:' + foreignAddress.port,
+            });
+            try {
+              const policyPath = join(terminated.home, 'backend-policy.json');
+              const changedPolicy = readFileSync(policyPath);
+              const policy = JSON.parse(changedPolicy.toString()) as Record<string, unknown>;
+              writeFileSync(policyPath, JSON.stringify({ ...policy, newTasks: 'blocked' }));
+              const previous = progress();
+              try {
+                const exact = await startFinalization(replacement, archive, 'replacement-queue');
+                try {
+                  expect(exact.firstExecutionRunId).toBe(starts[4].firstExecutionRunId);
+                  expect((await exact.describe()).taskQueue).toBe(roleQueue);
+                  await environment.client.workflow
+                    .getHandle(exact.workflowId, exact.firstExecutionRunId)
+                    .signal('dispatchIncrement', 1);
+                  expect(await exact.result()).toMatchObject({
+                    operation: 'archive',
+                    command: { commandId: archive.command.commandId },
+                  });
+                } finally {
+                  await exact.client.connection.close();
+                }
+                await expect(
+                  startFinalization(
+                    replacement,
+                    {
+                      ...archive,
+                      command: makeArchiveCommand({
+                        ...archive.command,
+                        source: terminated.admitted.ref,
+                      }),
+                    },
+                    'replacement-queue',
+                  ),
+                ).rejects.toThrow('task-dispatch-origin-conflict');
+                expect(progress()).toBe(previous);
+              } finally {
+                writeFileSync(policyPath, changedPolicy);
+              }
+              const target = readerTarget(reader, roleHandle.workflowId);
+              const command = makeReaderCommand({
+                schemaVersion: 1,
+                commandId: 'isolated-reader-command',
+                author: p.owner,
+                target,
+                expectedRevision: 0,
+                attempt: 0,
+                action: 'pause',
+                source: ref,
+              });
+              await expect(
+                controlReader(replacement, roleHandle.workflowId, command),
+              ).resolves.toMatchObject({
+                commandId: command.commandId,
+                hash: command.hash,
+                revision: 1,
+              });
+              const mismatch = makeReaderCommand({
+                ...command,
+                target: { ...target, generation: target.generation + 1 },
+              });
+              await expect(
+                controlReader(replacement, roleHandle.workflowId, mismatch),
+              ).rejects.toThrow('task-dispatch-origin-conflict');
+              const origin = replacement.workflow.getHandle(
+                roleHandle.workflowId,
+                roleHandle.firstExecutionRunId,
+              );
+              await origin.signal('dispatchIncrement', 1);
+              await expect(origin.query('dispatchValue')).resolves.toBe(13);
+              const later = await origin.startUpdate('dispatchAdd', {
+                args: [2],
+                waitForStage: 'ACCEPTED',
+              });
+              await expect(later.result()).resolves.toBe(15);
+              await expect(origin.executeUpdate('dispatchAdd', { args: [3] })).resolves.toBe(18);
+              expect((await origin.describe()).runId).toBe(roleHandle.firstExecutionRunId);
+              await origin.cancel();
+              expect(commands()).toBe(priorCommands + 5);
+            } finally {
+              await alternate.close();
+              terminated.pin(terminationTask.settings);
+            }
+            for (const handle of starts) {
+              expect((await handle.describe()).taskQueue).toBe(roleQueue);
+              if (handle !== roleHandle && handle !== starts[4]) await handle.cancel();
+            }
+          } finally {
+            unlockArchive();
+            terminationTask.observeArchive(async () => {});
+          }
+        });
+        const gateway = dispatchServers.at(-1)!;
+        let markIssued!: () => void;
+        const issued = new Promise<void>((resolve) => {
+          markIssued = resolve;
+        });
+        gateway.once('request', (request, response) => {
+          expect(request.url).toBe('/issue-start');
+          response.once('finish', markIssued);
+        });
+        const priorStarts = boundary.calls.filter(
+          ({ method, allowed }) => method === 'StartWorkflowExecution' && allowed,
+        ).length;
+        const early = new Error('external interceptor rejected before publisher response');
+        let late: Promise<unknown> | undefined;
+        const interrupted = bindTaskBackendClient(
+          new Client({
+            connection: readConnection,
+            namespace: environment.client.options.namespace,
+            interceptors: {
+              workflow: [
+                {
+                  async startWithDetails(input, next) {
+                    late = next(input).catch((error: unknown) => error);
+                    await issued;
+                    throw early;
+                  },
+                },
+              ],
+            },
+          }),
+          terminated.config.registration,
+          { verify: terminated.verify },
+        );
+        await expect(startLocalTask(interrupted, terminated.input, queue)).rejects.toBe(early);
+        expect(await late).toMatchObject({ message: 'task-start-context-closed' });
+        expect(
+          boundary.calls.filter(
+            ({ method, allowed }) => method === 'StartWorkflowExecution' && allowed,
+          ),
+        ).toHaveLength(priorStarts);
+        const journal = join(terminated.root, 'dispatch-journal');
+        const localTaskIntent = digest(localTaskKey(terminated.input)) + '.intent.json';
+        expect(existsSync(join(journal, localTaskIntent))).toBe(false);
+        vi.spyOn(backendInventory, 'prepareBackendInventory').mockImplementationOnce(() => {
+          throw new Error('task-dispatch-test-archive-interrupted');
+        });
+        await expect(startLocalTask(client, terminated.input, queue)).rejects.toMatchObject({
+          status: 'unknown',
+          workflowId: localTaskKey(terminated.input),
+        });
+        const originalIntent = readFileSync(join(journal, localTaskIntent));
+        expect(
+          boundary.calls.filter(
+            ({ method, allowed }) => method === 'StartWorkflowExecution' && allowed,
+          ),
+        ).toHaveLength(priorStarts);
+        const writerClient = terminationTask.privilegedClient.workflow;
+        const received = new Promise<Record<string, unknown>>((resolve) => {
+          gateway.prependOnceListener('request', (request) => {
+            expect(request.url).toBe('/issue-start');
+            gateway.prependOnceListener('request', (request) => {
+              expect(request.url).toBe('/start');
+              const chunks: Buffer[] = [];
+              request.on('data', (chunk: Buffer) => chunks.push(chunk));
+              request.once('end', () =>
+                resolve(JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>),
+              );
+            });
+          });
+        });
+        const send = writerClient.start.bind(writerClient);
+        vi.spyOn(writerClient, 'start').mockImplementationOnce(async (workflow, options) => {
+          await send(workflow, options);
+          throw Error('simulated loss of the successful RPC reply');
+        });
+        await expect(startLocalTask(client, terminated.input, queue)).rejects.toThrow(
+          'task-dispatch-origin-unknown',
+        );
+        expect(readFileSync(join(journal, localTaskIntent))).toEqual(originalIntent);
+        expect(quiesceTaskDispatch(journal)).toEqual({
+          status: 'unknown',
+          pending: [expect.stringMatching(/\.intent\.json$/u)],
+        });
+        const { request, input } = await received;
+        const call = authenticatedTaskDispatch(terminationTask.settings.registration.taskDispatch);
+        const expired = await call('issue-start', { request, input });
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 11_000);
+        try {
+          await expect(call('start', { request, input, grant: expired })).rejects.toThrow(
+            'task-dispatch-grant-invalid',
+          );
+          await call('issue-start', { request, input });
+          await expect(call('start', { request, input, grant: expired })).rejects.toThrow(
+            'task-dispatch-grant-invalid',
+          );
+        } finally {
+          clock.mockRestore();
+        }
+        const retry = async () =>
+          call('start', { request, input, grant: await call('issue-start', { request, input }) });
+        const ordinaryGet = writerClient.getHandle.bind(writerClient);
+        vi.spyOn(writerClient, 'getHandle').mockImplementationOnce(() => {
+          const handle = ordinaryGet(localTaskKey(terminated.input));
+          handle.fetchHistory = async () => {
+            throw new Error('inaccessible primary history');
+          };
+          return handle;
+        });
+        await expect(retry()).rejects.toThrow('task-dispatch-origin-unknown');
+        vi.spyOn(writerClient, 'getHandle').mockImplementation((workflowId, runId, options) => {
+          const handle = ordinaryGet(workflowId, runId, options);
+          if (runId !== undefined) handle.fetchHistory = async () => ({ events: [] });
+          return handle;
+        });
+        try {
+          await expect(retry()).rejects.toThrow('task-dispatch-origin-unknown');
+        } finally {
+          vi.mocked(writerClient.getHandle).mockRestore();
+        }
+        const intentFile = join(journal, localTaskIntent);
+        const retained = JSON.parse(originalIntent.toString()) as Record<string, unknown>;
+        writeFileSync(intentFile, JSON.stringify({ ...retained, schemaVersion: 2 }));
+        try {
+          await expect(retry()).resolves.toMatchObject({ request });
+        } finally {
+          writeFileSync(intentFile, originalIntent);
+        }
+        const dispatched = await startLocalTask(client, terminated.input, queue);
+        expect(quiesceTaskDispatch(journal)).toEqual({ status: 'quiesced', pending: [] });
+        expect(
+          boundary.calls.filter(
+            ({ method, allowed }) => method === 'StartWorkflowExecution' && allowed,
+          ),
+        ).toHaveLength(priorStarts + 1);
+        const firstRun = dispatched.firstExecutionRunId;
+        const archivePath = join(
+          terminated.root,
+          'dispatch-journal',
+          digest(dispatched.workflowId) + '.run.json',
+        );
+        const receipt = readFileSync(archivePath);
+        const { origin } = JSON.parse(receipt.toString('utf8')) as {
+          origin: Parameters<
+            NonNullable<ReturnType<typeof connectTaskDispatch>['termination']>['issue']
+          >[0];
+        };
+        const denied = connectTaskDispatch({
+          ...terminationTask.settings.registration.taskDispatch,
+          cert: credentials.reader.cert,
+          key: credentials.reader.key,
+        });
+        const deniedInput = {
+          workflowType: 'LocalTaskWorkflow',
+          options: {
+            workflowId: origin.request.workflowId,
+            taskQueue: queue,
+            args: [terminated.input],
+          },
+          headers: {},
+        };
+        await expect(denied.issue(origin.request, deniedInput)).rejects.toThrow(
+          'task-dispatch-not-authorized',
+        );
+        await expect(denied.termination!.issue(origin, digest('null'))).rejects.toThrow(
+          'task-dispatch-not-authorized',
+        );
+        await expect(
+          readConnection.withDeadline(Date.now() + 2000, () =>
+            client.workflow.start('LocalTaskWorkflow', {
+              workflowId: 'unauthorized-start',
+              taskQueue: queue,
+              args: [terminated.input],
+            }),
+          ),
+        ).rejects.toMatchObject({ cause: { code: 7 } });
+        const dispatchOnly = Connection.lazy({
+          address: boundary.address,
+          tls: temporalClientTls({
+            cert: credentials.caller.cert,
+            key: credentials.caller.key,
+            ca: credentials.ca,
+          }),
+        });
+        try {
+          const caller = new Client({
+            connection: dispatchOnly,
+            namespace: environment.client.options.namespace,
+          });
+          await expect(
+            dispatchOnly.withDeadline(Date.now() + 2000, () =>
+              caller.workflow.start('LocalTaskWorkflow', {
+                workflowId: 'dispatch-cert-direct-start',
+                taskQueue: queue,
+                args: [terminated.input],
+              }),
+            ),
+          ).rejects.toMatchObject({ cause: { code: 7 } });
+        } finally {
+          await dispatchOnly.close();
+        }
+        await expect(
+          readConnection.withDeadline(Date.now() + 2000, () =>
+            new Client({
+              connection: readConnection,
+              namespace: environment.client.options.namespace,
+            }).workflow
+              .getHandle(dispatched.workflowId, firstRun)
+              .terminate(),
+          ),
+        ).rejects.toMatchObject({ cause: { code: 7 } });
+        terminated.pin({
+          ...terminationTask.settings,
+          address: '127.0.0.1:' + foreignAddress.port,
+        });
+        const commander = connectTaskDispatch(terminationTask.settings.registration.taskDispatch);
+        await expect(commander.reconcile!(origin)).resolves.toEqual(origin);
+        const closedResponse = { destroyed: true, end: vi.fn() };
+        const peer = Object.assign(Object.create(TLSSocket.prototype) as object, {
+          authorized: true,
+          getPeerCertificate: () => ({ fingerprint256: credentials.caller.fingerprint }),
+        });
+        gateway.emit(
+          'request',
+          {
+            method: 'POST',
+            url: '/issue-terminate',
+            socket: peer,
+            async *[Symbol.asyncIterator]() {
+              yield Buffer.from(JSON.stringify({ origin, reasonHash: digest('null') }));
+            },
+          },
+          closedResponse,
+        );
+        await new Promise<void>((complete) => setImmediate(complete));
+        expect(closedResponse.end).not.toHaveBeenCalled();
+        await expect(
+          commander.issue(
+            {
+              ...origin.request,
+              workflowId: 'aw/task/neutral/first-start-after-quiesce',
+              target: { ...origin.request.target, taskId: 'first-start-after-quiesce' },
+            },
+            deniedInput,
+          ),
+        ).rejects.toThrow('task-dispatch-quiesced');
+        const revoked = await commander.termination!.issue(origin, digest('null'));
+        terminationTask.allowTerminate(false);
+        await expect(commander.termination!.execute(revoked)).rejects.toThrow(
+          'task-dispatch-not-authorized',
+        );
+        expect(
+          (await environment.client.workflow.getHandle(dispatched.workflowId, firstRun).describe())
+            .status.name,
+        ).toBe('RUNNING');
+        terminationTask.allowTerminate(true);
+        const wrongReason = await commander.termination!.issue(origin, digest('null'));
+        await expect(
+          commander.termination!.execute(wrongReason, 'different reason'),
+        ).rejects.toThrow('task-dispatch-grant-invalid');
+        const changed = Connection.lazy({ address: '127.0.0.1:' + foreignAddress.port });
+        const nextClient = bindTaskBackendClient(
+          new Client({ connection: changed, namespace: 'replacement' }),
+          terminated.config.registration,
+          { verify: terminated.verify },
+        );
+        const exact = await startLocalTask(nextClient, terminated.input, 'replacement-queue');
+        try {
+          expect(exact.firstExecutionRunId).toBe(firstRun);
+          expect(await exact.query('localTaskInput')).toEqual(terminated.input);
+          await exact.terminate();
+        } finally {
+          await changed.close();
+          await exact.client.connection.close();
+          await dispatched.client.connection.close();
+        }
+        expect(
+          (await environment.client.workflow.getHandle(dispatched.workflowId, firstRun).describe())
+            .status.name,
+        ).toBe('TERMINATED');
+        expect(readFileSync(archivePath)).toEqual(receipt);
       });
     });
     for (const { f, workflowId, status, evidence } of closed)
       expect(await active(f, workflowId)('result')).toMatchObject({ status, workflowId, evidence });
+    expect(foreignConnections).toBe(0);
+    expect(
+      boundary.calls.filter(
+        ({ fingerprint, allowed, method }) =>
+          fingerprint === credentials.reader.fingerprint &&
+          allowed &&
+          method === 'StartWorkflowExecution',
+      ),
+    ).toEqual([]);
+    expect(boundary.calls).toContainEqual({
+      fingerprint: credentials.reader.fingerprint,
+      allowed: false,
+      method: 'StartWorkflowExecution',
+    });
+    expect(boundary.calls).toContainEqual({
+      fingerprint: credentials.caller.fingerprint,
+      allowed: false,
+      method: 'StartWorkflowExecution',
+    });
+    expect(boundary.calls).toContainEqual({
+      fingerprint: credentials.reader.fingerprint,
+      allowed: false,
+      method: 'RequestCancelWorkflowExecution',
+    });
+    expect(boundary.calls).toContainEqual({
+      fingerprint: credentials.writer.fingerprint,
+      allowed: true,
+      method: 'RequestCancelWorkflowExecution',
+    });
+    expect(boundary.calls).toContainEqual({
+      fingerprint: credentials.reader.fingerprint,
+      allowed: false,
+      method: 'TerminateWorkflowExecution',
+    });
+    expect(boundary.calls).toContainEqual({
+      fingerprint: credentials.writer.fingerprint,
+      allowed: true,
+      method: 'TerminateWorkflowExecution',
+    });
+    success.pin({
+      ...success.config,
+      address: environment.address,
+      namespace: environment.client.options.namespace,
+      taskQueue: queue,
+    });
     expect(
       await cli(
         success,
@@ -500,6 +1713,19 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
     ).toMatchObject({ status: 'not-found' });
   } finally {
     passBaseline = true;
+    foreignServer.close();
+    await once(foreignServer, 'close');
+    await Promise.all(
+      dispatchServers.map(
+        (server) =>
+          new Promise<void>((resolve, reject) => {
+            server.close((error) => (error ? reject(error) : resolve()));
+          }),
+      ),
+    );
+    await readConnection.close();
+    await privileged.close();
+    await boundary.close();
     await environment.teardown();
   }
   expect(
@@ -515,4 +1741,418 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
       1,
     ),
   ).toMatchObject({ status: 'unavailable' });
+}, 60_000);
+
+it('hands off the same isolated Temporal Run under a quiesced v2 policy before publishing v3', async () => {
+  const f = localTaskFixture();
+  execFileSync(
+    'git',
+    [
+      '-c',
+      'user.name=Stand',
+      '-c',
+      'user.email=stand@example.invalid',
+      'commit',
+      '--allow-empty',
+      '-qm',
+      'Policy reader inventory',
+    ],
+    { cwd: f.workspace },
+  );
+  const linked = join(f.root, 'linked-reader');
+  execFileSync('git', ['worktree', 'add', '--quiet', '--detach', linked, 'HEAD'], {
+    cwd: f.workspace,
+  });
+  const a = f.service.activities;
+  const snapshot = await a.prepareLocalTask(f.input);
+  const baseline = await a.checkLocalTask(f.input, snapshot, 'baseline', null, null);
+  const writer = await a.writeLocalTask(f.input, snapshot);
+  const workflowId = localTaskKey(f.input);
+  const home = taskBackendHome(f.workspace);
+  const policy = join(home, 'backend-policy.json');
+  const dir = join(home, 'tasks', digest(workflowId));
+  const reservation = join(home, 'source-reservation');
+  const oldGrant = readFileSync(join(dir, 'grant.json'));
+  const oldReservation = readFileSync(reservation);
+  const { instance } = JSON.parse(oldGrant.toString()) as { instance: string };
+  const root = join(f.root, 'policy-handoff');
+  const admissions = join(root, taskAdmissionsRelativePath(instance, 3));
+  const projectDir = join(root, digest(f.registration.project.projectId), 'permissions');
+  for (const path of [admissions, projectDir, join(root, 'admissions')])
+    mkdirSync(path, { recursive: true, mode: 0o700 });
+  declareBackendFixture(f.workspace);
+  const compatible = {
+    schemaVersion: 2,
+    newTasks: 'temporal',
+    startAdmission: 'task-start-admission/1',
+  };
+  const quiesced = Buffer.from(JSON.stringify({ ...compatible, newTasks: 'blocked' }));
+  const preparation = f.input.admission.preparation;
+  const registration = join(root, 'v3-registration.json');
+  const registrationBytes = Buffer.from(
+    JSON.stringify({ schemaVersion: 1, registration: f.registration }),
+  );
+  writeFileSync(registration, registrationBytes, { mode: 0o600 });
+  const binding = {
+    projectId: preparation.project.projectId,
+    workspaceId: preparation.project.workspaceId,
+    taskId: preparation.taskId,
+    card: preparation.card,
+    workspaceRoot: f.workspace,
+    registration: {
+      path: registration,
+      sha256: digest(registrationBytes),
+      bytes: registrationBytes.length,
+    },
+  };
+  const upgraded = Buffer.from(
+    JSON.stringify({ ...compatible, schemaVersion: 3, bindings: [binding] }),
+  );
+  writeFileSync(policy, JSON.stringify(compatible), { mode: 0o600 });
+  function replacePolicy(bytes: Buffer) {
+    const next = policy + '.next';
+    writeFileSync(next, bytes, { mode: 0o600, flag: 'wx' });
+    renameSync(next, policy);
+  }
+  const environment = await TestWorkflowEnvironment.createLocal({
+    server: {
+      ip: '127.0.0.1',
+      ui: false,
+      executable: { type: 'existing-path', path: executable },
+      dbFilename: join(root, 'temporal.sqlite'),
+    },
+  });
+  const namespace = environment.client.options.namespace;
+  const taskQueue = 'isolated-worker-policy-handoff';
+  const bundle = await bundleWorkflowCode({
+    workflowsPath: fileURLToPath(
+      new URL('./temporal/task-policy-handoff-workflow.mjs', import.meta.url),
+    ),
+  });
+  const bundlePath = join(root, 'workflow.js');
+  writeFileSync(bundlePath, bundle.code);
+  const settingsPath = join(root, 'old-worker.json');
+  writeFileSync(
+    settingsPath,
+    JSON.stringify({
+      address: environment.address,
+      namespace,
+      queue: taskQueue,
+      policy,
+      bundle: bundlePath,
+      snapshot,
+      baseline,
+      writer,
+    }),
+    { mode: 0o600 },
+  );
+  const old = fork(
+    fileURLToPath(new URL('./temporal/task-policy-handoff-worker.mjs', import.meta.url)),
+    [settingsPath],
+    { silent: true },
+  );
+  const exited = once(old, 'exit');
+  const ownerPath = join(root, 'host-owner');
+  try {
+    const ready = (
+      (await Promise.race([
+        once(old, 'message'),
+        exited.then(() => {
+          throw new Error('legacy Worker exited before readiness');
+        }),
+      ])) as unknown[]
+    )[0];
+    expect(ready).toEqual({ pid: old.pid, policy: 2 });
+    const owner = { pid: old.pid!, id: instance, tasks: true, taskBindings: 3 };
+    writeFileSync(ownerPath, JSON.stringify(owner), { mode: 0o600 });
+    const oldAdmissionPath = join(admissions, digest(taskAdmissionIdentity(f.input)));
+    const oldAdmission = Buffer.from(
+      JSON.stringify({
+        schemaVersion: 1,
+        host: { pid: owner.pid, id: owner.id },
+        input: f.input,
+        gate: {
+          directory: dir,
+          grant: { sha256: digest(oldGrant), bytes: oldGrant.length },
+          mode: 'owned',
+        },
+      }),
+    );
+    writeFileSync(oldAdmissionPath, oldAdmission, { mode: 0o600 });
+    const handle = await environment.client.workflow.start('LocalTaskWorkflow', {
+      args: [f.input],
+      workflowId,
+      taskQueue,
+    });
+    const runId = handle.firstExecutionRunId;
+    let written = false;
+    for (let i = 0; i < 60 && !written; i++) {
+      written = await handle.query<boolean>('handoffWritten');
+      if (!written) await delay(100);
+    }
+    expect(written).toBe(true);
+    const history = await handle.fetchHistory();
+    const activity = history.events?.find(
+      (event) =>
+        event.activityTaskScheduledEventAttributes?.activityType?.name === 'writeLocalTask',
+    )?.activityTaskScheduledEventAttributes;
+    expect(activity?.activityId).toBeTruthy();
+    const execution = {
+      workflowId,
+      runId,
+      compatibilityPolicy: { sha256: digest(quiesced), bytes: quiesced.length },
+    };
+    const dispatchDirectory = join(f.root, 'handoff-dispatch');
+    type ReaderEntry = { workspace: string; retiredReaders: number[] };
+    function inventory(worktrees: ReaderEntry[]) {
+      mkdirSync(dispatchDirectory, { recursive: true, mode: 0o700 });
+      const bytes = Buffer.from(JSON.stringify({ schemaVersion: 1, home, worktrees }));
+      writeFileSync(join(dispatchDirectory, 'reader-inventory.json'), bytes, { mode: 0o600 });
+      return { sha256: digest(bytes), bytes: bytes.length };
+    }
+    const retired = { workspace: f.workspace, retiredReaders: [owner.pid] };
+    const transition = {
+      dispatchDirectory,
+      workerDirectory: root,
+      workspace: f.workspace,
+      artifactRoot: f.registration.artifactRoot,
+      workflowId,
+      runId,
+      successorId: 'policy-successor',
+      readerInventory: inventory([retired, { workspace: linked, retiredReaders: [] }]),
+    };
+    expect(() => changeTaskDispatchPolicy({ ...transition, upgrade: upgraded })).toThrow(
+      'task-dispatch-policy-transition-unknown',
+    );
+    expect(quiesceTaskDispatch(dispatchDirectory)).toEqual({ status: 'quiesced', pending: [] });
+    recordWrittenActivity(
+      writtenActivityReceipt(root, instance, execution, activity!.activityId!),
+      writer,
+    );
+    replacePolicy(quiesced);
+    const successor = Buffer.from(
+      JSON.stringify({ ...owner, pid: process.pid, id: 'policy-successor' }),
+    );
+    const projects = [
+      { registration: f.registration, localTasks: f.host, rpc: f.rpc, authority: f.authority },
+    ];
+    const claim = () =>
+      claimWrittenTask(
+        environment.nativeConnection,
+        taskQueue,
+        projects,
+        f.profile,
+        root,
+        execution,
+        successor,
+        namespace,
+      );
+    await expect(claim()).rejects.toThrow('reader-host-still-alive');
+    expect(readFileSync(reservation)).toEqual(oldReservation);
+    old.send('stop');
+    expect(await exited).toEqual([0, null]);
+    expect(readFileSync(oldAdmissionPath)).toEqual(oldAdmission);
+    expect(readFileSync(ownerPath)).toEqual(Buffer.from(JSON.stringify(owner)));
+    expect(readFileSync(reservation)).toEqual(oldReservation);
+    replacePolicy(Buffer.concat([quiesced, Buffer.from('\n')]));
+    await expect(claim()).rejects.toThrow('written-task-policy-changed');
+    expect(readFileSync(ownerPath)).toEqual(Buffer.from(JSON.stringify(owner)));
+    expect(readFileSync(reservation)).toEqual(oldReservation);
+    replacePolicy(quiesced);
+    const childPath = fileURLToPath(
+      new URL('./temporal/task-policy-handoff-worker.mjs', import.meta.url),
+    );
+    const reservationHash = digest(oldReservation);
+    const settings = JSON.parse(readFileSync(settingsPath, 'utf8')) as object;
+    async function resumeWorker(id: string, run: () => Promise<void>) {
+      const nextSettings = join(root, id + '.json');
+      writeFileSync(
+        nextSettings,
+        JSON.stringify({
+          ...settings,
+          handoff: {
+            id,
+            execution,
+            root,
+            reservation,
+            reservationHash,
+            registration: f.registration,
+            profile: f.profile,
+          },
+        }),
+        { mode: 0o600 },
+      );
+      const child = fork(childPath, [nextSettings], { silent: true });
+      let diagnostics = '';
+      child.stderr?.on('data', (chunk: Buffer) => {
+        diagnostics += chunk.toString();
+      });
+      const exit = once(child, 'exit');
+      try {
+        const ready = (
+          (await Promise.race([
+            once(child, 'message'),
+            exit.then(() => {
+              throw new Error('handoff Worker exited: ' + diagnostics);
+            }),
+          ])) as unknown[]
+        )[0];
+        expect(ready).toEqual({ pid: child.pid, policy: 2, owner: id, reservationHash });
+        expect(JSON.parse(readFileSync(ownerPath, 'utf8')) as unknown).toEqual({
+          ...owner,
+          pid: child.pid,
+          id,
+        });
+        expect(readFileSync(oldAdmissionPath)).toEqual(oldAdmission);
+        expect(readFileSync(reservation)).toEqual(oldReservation);
+        await run();
+        child.send('stop');
+        expect(await exit).toEqual([0, null]);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGTERM');
+          await exit;
+        }
+      }
+    }
+    await resumeWorker('policy-successor', async () => {
+      expect(await handle.query('handoffWritten')).toBe(true);
+      expect(readFileSync(policy)).toEqual(quiesced);
+      const snapshotPath = join(dispatchDirectory, 'policy-' + digest(quiesced));
+      writeFileSync(snapshotPath, quiesced, { mode: 0o600, flag: 'wx' });
+      const incomplete = inventory([retired]);
+      expect(() =>
+        changeTaskDispatchPolicy({
+          ...transition,
+          readerInventory: incomplete,
+          upgrade: upgraded,
+        }),
+      ).toThrow('task-dispatch-policy-readers');
+      const legacy = execFile(
+        process.execPath,
+        [
+          '-e',
+          "const p=require('node:fs').readFileSync(process.argv[1],'utf8'); if(JSON.parse(p).schemaVersion!==2)process.exit(1); console.log('ready'); setInterval(()=>{},1000);",
+          policy,
+        ],
+        { cwd: linked },
+      );
+      const exited = once(legacy, 'exit');
+      try {
+        await Promise.race([
+          once(legacy.stdout!, 'data'),
+          exited.then(() => {
+            throw new Error('linked legacy reader exited before readiness');
+          }),
+        ]);
+        transition.readerInventory = inventory([
+          retired,
+          { workspace: linked, retiredReaders: [] },
+        ]);
+        expect(() => changeTaskDispatchPolicy({ ...transition, upgrade: upgraded })).toThrow(
+          'task-dispatch-policy-live-reader',
+        );
+        transition.readerInventory = inventory([
+          retired,
+          { workspace: linked, retiredReaders: [legacy.pid!] },
+        ]);
+        expect(() => changeTaskDispatchPolicy({ ...transition, upgrade: upgraded })).toThrow(
+          'task-dispatch-policy-readers',
+        );
+        expect(readFileSync(policy)).toEqual(quiesced);
+      } finally {
+        legacy.kill();
+        await exited;
+      }
+      const external = join(f.root, 'outside-worktrees');
+      const launcher = join(external, 'examples', 'temporal-host', 'worker.mjs');
+      const registered = join(external, 'registration.json');
+      mkdirSync(dirname(launcher), { recursive: true, mode: 0o700 });
+      writeFileSync(registered, JSON.stringify({ registration: { workspaceRoot: linked } }), {
+        mode: 0o600,
+      });
+      writeFileSync(
+        join(external, 'worker.json'),
+        JSON.stringify({ projects: [{ file: registered }] }),
+        { mode: 0o600 },
+      );
+      writeFileSync(launcher, 'console.log("ready"); setInterval(() => {}, 1000);');
+      const externalReader = execFile(process.execPath, [launcher, '--run', external], {
+        cwd: external,
+      });
+      const externalExit = once(externalReader, 'exit');
+      try {
+        await Promise.race([
+          once(externalReader.stdout!, 'data'),
+          externalExit.then(() => {
+            throw new Error('external reader exited before readiness');
+          }),
+        ]);
+        transition.readerInventory = inventory([
+          retired,
+          { workspace: linked, retiredReaders: [] },
+        ]);
+        expect(() => changeTaskDispatchPolicy({ ...transition, upgrade: upgraded })).toThrow(
+          'task-dispatch-policy-live-reader',
+        );
+        writeFileSync(registered, JSON.stringify({ registration: { workspaceRoot: external } }));
+        expect(() => changeTaskDispatchPolicy({ ...transition, upgrade: upgraded })).toThrow(
+          'task-dispatch-policy-reader-observer',
+        );
+        expect(readFileSync(policy)).toEqual(quiesced);
+      } finally {
+        externalReader.kill();
+        await externalExit;
+      }
+      transition.readerInventory = inventory([
+        retired,
+        { workspace: linked, retiredReaders: [legacy.pid!, externalReader.pid!] },
+      ]);
+      const kill = process.kill;
+      const inspect = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+        if (pid === owner.pid && signal === 0)
+          throw Object.assign(new Error('fixture process inspection denied'), { code: 'EPERM' });
+        return kill(pid, signal);
+      });
+      try {
+        expect(() => changeTaskDispatchPolicy({ ...transition, upgrade: upgraded })).toThrow(
+          'fixture process inspection denied',
+        );
+        expect(readFileSync(policy)).toEqual(quiesced);
+      } finally {
+        inspect.mockRestore();
+      }
+      expect(changeTaskDispatchPolicy({ ...transition, upgrade: upgraded })).toEqual({
+        sha256: digest(upgraded),
+        bytes: upgraded.length,
+      });
+      expect(
+        reopenTaskDispatch(dispatchDirectory, f.workspace, {
+          sha256: digest(upgraded),
+          bytes: upgraded.length,
+        }),
+      ).toEqual({ sha256: digest(upgraded), bytes: upgraded.length });
+      expect(quiesceTaskDispatch(dispatchDirectory)).toEqual({ status: 'quiesced', pending: [] });
+      expect(() => changeTaskDispatchPolicy(transition)).toThrow('task-dispatch-policy-worker');
+      const refused = fork(childPath, [settingsPath], { silent: true });
+      expect(await once(refused, 'exit')).toEqual([1, null]);
+      expect(await handle.query('handoffWritten')).toBe(true);
+    });
+    expect(changeTaskDispatchPolicy(transition)).toEqual(execution.compatibilityPolicy);
+    expect(readFileSync(policy)).toEqual(quiesced);
+    await resumeWorker('policy-rollback-owner', async () => {
+      await handle.signal('handoffResume');
+      await handle.signal('handoffFinish');
+      expect(await handle.result()).toEqual({ runId, reservationHash });
+    });
+    expect(readFileSync(oldAdmissionPath)).toEqual(oldAdmission);
+    expect(readFileSync(reservation)).toEqual(oldReservation);
+    expect((await handle.describe()).runId).toBe(runId);
+  } finally {
+    if (old.exitCode === null && old.signalCode === null) {
+      old.kill('SIGTERM');
+      await exited;
+    }
+    await environment.teardown();
+  }
 }, 60_000);
