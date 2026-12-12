@@ -70,6 +70,7 @@ const publicGuides = [
   'package/docs/current-chat/requirements.md',
   'package/docs/design/api-contract.md',
   'package/docs/quality/agent-workflow-contracts.md',
+  'package/docs/temporal-operation.md',
   'package/docs/temporal-sdk.md',
 ];
 

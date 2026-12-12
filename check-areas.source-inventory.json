@@ -691,6 +691,10 @@
       "owner": "workflow"
     },
     {
+      "path": "tests/temporal/agentAutonomyBaseline.test.ts",
+      "owner": "workflow"
+    },
+    {
       "path": "tests/temporal/arbitration.test.ts",
       "owner": "workflow"
     },
@@ -815,7 +819,31 @@
       "owner": "workflow"
     },
     {
+      "path": "tests/temporal/pinnedPreparedTaskSource.test.ts",
+      "owner": "workflow"
+    },
+    {
       "path": "tests/temporal/preparation.test.ts",
+      "owner": "workflow"
+    },
+    {
+      "path": "tests/temporal/preparedCheckExecutor.test.ts",
+      "owner": "workflow"
+    },
+    {
+      "path": "tests/temporal/preparedExecutorMessage.test.ts",
+      "owner": "workflow"
+    },
+    {
+      "path": "tests/temporal/preparedHostChannel.test.ts",
+      "owner": "workflow"
+    },
+    {
+      "path": "tests/temporal/preparedSuccessorDelivery.test.ts",
+      "owner": "workflow"
+    },
+    {
+      "path": "tests/temporal/preparedSuccessorRoster.test.ts",
       "owner": "workflow"
     },
     {

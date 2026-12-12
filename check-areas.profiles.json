@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
   "baseline": {
-    "rootFiles": 265,
-    "workflowOwnedRootFiles": 260,
+    "rootFiles": 272,
+    "workflowOwnedRootFiles": 267,
     "harness2OwnedRootFiles": 1,
-    "standaloneFiles": 85,
+    "standaloneFiles": 92,
     "toolingFiles": 4
   },
   "temporal": {
@@ -33,6 +33,7 @@
       {
         "id": "workflows",
         "files": [
+          "tests/temporal/agentAutonomyBaseline.test.ts",
           "tests/temporal/auditWorkflow.test.ts",
           "tests/temporal/controlledReader.test.ts",
           "tests/temporal/finalizationWorkflow.test.ts",
@@ -44,7 +45,13 @@
           "tests/temporal/taskHumanWorkflow.test.ts"
         ],
         "command": "yarn test:areas:workflows",
-        "resources": ["vitest.temporal.config.mjs", "check-areas.profiles.json"],
+        "resources": [
+          "vitest.temporal.config.mjs",
+          "check-areas.profiles.json",
+          "docs/evidence/agent-autonomy-baseline/scenario.json",
+          "docs/evidence/agent-autonomy-baseline/repairable.txt",
+          "docs/evidence/agent-autonomy-baseline/blocked.txt"
+        ],
         "env": ["Standalone package dependencies"],
         "output": [
           "tmp/check-areas/temporal-workflows/junit.xml",
@@ -58,6 +65,7 @@
         "files": [
           "tests/temporal/backup.test.ts",
           "tests/temporal/legacyArchive.test.ts",
+          "tests/temporal/preparedHostChannel.test.ts",
           "tests/temporal/readerStatus.test.ts",
           "tests/temporal/retention.test.ts",
           "tests/temporal/taskBackendClient.test.ts",
@@ -95,7 +103,12 @@
           "tests/temporal/nativeQuestion.test.ts",
           "tests/temporal/nativeWorkspace.test.ts",
           "tests/temporal/observedLoad.test.ts",
+          "tests/temporal/pinnedPreparedTaskSource.test.ts",
           "tests/temporal/preparation.test.ts",
+          "tests/temporal/preparedCheckExecutor.test.ts",
+          "tests/temporal/preparedExecutorMessage.test.ts",
+          "tests/temporal/preparedSuccessorDelivery.test.ts",
+          "tests/temporal/preparedSuccessorRoster.test.ts",
           "tests/temporal/progressAudit.test.ts",
           "tests/temporal/reader.test.ts",
           "tests/temporal/readerAuthority.test.ts",
@@ -399,6 +412,7 @@
       {
         "id": "temporal",
         "files": [
+          "tests/temporal/agentAutonomyBaseline.test.ts",
           "tests/temporal/arbitration.test.ts",
           "tests/temporal/arbitrationPolicy.test.ts",
           "tests/temporal/artifacts.test.ts",
@@ -425,7 +439,13 @@
           "tests/temporal/nativeQuestion.test.ts",
           "tests/temporal/nativeWorkspace.test.ts",
           "tests/temporal/observedLoad.test.ts",
+          "tests/temporal/pinnedPreparedTaskSource.test.ts",
           "tests/temporal/preparation.test.ts",
+          "tests/temporal/preparedCheckExecutor.test.ts",
+          "tests/temporal/preparedExecutorMessage.test.ts",
+          "tests/temporal/preparedHostChannel.test.ts",
+          "tests/temporal/preparedSuccessorDelivery.test.ts",
+          "tests/temporal/preparedSuccessorRoster.test.ts",
           "tests/temporal/progressAudit.test.ts",
           "tests/temporal/reader.test.ts",
           "tests/temporal/readerAuthority.test.ts",
@@ -485,7 +505,14 @@
         ],
         "coverageInclude": ["src/**/*.ts"],
         "command": "yarn test:repo:temporal",
-        "resources": ["vitest.config.ts", "scripts/check-area-config.mjs", "tsconfig.test.json"],
+        "resources": [
+          "vitest.config.ts",
+          "scripts/check-area-config.mjs",
+          "tsconfig.test.json",
+          "docs/evidence/agent-autonomy-baseline/scenario.json",
+          "docs/evidence/agent-autonomy-baseline/repairable.txt",
+          "docs/evidence/agent-autonomy-baseline/blocked.txt"
+        ],
         "env": ["Monorepository dependencies; existing native-tool prerequisites stay unchanged"],
         "output": [
           "tmp/check-areas/workflow.temporal/junit.xml",
@@ -737,6 +764,18 @@
     }
   ],
   "supplementalProfiles": [
+    {
+      "id": "workflow.node.budget-host",
+      "cwd": ".",
+      "command": "node --test tests/temporal/budgetHost.test.mjs",
+      "config": null,
+      "files": ["tests/temporal/budgetHost.test.mjs"],
+      "resources": ["tests/temporal/budgetHost.mjs", "tests/temporal/budgetOwner.mjs"],
+      "env": [],
+      "output": ["stdout TAP"],
+      "limits": "Exercises shutdown ordering and error propagation with a simulated host. Live SDK checks require the separate budget-live run.",
+      "status": "registered"
+    },
     {
       "id": "workflow.node.history-sources",
       "cwd": ".",

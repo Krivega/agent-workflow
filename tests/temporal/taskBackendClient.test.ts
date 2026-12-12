@@ -1,6 +1,9 @@
 import { Client, Connection, WorkflowClient } from '@temporalio/client';
 import { defaultPayloadConverter } from '@temporalio/common';
+import { historyFromJSON } from '@temporalio/common/proto-utils';
+import proto from '@temporalio/proto';
 import { execFileSync } from 'node:child_process';
+import { inspect } from 'node:util';
 import {
   chmodSync,
   mkdirSync,
@@ -43,6 +46,7 @@ import { controlTaskExecution, makeTaskExecutionCommand } from '../../src/client
 import { localTaskKey } from '../../src/policy/localTask.js';
 
 afterEach(() => vi.restoreAllMocks());
+const { EventType, ContinueAsNewInitiator } = proto.temporal.api.enums.v1;
 const dispatchEndpoint: TaskDispatchEndpoint = {
   url: 'https://127.0.0.1:1/',
   ca: '/fixture/ca',
@@ -191,7 +195,10 @@ describe('SDK and Worker task backend gates', () => {
       fetchHistory: async () => ({
         events: [
           {
+            eventId: 1,
+            eventType: EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
             workflowExecutionStartedEventAttributes: {
+              originalExecutionRunId: runId,
               firstExecutionRunId: runId,
               workflowType: { name: workflowType },
               taskQueue: { name: f.route.taskQueue },
@@ -235,6 +242,76 @@ describe('SDK and Worker task backend gates', () => {
     });
     await expect(replay()).rejects.toThrow('retained route temporarily unavailable');
     expect(closes[1]).not.toHaveBeenCalled();
+    const conflict = join(
+      f.home,
+      'backend-assignments',
+      '.prepared-' + project.projectId.toLowerCase(),
+      'archive-' + taskId.toLowerCase(),
+    );
+    mkdirSync(conflict, { recursive: true });
+    await expect(second?.result()).rejects.toThrow('task-dispatch-origin-unknown');
+    await expect(replay()).rejects.toThrow('task-dispatch-origin-unknown');
+    rmSync(conflict, { recursive: true });
+    const deferred = current.workflow.getHandle(workflowId, runId);
+    const failure = new Error('private earlier result', { cause: new Error('private details') });
+    result.mockRejectedValueOnce(failure);
+    await expect(deferred.result()).rejects.toBe(failure);
+    const conflictOnClose = () =>
+      open.mockImplementationOnce((options) => {
+        const connection = make(options);
+        const close = connection.close.bind(connection);
+        vi.spyOn(connection, 'close').mockImplementation(async () => {
+          await close();
+          mkdirSync(conflict, { recursive: true });
+        });
+        return connection;
+      });
+    async function expectUnavailable(operation: Promise<unknown>) {
+      await expect(operation).rejects.toMatchObject({
+        message: 'task-dispatch-origin-unknown',
+        status: 'unknown',
+        workflowId,
+      });
+      const error = await operation.catch((cause: unknown) => cause);
+      expect(inspect(error, { depth: null })).not.toMatch(
+        /private earlier result|private details/u,
+      );
+    }
+    const failHistory = () =>
+      getHandle.mockReturnValueOnce({
+        fetchHistory: async () => {
+          throw failure;
+        },
+      } as never);
+    failHistory();
+    await expect(deferred.result()).rejects.toBe(failure);
+    failHistory();
+    conflictOnClose();
+    await expectUnavailable(deferred.result());
+    rmSync(conflict, { recursive: true });
+    const fresh = { ...f.client, workflow: { getHandle: native } } as unknown as Client;
+    bindTaskBackendClient(fresh, f.registration);
+    const freshReplay = () =>
+      replayTaskBackendStart(fresh, f.input, workflowId, workflowType, [f.input]);
+    failHistory();
+    await expect(freshReplay()).rejects.toBe(failure);
+    failHistory();
+    conflictOnClose();
+    await expectUnavailable(freshReplay());
+    rmSync(conflict, { recursive: true });
+    // The shared route stays open when a later history read fails.
+    getHandle.mockReturnValueOnce({
+      fetchHistory: async () => {
+        mkdirSync(conflict, { recursive: true });
+        throw failure;
+      },
+    } as never);
+    await expectUnavailable(replay());
+    rmSync(conflict, { recursive: true });
+    conflictOnClose();
+    result.mockRejectedValueOnce(failure);
+    await expectUnavailable(deferred.result());
+    rmSync(conflict, { recursive: true });
     await expect(second?.result()).resolves.toBe('observed');
     await first?.client.connection.close();
     await closeTaskBackendReadContext(current);
@@ -443,7 +520,14 @@ describe('SDK and Worker task backend gates', () => {
               ? []
               : [
                   {
+                    eventId: 1,
+                    eventType: EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
                     workflowExecutionStartedEventAttributes: {
+                      originalExecutionRunId: runId,
+                      initiator:
+                        runId === 'first'
+                          ? undefined
+                          : ContinueAsNewInitiator.CONTINUE_AS_NEW_INITIATOR_WORKFLOW,
                       workflowType: { name: workflowType },
                       taskQueue: { name: route.taskQueue },
                       firstExecutionRunId:
@@ -462,7 +546,10 @@ describe('SDK and Worker task backend gates', () => {
                   ...(runId === 'first' || scenario === 'intermediate-update'
                     ? [
                         {
+                          eventId: 2,
+                          eventType: EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW,
                           workflowExecutionContinuedAsNewEventAttributes: {
+                            input: { payloads: args.map(convert) },
                             newExecutionRunId:
                               scenario === 'cycle'
                                 ? 'first'
@@ -835,5 +922,233 @@ describe('SDK and Worker task backend gates', () => {
     bindTaskBackendClient(f.client, { ...f.registration, taskBackend: 'required' });
     await expect(startPreparation(f.client, f.input, 'queue')).rejects.toThrow();
     expect(f.start).not.toHaveBeenCalled();
+  });
+});
+
+describe('Continue-As-New evidence from the retained SDK histories', () => {
+  function pair() {
+    function load(index: string) {
+      const path = new URL(
+        `./histories/task-execution-sdk-20261029/can-${index}-history.json`,
+        import.meta.url,
+      );
+      return historyFromJSON(JSON.parse(readFileSync(path, 'utf8')) as unknown).events!;
+    }
+    const first = load('001'),
+      second = load('002');
+    const start = first[0]!.workflowExecutionStartedEventAttributes!;
+    const close = first.at(-1)!.workflowExecutionContinuedAsNewEventAttributes!;
+    const next = second[0]!.workflowExecutionStartedEventAttributes!;
+    const workflowId = start.workflowId!,
+      runId = start.firstExecutionRunId!,
+      nextId = close.newExecutionRunId!;
+    const route = {
+      address: '127.0.0.1:7233',
+      namespace: 'default',
+      taskQueue: start.taskQueue!.name!,
+    };
+    const workflowType = start.workflowType!.name!;
+    const args = start.input!.payloads!.map((payload) =>
+      defaultPayloadConverter.fromPayload(payload),
+    );
+    const origin = { runId, route, workflowType, argumentsHash: digest(JSON.stringify(args)) };
+    const description = (name: string, id = runId, firstRunId = runId) => ({
+      workflowId,
+      runId: id,
+      type: workflowType,
+      taskQueue: route.taskQueue,
+      status: { name },
+      raw: { workflowExecutionInfo: { firstRunId } },
+    });
+    const describeFirst = vi.fn(async () => description('CONTINUED_AS_NEW'));
+    const describeNext = vi.fn(async () => description('COMPLETED', nextId));
+    const getHandle = vi.fn((_id: string, run: string) => {
+      if (run === runId)
+        return { describe: describeFirst, fetchHistory: async () => ({ events: first }) };
+      expect(run).toBe(nextId);
+      return {
+        describe: describeNext,
+        fetchHistory: async () => ({ events: second }),
+      };
+    });
+    const client = {
+      workflow: { getHandle },
+      options: { namespace: route.namespace },
+      connection: { options: { address: route.address } },
+    } as unknown as Client;
+    const check = vi.fn(async () => {});
+    const follow = (originOnly = false, stop?: string) =>
+      followTaskBackendRuns(client, workflowId, origin, check, originOnly, stop);
+    return {
+      first,
+      second,
+      start,
+      close,
+      next,
+      runId,
+      nextId,
+      description,
+      describeFirst,
+      describeNext,
+      getHandle,
+      check,
+      follow,
+    };
+  }
+
+  it('follows the recorded edge and checks the two received arguments against the preceding Run', async () => {
+    const f = pair();
+    expect((await f.follow()).description.runId).toBe(f.nextId);
+    expect(f.check).toHaveBeenLastCalledWith(
+      f.close.input!.payloads!.map((payload) => defaultPayloadConverter.fromPayload(payload)),
+      f.runId,
+    );
+  });
+
+  it('rejects a conflicting described root even when checking only the origin', async () => {
+    const f = pair();
+    f.describeFirst.mockResolvedValue(f.description('CONTINUED_AS_NEW', f.runId, 'other'));
+    await expect(f.follow(true)).rejects.toThrow('task-start-origin-unknown');
+    expect(f.check).not.toHaveBeenCalled();
+  });
+
+  it('checks the described root of the selected successor even at the end of a prefix', async () => {
+    const f = pair();
+    f.describeNext.mockResolvedValue(f.description('COMPLETED', f.nextId, f.nextId));
+    await expect(f.follow(false, f.nextId)).rejects.toThrow('task-start-origin-unknown');
+    expect(f.check).toHaveBeenCalledOnce();
+  });
+
+  it('checks the described root again when confirming a concurrent transition', async () => {
+    const f = pair();
+    f.describeFirst
+      .mockResolvedValueOnce(f.description('RUNNING'))
+      .mockResolvedValueOnce(f.description('CONTINUED_AS_NEW', f.runId, 'other'));
+    await expect(f.follow()).rejects.toThrow('task-start-origin-unknown');
+    expect(f.getHandle).toHaveBeenCalledOnce();
+  });
+
+  it('still checks the primary history when the described root is empty', async () => {
+    const f = pair();
+    f.describeNext.mockResolvedValue(f.description('COMPLETED', f.nextId, ''));
+    expect((await f.follow()).description.runId).toBe(f.nextId);
+    f.next.firstExecutionRunId = 'other';
+    await expect(f.follow()).rejects.toThrow('task-start-origin-unknown');
+  });
+
+  const conflicts: Record<string, (f: ReturnType<typeof pair>) => void> = {
+    'missing sent input': ({ close }) => {
+      close.input = null;
+    },
+    'missing received input': ({ next }) => {
+      next.input = null;
+    },
+    'reordered input': ({ next }) => {
+      next.input!.payloads!.reverse();
+    },
+    metadata: ({ next }) => {
+      next.input!.payloads![1]!.metadata!.extra = Buffer.from('other');
+    },
+    'different bytes of equal JSON': ({ next }) => {
+      const payload = next.input!.payloads![1]!;
+      payload.data = Buffer.concat([payload.data!, Buffer.from(' ')]);
+    },
+    'other workflow': ({ next }) => {
+      next.workflowId = 'other';
+    },
+    reset: ({ next }) => {
+      next.originalExecutionRunId = 'other';
+    },
+    'different root Run': ({ start }) => {
+      start.originalExecutionRunId = 'other';
+    },
+    'missing backlink': ({ next }) => {
+      next.continuedExecutionRunId = '';
+    },
+    retry: ({ next }) => {
+      next.initiator = ContinueAsNewInitiator.CONTINUE_AS_NEW_INITIATOR_RETRY;
+    },
+    'cron close': ({ close }) => {
+      close.initiator = ContinueAsNewInitiator.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE;
+    },
+    'wrong start event': ({ second }) => {
+      second[0]!.eventId = second[1]!.eventId!;
+    },
+    'wrong start type': ({ second }) => {
+      second[0]!.eventType = EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED;
+    },
+    'truncated history': ({ first }) => {
+      first.splice(1, 1);
+    },
+    'wrong close event': ({ first }) => {
+      first.at(-1)!.eventType = EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED;
+    },
+    'missing close attributes': ({ first }) => {
+      first.at(-1)!.workflowExecutionContinuedAsNewEventAttributes = null;
+    },
+    'non-final transition': (f) => {
+      f.first.push(f.first[1]!);
+      f.describeFirst.mockResolvedValue(f.description('RUNNING'));
+    },
+    'other queue': ({ close }) => {
+      close.taskQueue!.name = 'other';
+    },
+    'other type': ({ next }) => {
+      next.workflowType!.name = 'other';
+    },
+    'conflicting status': (f) => {
+      f.describeFirst.mockResolvedValue(f.description('FAILED'));
+    },
+    'still open': (f) => {
+      f.describeFirst.mockResolvedValue(f.description('RUNNING'));
+    },
+    'changed description': (f) => {
+      f.describeFirst
+        .mockResolvedValueOnce(f.description('RUNNING'))
+        .mockResolvedValue(f.description('CONTINUED_AS_NEW', 'other'));
+    },
+    'missing close': ({ first }) => {
+      first.pop();
+    },
+  };
+  it.each(Object.entries(conflicts))(
+    'rejects %s before checking the successor arguments',
+    async (_name, change) => {
+      const f = pair();
+      change(f);
+      await expect(f.follow()).rejects.toThrow('task-start-origin-unknown');
+      expect(f.check.mock.calls.length).toBeLessThan(2);
+    },
+  );
+
+  it('accepts an absent input on both sides only when the next Run also takes no arguments', async () => {
+    const f = pair();
+    f.close.input = null;
+    f.next.input = null;
+    expect((await f.follow()).description.runId).toBe(f.nextId);
+    expect(f.check).toHaveBeenLastCalledWith([], f.runId);
+  });
+
+  it.each(['RUNNING', 'PAUSED'])(
+    'confirms a transition after an earlier %s description',
+    async (name) => {
+      const f = pair();
+      f.describeFirst.mockResolvedValueOnce(f.description(name));
+      expect((await f.follow()).description.runId).toBe(f.nextId);
+      expect(f.describeFirst).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('limits proof to the requested prefix and never substitutes a different endpoint', async () => {
+    const f = pair();
+    f.next.input = null;
+    expect((await f.follow(true)).description.runId).toBe(f.runId);
+    expect((await f.follow(false, f.runId)).description.runId).toBe(f.runId);
+    expect(f.getHandle.mock.calls.map(([, run]) => run)).toEqual([f.runId, f.runId]);
+    await expect(f.follow(false, f.nextId)).rejects.toThrow('task-start-origin-unknown');
+    await expect(pair().follow(false, 'unreachable')).rejects.toThrow(
+      'task-dispatch-origin-conflict',
+    );
+    await expect(f.follow(true, f.nextId)).rejects.toThrow('task-dispatch-origin-conflict');
   });
 });

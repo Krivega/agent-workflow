@@ -8,7 +8,7 @@ import type { PreparationInput } from '../contracts/preparation.js';
 
 export async function startPreparation(client: Client, value: unknown, taskQueue: string) {
   const input = parsePreparation(value);
-  requireClientTaskBackend(client, input, taskQueue);
+  requireClientTaskBackend(client, input, taskQueue, 'PreparationWorkflow');
   const handle = await startOnTaskBackend<typeof PreparationWorkflow>(
     client,
     input,

@@ -406,12 +406,16 @@ function h03Fixture(mode = 'accepted') {
           return models.answerReader(...args);
         },
       } as unknown as typeof sdk.models;
+      let closing = false;
       return {
+        identity: 'test-host',
         taskAdmissionsDirectory: null,
+        isClosing: () => closing,
         runUntil: async <T>(run: () => Promise<T>) => {
           try {
             return await run();
           } finally {
+            closing = true;
             const state = gate.inspect(input);
             const revision = await controls.freezeReader(input, state.permit);
             await controls.stopReader(input, state.permit, revision);

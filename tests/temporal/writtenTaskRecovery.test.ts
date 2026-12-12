@@ -127,6 +127,24 @@ async function fixture() {
   };
 }
 describe('post-write Worker replacement', { timeout: 20000 }, () => {
+  it('rejects conflicting queues before contacting Temporal or replacing the former owner', async () => {
+    const v = await fixture();
+    const owner = join(v.root, 'host-owner');
+    const before = readFileSync(owner);
+    Object.assign(v.f.registration, {
+      taskDispatch: {
+        url: 'https://localhost/',
+        ca: '/unused',
+        cert: '/unused',
+        key: '/unused',
+        serverFingerprint: 'a'.repeat(64),
+        roleQueues: { ReviewWorkflow: 'q.control' },
+      },
+    });
+    await expect(v.host()).rejects.toThrow('task-dispatch-role-queue');
+    expect(v.getHandle).not.toHaveBeenCalled();
+    expect(readFileSync(owner)).toEqual(before);
+  });
   it('reconciles a timed-out write against the original accepted native turn without transferring its grant', async () => {
     const v = await fixture();
     const savedOwner = readFileSync(join(v.root, 'host-owner'));
@@ -261,16 +279,27 @@ describe('post-write Worker replacement', { timeout: 20000 }, () => {
     const v = await fixture(),
       op = join(v.root, 'host-owner'),
       former = readFileSync(op);
+    const unstarted = vi.fn();
     const factory = vi
       .spyOn(Worker, 'create')
+      .mockResolvedValueOnce({ run: unstarted } as unknown as Worker)
       .mockRejectedValueOnce(new Error('SDK startup failed'));
     await expect(v.host()).rejects.toThrow('SDK startup failed');
+    expect(unstarted).not.toHaveBeenCalled();
     expect(readFileSync(op)).toEqual(former);
     let stop!: () => void;
     const ended = new Promise<void>((resolve) => {
       stop = resolve;
     });
-    factory.mockResolvedValue({ run: () => ended, shutdown: () => stop() } as Worker);
+    let state = 'RUNNING';
+    factory.mockResolvedValue({
+      run: () => ended,
+      getState: () => state,
+      shutdown: () => {
+        state = 'STOPPED';
+        stop();
+      },
+    } as Worker);
     const host = await v.host();
     const workers = factory.mock.calls.map(([options]: [WorkerOptions]) => options);
     const acts = workers.at(-1)!.activities as LocalTaskActivities;

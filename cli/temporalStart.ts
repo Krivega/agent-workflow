@@ -20,7 +20,11 @@ import {
 const inputFlag = '--temporal-input';
 const registrationFlag = '--temporal-registration';
 const previewFlag = '--preview-digest';
+const hostFlag = '--prepared-host';
+const inputHashFlag = '--input-hash';
 const approvalFlag = '--template-approval';
+const receiptFlag = '--start-receipt';
+const disputed = 'task-dispatch-origin-unknown';
 const workflowFlag = '--workflow-id';
 
 export function isTemporalTaskChat(args: readonly string[]) {
@@ -28,7 +32,9 @@ export function isTemporalTaskChat(args: readonly string[]) {
     taskChatHelpRequested(args) ||
     ['prepare-template', 'preview', 'status', 'result'].includes(args[0]!) ||
     (args[0] === 'start' &&
-      args.some((arg) => [inputFlag, registrationFlag, previewFlag, approvalFlag].includes(arg)))
+      args.some((arg) =>
+        [inputFlag, registrationFlag, previewFlag, approvalFlag, hostFlag].includes(arg),
+      ))
   );
 }
 
@@ -100,9 +106,15 @@ function temporalReason(cause: unknown) {
   return 'task-chat-temporal-failed';
 }
 
-function readCommand(action: 'status' | 'result', workflowId: string, registration: string) {
+function readCommand(
+  action: 'status' | 'result',
+  workflowId: string,
+  registration: string,
+  receipt?: string,
+) {
   const quoted = `'${registration.replaceAll("'", "'\\''")}'`;
-  return `agent-workflow task-chat ${action} --workflow-id ${workflowId} --temporal-registration ${quoted}`;
+  const selection = receipt === undefined ? '' : ` ${receiptFlag} ${receipt}`;
+  return `agent-workflow task-chat ${action} --workflow-id ${workflowId} --temporal-registration ${quoted}${selection}`;
 }
 
 function runningGuidance(phase: string, nextStatus: string) {
@@ -134,11 +146,53 @@ export async function runTemporalTaskChat(
       reading || action === 'start' || action === 'preview' || action === 'prepare-template',
       'task-chat-action-required',
     );
+    const host = args.includes(hostFlag);
+    if (host)
+      requireWorkflow(
+        (action === 'preview' || action === 'start') &&
+          args.indexOf(hostFlag) === args.lastIndexOf(hostFlag),
+        'task-chat-temporal-input-required',
+      );
+    if (host && args.includes(inputHashFlag)) {
+      const flags = [workflowFlag, inputHashFlag];
+      if (action === 'start') flags.push(previewFlag);
+      const values = options(
+        args.filter((arg) => arg !== hostFlag),
+        flags,
+        'task-chat-temporal-input-required',
+        action === 'start' ? [approvalFlag] : [],
+      );
+      const workflowId = values.get(workflowFlag)!;
+      const inputHash = values.get(inputHashFlag)!;
+      const approvalPath = values.get(approvalFlag);
+      const { requestInheritedPreparedChat } = await import('@krivega/agent-workflow/local-task');
+      const result = await requestInheritedPreparedChat(
+        action === 'preview'
+          ? { action, workflowId, inputHash }
+          : {
+              action: 'start',
+              workflowId,
+              inputHash,
+              previewDigest: values.get(previewFlag)!,
+              ...(approvalPath !== undefined && {
+                templateApproval: controlRef(
+                  JSON.parse(
+                    privateConfigBytes(resolve(root, approvalPath)).toString('utf8'),
+                  ) as unknown,
+                ),
+              }),
+            },
+      );
+      if (result.status === 'accepted' || result.status === 'unknown')
+        submitted = result.workflowId;
+      write(JSON.stringify({ ...result, backend: 'temporal', next_action: null }));
+      return result.status === 'accepted' || result.status === 'preview' ? 0 : 1;
+    }
     const values = options(
-      args,
+      host ? args.filter((arg) => arg !== hostFlag) : args,
       reading ? [workflowFlag, registrationFlag] : [inputFlag, registrationFlag],
       reading ? 'task-chat-temporal-read-input-required' : 'task-chat-temporal-input-required',
-      action === 'start' ? [previewFlag, approvalFlag] : [],
+      reading ? [receiptFlag] : action === 'start' ? [previewFlag, approvalFlag] : [],
     );
     const previewDigest = values.get(previewFlag);
     requireWorkflow(
@@ -159,14 +213,48 @@ export async function runTemporalTaskChat(
     const settings = JSON.parse(settingsBytes.toString('utf8')) as unknown;
     if (reading) {
       const workflowId = values.get(workflowFlag)!;
+      const receipt = values.get(receiptFlag);
       const { readPreparedLocalTask } = await import('@krivega/agent-workflow/task-execution');
       const archived = hasArchive
         ? await (
             await import('@krivega/agent-workflow/local-task')
-          ).readDispatchedLocalTask(root, settings, workflowId, action)
+          ).readDispatchedLocalTask(root, settings, workflowId, action, undefined, receipt)
         : undefined;
       const observation =
-        archived ?? (await readPreparedLocalTask(root, settings, workflowId, action));
+        archived ?? (await readPreparedLocalTask(root, settings, workflowId, action, receipt));
+      // An older SDK can ignore extra arguments. Never expose its unpinned result.
+      if (
+        observation.status === 'unknown' ||
+        (receipt !== undefined &&
+          (observation.status !== 'incomplete' || observation.receipt !== receipt))
+      ) {
+        const reason = observation.status === 'unknown' ? observation.reason : disputed;
+        const local =
+          observation.status === 'unknown' &&
+          observation.reason === 'task-prepared-history-unknown' &&
+          observation.workflowId === workflowId &&
+          (receipt === undefined || observation.receipt === receipt)
+            ? {
+                receipt: observation.receipt,
+                runId: observation.runId,
+                revoked: observation.revoked,
+                revocation: observation.revocation,
+              }
+            : {};
+        write(
+          JSON.stringify({ status: 'unknown', reason, workflowId, ...local, next_action: null }),
+        );
+        return 1;
+      }
+      if (observation.status === 'incomplete') {
+        write(
+          JSON.stringify({
+            ...observation,
+            next_action: readCommand('status', workflowId, registrationPath, observation.receipt),
+          }),
+        );
+        return 1;
+      }
       write(
         JSON.stringify({
           ...observation,
@@ -176,14 +264,12 @@ export async function runTemporalTaskChat(
                   observation.phase,
                   readCommand('status', workflowId, registrationPath),
                 )
-              : observation.status === 'unknown'
-                ? readCommand('status', workflowId, registrationPath)
-                : action === 'status'
-                  ? readCommand('result', workflowId, registrationPath)
-                  : null,
+              : action === 'status'
+                ? readCommand('result', workflowId, registrationPath)
+                : null,
         }),
       );
-      return observation.status === 'unknown' ? 1 : 0;
+      return 0;
     }
     const inputPath = resolve(root, values.get(inputFlag)!);
     const inputBytes = readPrivateFile(inputPath);
@@ -199,7 +285,7 @@ export async function runTemporalTaskChat(
       );
       return 0;
     }
-    if (action === 'preview') {
+    if (action === 'preview' && !host) {
       write(
         JSON.stringify(
           await (registrationOptions === undefined
@@ -217,6 +303,39 @@ export async function runTemporalTaskChat(
       approvalBytes === undefined
         ? undefined
         : controlRef(JSON.parse(approvalBytes.toString('utf8')) as unknown);
+    function checkFiles() {
+      requireWorkflow(
+        settingsBytes.equals(registrationBytes(root, registrationPath)) &&
+          inputBytes.equals(readPrivateFile(inputPath)) &&
+          (approvalPath === undefined || approvalBytes!.equals(privateConfigBytes(approvalPath))),
+        'task-chat-temporal-preview-changed',
+      );
+    }
+    if (host) {
+      const { taskChatPreparedHost } = await import('@krivega/agent-workflow/local-task');
+      const result = await taskChatPreparedHost(root, input, settings, {
+        action: action === 'preview' ? 'preview' : 'start',
+        registrationPath,
+        checkFiles,
+        ...(templateApproval !== undefined && { templateApproval }),
+        ...(previewDigest !== undefined && { previewDigest }),
+      });
+      if (result.status === 'accepted' || result.status === 'unknown')
+        submitted = result.workflowId;
+      write(
+        JSON.stringify({
+          ...result,
+          backend: 'temporal',
+          ...(result.status === 'accepted' && {
+            next_action: readCommand('status', result.workflowId, registrationPath, result.receipt),
+          }),
+          ...((result.status === 'unknown' || result.status === 'refused') && {
+            next_action: null,
+          }),
+        }),
+      );
+      return result.status === 'accepted' || result.status === 'preview' ? 0 : 1;
+    }
     const result = await startPreparedLocalTask(root, input, settings, {
       ...registrationOptions,
       ...(templateApproval === undefined ? {} : { templateApproval }),
@@ -227,28 +346,24 @@ export async function runTemporalTaskChat(
         ? {}
         : {
             ...(previewDigest === undefined ? {} : { previewDigest }),
-            checkFiles() {
-              requireWorkflow(
-                settingsBytes.equals(registrationBytes(root, registrationPath)) &&
-                  inputBytes.equals(readPrivateFile(inputPath)) &&
-                  (approvalPath === undefined ||
-                    approvalBytes!.equals(privateConfigBytes(approvalPath))),
-                'task-chat-temporal-preview-changed',
-              );
-            },
+            checkFiles,
           }),
     });
     write(
       JSON.stringify({
         ...result,
-        next_action: readCommand('status', result.workflowId, registrationPath),
+        next_action:
+          result.status === 'unknown'
+            ? null
+            : readCommand('status', result.workflowId, registrationPath),
       }),
     );
     return result.status === 'unknown' ? 1 : 0;
   } catch (cause) {
     const reason = temporalReason(cause);
+    const uncertainOrigin = reason === disputed || reason === 'task-start-origin-unknown';
     const status =
-      submitted !== undefined
+      uncertainOrigin || submitted !== undefined
         ? 'unknown'
         : reason === 'task-chat-temporal-task-not-found'
           ? 'not-found'
@@ -256,13 +371,15 @@ export async function runTemporalTaskChat(
             ? 'unavailable'
             : 'refused';
     const next_action =
-      submitted !== undefined
-        ? `Сверить исходный запуск командой ${readCommand('status', submitted, registration!)}. Сохранить исходный ID.`
-        : reading
-          ? temporalReadSyntax(action)
-          : reason === 'task-chat-temporal-preview-changed' || action === 'preview'
-            ? 'Повторить task-chat preview с исходными параметрами.'
-            : temporalStartSyntax;
+      uncertainOrigin || (submitted !== undefined && registration === undefined)
+        ? null
+        : submitted !== undefined
+          ? `Сверить исходный запуск командой ${readCommand('status', submitted, registration!)}. Сохранить исходный ID.`
+          : reading
+            ? temporalReadSyntax(action)
+            : reason === 'task-chat-temporal-preview-changed' || action === 'preview'
+              ? 'Повторить task-chat preview с исходными параметрами.'
+              : temporalStartSyntax;
     error(reason);
     write(
       JSON.stringify({

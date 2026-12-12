@@ -17,8 +17,10 @@ import type { TaskTemplateRouteActivities } from '../contracts/taskTemplates.js'
 import type { TaskHostAdmission } from '../contracts/taskRecovery.js';
 import { taskHostPermissionOwner } from '../adapters/project/taskPermissionLock.js';
 import { taskAdmissionIdentity, taskAdmissionsRelativePath } from '../policy/taskRecovery.js';
+import { hostIdentity } from './hostIdentity.js';
+import { hostQueues } from './hostQueues.js';
 import { captureRegistration } from '../adapters/project/preparation.js';
-import { captureTaskBudget } from './taskBudget.js';
+import { captureTaskBudget, inspectTaskBudgetForRun, TaskBudgetBusy } from './taskBudget.js';
 import type { TaskStageAuditActivities } from '../contracts/stageAudit.js';
 import { join } from 'node:path';
 import { unlinkSync } from 'node:fs';
@@ -66,7 +68,7 @@ import {
   syncDirectory,
 } from '../adapters/artifacts/files.js';
 import { readerBoundary } from '../adapters/codex/readerBoundary.js';
-import { readerBudget } from '../adapters/codex/readerBudget.js';
+import { openReaderBudget } from '../adapters/codex/readerBudget.js';
 import { readerExecution, supportedReaderClient } from '../policy/readerExecution.js';
 import { readerHeartbeat } from './readerHeartbeat.js';
 import { localTaskActivities } from '../activities/localTask.js';
@@ -81,6 +83,26 @@ import type {
   LocalTaskControls,
   LocalTaskInput,
 } from '../contracts/localTask.js';
+
+type HostWorker = Pick<Worker, 'run' | 'shutdown' | 'getState'>;
+
+export async function stopWorker(worker: HostWorker, run: Promise<void>) {
+  let state = worker.getState();
+  if (state === 'INITIALIZED') {
+    // A connection plugin can defer SDK polling or reject before it starts.
+    // The public SDK exposes getState(), but no state change subscription.
+    let finished = false;
+    const finish = () => {
+      finished = true;
+    };
+    void run.then(finish, finish);
+    while (state === 'INITIALIZED' && !finished) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      state = worker.getState();
+    }
+  }
+  if (state === 'RUNNING') worker.shutdown();
+}
 
 export interface ReaderProjectHost {
   registration: LocalProjectRegistration;
@@ -101,6 +123,7 @@ export async function createReaderHost(
   maxTurnStarts: number,
   resumeWritten?: WrittenTaskExecution,
   namespace = 'default',
+  configurationSha256?: string,
 ) {
   projects = projects.map((project) => ({
     ...project,
@@ -108,9 +131,12 @@ export async function createReaderHost(
   }));
   const execution = readerExecution(profile);
   profile = execution.profile;
+  const { readers } = hostQueues(taskQueue, projects);
+  const primaryControl = readers.get(taskQueue)!;
   const root = privateDirectory(directory);
   const instance = randomUUID(),
     tasksEnabled = projects.some((project) => project.localTasks !== undefined);
+  const identity = hostIdentity(process.pid, instance, configurationSha256);
   const taskAdmissionsDirectory = tasksEnabled
     ? join(root, taskAdmissionsRelativePath(instance, 3))
     : null;
@@ -171,8 +197,11 @@ export async function createReaderHost(
     }
   >();
   const workers: Worker[] = [];
-  function release() {
+  function assertOwner() {
     requireContract(readPrivateFile(ownerFile).equals(owner), 'reader-host-owner-changed');
+  }
+  function release() {
+    assertOwner();
     unlinkSync(ownerFile);
     syncDirectory(root);
   }
@@ -181,7 +210,10 @@ export async function createReaderHost(
     requireContract(projects.length > 0, 'reader-host-projects-required');
     const admissionsRoot = privateDirectory(join(root, 'admissions'));
     if (taskAdmissionsDirectory !== null) privateDirectory(taskAdmissionsDirectory);
-    const consume = readerBudget(join(root, 'turn-credits'), maxTurnStarts);
+    const { consume, binding: budget } = openReaderBudget(
+      join(root, 'turn-credits'),
+      maxTurnStarts,
+    );
     for (const project of projects) {
       requireContract(
         project.registration.hostId === projects[0]!.registration.hostId &&
@@ -254,11 +286,11 @@ export async function createReaderHost(
                   instance,
                   ...(continued === null ? {} : { continued }),
                   owner: taskHostPermissionOwner(root, project.registration.artifactRoot, instance),
-                  taskQueue: taskQueue + '.control',
+                  taskQueue: primaryControl,
                   namespace,
                   budget(_input, previous) {
                     return captureTaskBudget(
-                      join(root, 'turn-credits'),
+                      budget,
                       artifactStore(project.registration.artifactRoot),
                       previous,
                     );
@@ -694,7 +726,41 @@ export async function createReaderHost(
         );
       },
       prepareTaskExecution(input) {
-        return readerHeartbeat(() => task(input).executionControls.prepareTaskExecution(input));
+        return readerHeartbeat(async () => {
+          const context = Context.current();
+          // Allow a slow fsync without consuming most of the one-minute control Activity.
+          const deadline = performance.now() + 2000;
+          for (let attempt = 0; ; attempt++) {
+            const controls = task(input).executionControls;
+            if (input.schemaVersion !== 11 && input.schemaVersion !== 12)
+              return controls.prepareTaskExecution(input);
+            context.cancellationSignal.throwIfAborted();
+            assertOwner();
+            const info = context.info;
+            // SDK 1.25 falls back to the Worker namespace when the Workflow namespace is missing.
+            requireContract(
+              info.taskQueue === primaryControl &&
+                namespace.length > 0 &&
+                info.namespace === namespace &&
+                info.activityNamespace === namespace &&
+                info.workflowNamespace === namespace,
+              'task-execution-route-mismatch',
+            );
+            try {
+              inspectTaskBudgetForRun(budget, info.workflowExecution?.runId);
+            } catch (error) {
+              // Only reread a busy ledger. Never retry preparation or remove another writer's lock.
+              const remaining = Math.floor(deadline - performance.now());
+              if (!(error instanceof TaskBudgetBusy) || attempt === 20 || remaining <= 0)
+                throw error;
+              await context.sleep(Math.min(100, remaining));
+              continue;
+            }
+            assertOwner();
+            context.cancellationSignal.throwIfAborted();
+            return controls.prepareTaskExecution(input);
+          }
+        });
       },
       findTaskExecutionCommand(...args) {
         return readerHeartbeat(() =>
@@ -806,26 +872,19 @@ export async function createReaderHost(
         return project(input).controls.stopReader(input, permit, revision);
       },
     };
-    const queues = new Set([taskQueue]);
-    for (const { registration } of projects)
-      for (const [role, queue] of Object.entries(registration.taskDispatch?.roleQueues ?? {}))
-        if (role !== 'FinalizationWorkflow') queues.add(queue);
-    requireContract(
-      [...queues].every((queue) => !queues.has(queue + '.control')),
-      'task-dispatch-role-queue',
-    );
     const workerOptions = {
+      identity,
       connection,
       namespace,
       maxConcurrentActivityTaskExecutions: 1,
       shutdownGraceTime: '5 seconds',
       shutdownForceTime: '10 seconds',
     } as const;
-    for (const queue of queues) {
+    for (const [queue, control] of readers) {
       workers.push(
         await Worker.create({
           ...workerOptions,
-          taskQueue: queue + '.control',
+          taskQueue: control,
           activities: controlActivities,
         }),
       );
@@ -839,37 +898,77 @@ export async function createReaderHost(
       );
     }
   } catch (failure) {
-    if (continued === null) release();
-    else continued.restoreFormer();
+    // Worker.create alone cannot poll. Restore the previous ownership without
+    // starting any partially constructed Worker just to release its SDK resources.
+    try {
+      if (continued === null) release();
+      else continued.restoreFormer();
+    } catch (rollback) {
+      throw new AggregateError([failure, rollback], 'reader-host-setup-rollback-failed', {
+        cause: failure,
+      });
+    }
     throw failure;
   }
+  let started = false;
   return {
+    identity,
     taskAdmissionsDirectory,
-    async runUntil<T>(run: () => Promise<T>): Promise<T> {
-      const runs = workers.map((worker) => worker.run());
-      const stopped = Promise.all(runs).then(() => {
-        throw new Error('reader-host-stopped');
-      });
+    isClosing: () => closing,
+    async runUntil<T>(run: () => Promise<T>, finalizer?: HostWorker): Promise<T> {
+      requireContract(!started, 'reader-host-already-started');
+      started = true;
+      const group = finalizer === undefined ? workers : [...workers, finalizer];
+      const runs: Promise<void>[] = [];
+      let result: { value: T } | { failure: unknown };
       try {
-        return await Promise.race([run(), stopped]);
-      } finally {
-        closing = true;
-        let confirmed = false;
+        for (const worker of group) runs.push(worker.run());
+        const stopped = Promise.race(runs).then(() => {
+          throw new Error('reader-host-stopped');
+        });
+        result = { value: await Promise.race([(async () => run())(), stopped]) };
+      } catch (failure) {
+        result = { failure };
+      }
+      closing = true;
+      const settled = Promise.allSettled(runs);
+      const errors: unknown[] = [];
+      try {
+        await Promise.allSettled(admissions);
+        for (const entry of registrations.values()) await entry.tasks?.stopAll();
+        for (const entry of registrations.values()) await entry.audits?.stopAll();
+        for (const { input, permit, controls } of admitted.values()) {
+          const revision = await controls.freezeReader(input, permit);
+          await controls.stopReader(input, permit, revision);
+        }
+      } catch (failure) {
+        errors.push(failure);
+      }
+      const stops = runs.map((run, index) => stopWorker(group[index]!, run));
+      for (const outcome of await Promise.allSettled(stops)) {
+        if (outcome.status === 'rejected') errors.push(outcome.reason);
+      }
+      // STOPPED precedes native finalization and connection release in the SDK.
+      for (const outcome of await settled) {
+        if (outcome.status === 'rejected') errors.push(outcome.reason);
+      }
+      if (errors.length === 0 && runs.length === group.length) {
         try {
-          await Promise.allSettled(admissions);
-          for (const entry of registrations.values()) await entry.tasks?.stopAll();
-          for (const entry of registrations.values()) await entry.audits?.stopAll();
-          for (const { input, permit, controls } of admitted.values()) {
-            const revision = await controls.freezeReader(input, permit);
-            await controls.stopReader(input, permit, revision);
-          }
-          confirmed = true;
-        } finally {
-          for (const worker of workers) worker.shutdown();
-          await Promise.allSettled(runs);
-          if (confirmed) release();
+          requireContract(
+            group.every((worker) => worker.getState() === 'STOPPED'),
+            'reader-host-stop-unconfirmed',
+          );
+          release();
+        } catch (failure) {
+          errors.push(failure);
         }
       }
+      const failures = [...new Set('failure' in result ? [result.failure, ...errors] : errors)];
+      if (failures.length > 1)
+        throw new AggregateError(failures, 'reader-host-multiple-failures', { cause: failures[0] });
+      if ('failure' in result) throw result.failure;
+      if (failures.length > 0) throw failures[0];
+      return result.value;
     },
   };
 }

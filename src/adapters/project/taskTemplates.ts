@@ -1,3 +1,4 @@
+import { checkPinnedTurn } from '../codex/preparedDesktopPin.js';
 import { execFileSync } from 'node:child_process';
 import { createPublicKey, randomBytes, sign, verify, type KeyObject } from 'node:crypto';
 import { createConnection, createServer } from 'node:net';
@@ -35,8 +36,13 @@ import type {
 } from '../../contracts/taskStartAdmission.js';
 import { controlRef } from '../../policy/readerControl.js';
 import { parseTaskStartPrincipal } from '../../policy/taskStartAdmission.js';
-import { taskHumanCanonical } from '../../policy/taskHuman.js';
-import type { NativeTaskPrimarySource, nativeTaskSource } from '../codex/nativeTaskSource.js';
+import { parseTaskHumanTarget, taskHumanCanonical } from '../../policy/taskHuman.js';
+import {
+  preparedChatNativeSource,
+  type NativeTaskPrimarySource,
+  type PinnedPreparedTaskSource,
+  type nativeTaskSource,
+} from '../codex/nativeTaskSource.js';
 import {
   comparisonDesktopHistory,
   hasNativeDesktopInboundDelivery,
@@ -61,6 +67,7 @@ import {
   syncDirectory,
 } from '../artifacts/files.js';
 import { prepareBackendInventory, taskBackendHome } from './taskBackend.js';
+import { preparedHostPublication, preparedHostSummaryKind } from './taskStartAdmission.js';
 import { takeTaskRecoveryLock } from './taskPermissionLock.js';
 
 const maxDefinitionBytes = 1024 * 1024;
@@ -435,14 +442,15 @@ export function taskTemplateRouteOutputs(artifactRoot: string) {
 }
 
 type NativeAuthority = ReturnType<typeof nativeTaskSource>;
+type PublicationSource = Pick<NativeAuthority, 'issuer' | 'preparedTurnWorkspace' | 'readPrimary'>;
 type TemplatePreviewApproval = {
   previewDigest: string;
   approvalText: string;
   publicationText: string;
 };
 
-function verifyTemplatePublication(
-  authority: NativeAuthority,
+export function verifyTemplatePublication(
+  authority: PublicationSource,
   source: NativeTaskPrimarySource,
   preview: TemplatePreviewApproval,
   journal: TemplateApprovalAuthority['journal'],
@@ -471,7 +479,7 @@ function verifyTemplatePublication(
     .filter(({ record }) => record.type === 'turn_context')
     .map(({ record }) => object(record.payload));
   const records = observed.rows.map(({ record }) => record);
-  const publications = observed.rows.slice(0, observed.index).filter(({ record }) => {
+  const publications = observed.rows.slice(0, observed.index).filter(({ record }, at) => {
     if (record.type !== 'event_msg') return false;
     const payload = object(record.payload);
     if (
@@ -479,16 +487,30 @@ function verifyTemplatePublication(
       payload.thread_id !== authority.issuer.threadId ||
       typeof payload.turn_id !== 'string' ||
       payload.turn_id === source.turnId ||
-      !nativeDesktopCommandTurn(contexts, payload.turn_id, authority.issuer.chatWorkspace) ||
+      !nativeDesktopCommandTurn(
+        contexts,
+        payload.turn_id,
+        authority.preparedTurnWorkspace ?? authority.issuer.chatWorkspace,
+      ) ||
+      (authority.preparedTurnWorkspace !== undefined &&
+        !contexts.some(
+          (turn) =>
+            turn.turn_id === payload.turn_id &&
+            turn.root_turn_id === payload.turn_id &&
+            !Object.hasOwn(turn, 'parent_thread_id') &&
+            !Object.hasOwn(turn, 'parent_turn_id'),
+        )) ||
       hasNativeDesktopInboundDelivery(records, payload.turn_id)
     )
       return false;
     const item = object(payload.item);
-    return (
+    const published =
       item.type === 'AgentMessage' &&
       (item.phase === 'final_answer' || item.phase === 'commentary') &&
-      same(item.content, [{ type: 'Text', text: preview.publicationText }])
-    );
+      same(item.content, [{ type: 'Text', text: preview.publicationText }]);
+    if (published && authority.preparedTurnWorkspace !== undefined)
+      checkPinnedTurn(observed.rows, at, payload.turn_id, true);
+    return published;
   });
   requireContract(publications.length > 0, 'task-template-preview-publication');
   return {
@@ -521,13 +543,71 @@ type VerificationRequest = {
 };
 type TemplateHostRequest = ApprovalRequest | VerificationRequest;
 
-export async function observeTemplateHost(
+function verifyPreparedTemplatePreview(
   registration: TaskStartRegistration,
-  authority: NativeAuthority,
+  authority: PublicationSource,
+  request: ApprovalRequest,
+) {
+  const { preview, challenge } = request;
+  const envelope = object(JSON.parse(preview.publicationText) as unknown);
+  const content = object(envelope.content);
+  const target = parseTaskHumanTarget(content.target);
+  const project = parseProject(registration.project);
+  object(object(content.summary).taskTemplate);
+  const expected = preparedHostPublication({ ...content, target }).preview;
+  requireContract(
+    same(
+      [
+        content.kind,
+        content.threadId,
+        content.workspace,
+        content.transcript,
+        target.owner,
+        target.hostId,
+        target.generation,
+        target.projectId,
+        target.workspaceId,
+        preview,
+      ],
+      [
+        preparedHostSummaryKind,
+        authority.issuer.threadId,
+        registration.workspaceRoot,
+        challenge.source.transcript,
+        registration.owner,
+        registration.hostId,
+        registration.generation,
+        project.projectId,
+        project.workspaceId,
+        expected,
+      ],
+    ),
+    'task-template-prepared-preview',
+  );
+}
+
+export async function observeTemplateHost(
+  registration: TaskStartRegistration & Pick<LocalProjectRegistration, 'preparedWorkflowVersion'>,
+  authority: NativeAuthority | PinnedPreparedTaskSource,
   request: TemplateHostRequest,
   key: KeyObject,
   journal: TemplateApprovalAuthority['journal'],
 ) {
+  if ('inspectPrimary' in authority) {
+    requireContract(
+      registration.preparedWorkflowVersion === 2 && request.kind === 'observe-template-approval',
+      'task-prepared-desktop-operation',
+    );
+    const source = preparedChatNativeSource(authority);
+    verifyPreparedTemplatePreview(registration, source, request);
+    return observeTemplateApproval(
+      registration,
+      { ...source, issue: authority.issue },
+      request,
+      key,
+      journal,
+    );
+  }
   if (request.kind === 'observe-template-approval')
     return observeTemplateApproval(registration, authority, request, key, journal);
   requireContract(
@@ -605,7 +685,7 @@ function checkSignature(value: unknown, signature: unknown, trusted: string, rea
 
 export async function observeTemplateApproval(
   registration: TaskStartRegistration,
-  authority: NativeAuthority,
+  authority: PublicationSource & Pick<NativeAuthority, 'issue'>,
   request: ApprovalRequest,
   observer: KeyObject,
   journal: TemplateApprovalAuthority['journal'],
@@ -848,6 +928,7 @@ export function taskTemplateApproval(
     );
     controlRef(observation.prefix);
     controlRef({ sha256: publication.hash, bytes: 0 });
+    return { source: observed, publication, prefix: observation.prefix };
   }
   return {
     async issue(source: NativeTaskPrimarySource, checkCurrent: () => void) {
@@ -864,6 +945,16 @@ export function taskTemplateApproval(
     },
     verify(ref: ArtifactRef) {
       verifyReceipt(JSON.parse(store.read(ref).toString('utf8')) as unknown);
+    },
+    verifyCurrent(
+      ref: ArtifactRef,
+      expected: { source: NativeTaskPrimarySource } & Pick<
+        ReturnType<typeof verifyTemplatePublication>,
+        'publication' | 'prefix'
+      >,
+    ) {
+      const observed = verifyReceipt(JSON.parse(store.read(ref).toString('utf8')) as unknown);
+      requireContract(same(observed, expected), 'task-template-approval-mismatch');
     },
   };
 }

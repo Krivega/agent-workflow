@@ -679,6 +679,10 @@
       "project": "unit"
     },
     {
+      "path": "tests/temporal/agentAutonomyBaseline.test.ts",
+      "project": "unit"
+    },
+    {
       "path": "tests/temporal/arbitration.test.ts",
       "project": "unit"
     },
@@ -783,7 +787,31 @@
       "project": "unit"
     },
     {
+      "path": "tests/temporal/pinnedPreparedTaskSource.test.ts",
+      "project": "unit"
+    },
+    {
       "path": "tests/temporal/preparation.test.ts",
+      "project": "unit"
+    },
+    {
+      "path": "tests/temporal/preparedCheckExecutor.test.ts",
+      "project": "unit"
+    },
+    {
+      "path": "tests/temporal/preparedExecutorMessage.test.ts",
+      "project": "unit"
+    },
+    {
+      "path": "tests/temporal/preparedHostChannel.test.ts",
+      "project": "unit"
+    },
+    {
+      "path": "tests/temporal/preparedSuccessorDelivery.test.ts",
+      "project": "unit"
+    },
+    {
+      "path": "tests/temporal/preparedSuccessorRoster.test.ts",
       "project": "unit"
     },
     {

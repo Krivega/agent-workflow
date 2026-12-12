@@ -2,19 +2,32 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmdirSync } from 'node:fs';
+import {
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmdirSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
+import { isDeepStrictEqual } from 'node:util';
 import { Context } from '@temporalio/activity';
 import { Client, Connection } from '@temporalio/client';
 import { NativeConnection, Runtime } from '@temporalio/worker';
 import { register } from 'tsx/esm/api';
+import { verifyTaskBudgetForNewRun } from '../../dist/worker/taskBudget.js';
+import { exactFields, identifier, object } from '../../dist/contracts/project.js';
+import { registrationsSha256 } from '../../dist/worker/hostIdentity.js';
+import { hostQueues } from '../../dist/worker/hostQueues.js';
 import { createReaderHost } from '../../dist/worker/readerHost.js';
 import { createFinalizationWorker } from '../../dist/worker/finalizationHost.js';
 import { parsePreparedTaskRegistration } from '../../dist/client/localTask.js';
-import { artifactStore, privateDirectory } from '../../dist/adapters/artifacts/files.js';
+import { artifactStore, digest, privateDirectory } from '../../dist/adapters/artifacts/files.js';
 import { nativeReaderAuthority } from '../../dist/adapters/codex/readerAuthority.js';
 import { nativeTaskSource } from '../../dist/adapters/codex/nativeTaskSource.js';
 import { nativeTaskHumanAuthority } from '../../dist/adapters/codex/taskHumanAuthority.js';
@@ -28,6 +41,8 @@ import { controlRef } from '../../dist/policy/readerControl.js';
 import { parseTaskStartPrincipal } from '../../dist/policy/taskStartAdmission.js';
 import { openTaskResumeAuthorities, taskResumeReader } from './task-resume-reader.mjs';
 import { checkWriterInventory } from '../../dist/adapters/codex/taskWriter.js';
+import { workerConnectionOptions } from './temporal-connection.mjs';
+import { dispatchInstanceInputs } from './dispatch-instance.mjs';
 import { readDispatchTls, temporalClientTls } from '../../dist/client/taskDispatch.js';
 import {
   createTaskDispatchService,
@@ -54,9 +69,23 @@ function json(path) {
 }
 
 const [action, root, ...extra] = process.argv.slice(2);
+const instance =
+  action === '--check-dispatch-instance'
+    ? dispatchInstanceInputs(root, privatePath, extra[0])
+    : undefined;
+const checkingPollers = action === '--check-pollers';
+if (checkingPollers) {
+  process.once('uncaughtException', () => {
+    process.exitCode = 1;
+    console.error('pollers-unverified');
+  });
+}
 assert(
   [
     '--check',
+    '--check-pollers',
+    '--check-dispatch-instance',
+    '--check-new-run-budget',
     '--check-writer',
     '--plist',
     '--run',
@@ -65,11 +94,102 @@ assert(
     '--upgrade-dispatch-policy',
     '--restore-dispatch-policy',
     '--reopen-dispatch',
-  ].includes(action) && !extra.length,
-  'Use --check|--check-writer|--plist|--run|--dispatch|--quiesce-dispatch|--upgrade-dispatch-policy|--restore-dispatch-policy|--reopen-dispatch HOST_DIRECTORY',
+  ].includes(action) && extra.length === (instance ? 1 : 0),
+  'Use --check|--check-pollers|--check-new-run-budget|--check-writer|--plist|--run|--dispatch|--quiesce-dispatch|--upgrade-dispatch-policy|--restore-dispatch-policy|--reopen-dispatch HOST_DIRECTORY or --check-dispatch-instance HOST_DIRECTORY EXPECTED_SHA256',
 );
+// The operator fences all writers. Recheck identities and bytes to reject observable changes.
+function stoppedBudgetInputs(root) {
+  const files = new Map();
+  const state = join(root, 'state');
+  const ledger = join(state, 'turn-credits');
+  function identity(path, directory) {
+    const stat = lstatSync(privatePath(path, directory), { bigint: true });
+    return [stat.dev, stat.ino, stat.ctimeNs];
+  }
+  function stopped() {
+    const directories = [root, state, ledger].map((path) => identity(path, true));
+    assert(
+      !readdirSync(state).some((name) =>
+        /^(?:host-owner$|host-recovery-lock$|host-successor-|\.pending-)/iu.test(name),
+      ),
+      'Host ownership or recovery unresolved',
+    );
+    return {
+      directories,
+      files: readdirSync(ledger)
+        .sort()
+        .map((name) => [name, identity(join(ledger, name), false)]),
+    };
+  }
+  const initial = stopped();
+  function snapshot(path) {
+    return { identity: identity(path, false), bytes: readFileSync(path) };
+  }
+  return {
+    json(path) {
+      assert(!files.has(path), 'Repeated host input path');
+      const input = snapshot(path);
+      files.set(path, input);
+      const source = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(input.bytes);
+      // JSON.parse collapses duplicate names. Count member separators outside strings.
+      let members = 0;
+      const value = JSON.parse(source, (key, item, context) => {
+        // Do not accept a fractional receipt rounded to the expected integer by JSON.parse.
+        if (
+          typeof item === 'number' &&
+          ['limit', 'used', 'bytes', 'maxTurnStarts', 'generation'].includes(key)
+        )
+          assert(
+            Number.isSafeInteger(item) && context.source === String(item),
+            'Expected exact decimal integer',
+          );
+        if (item && typeof item === 'object' && !Array.isArray(item))
+          members += Object.keys(item).length;
+        return item;
+      });
+      assert.equal(
+        source.replace(/"(?:[^"\\]|\\.)*"/gu, '').split(':').length - 1,
+        members,
+        'Duplicate host input field',
+      );
+      return value;
+    },
+    verify(registration, budget, maxTurnStarts) {
+      const store = artifactStore(privatePath(registration.artifactRoot, true), {
+        existingOnly: true,
+      });
+      const manifest = join(registration.artifactRoot, budget.manifest.sha256);
+      const original = identity(manifest, false);
+      const balance = verifyTaskBudgetForNewRun(ledger, store, budget, maxTurnStarts);
+      assert.deepEqual(identity(manifest, false), original, 'Budget manifest changed');
+      for (const [path, input] of files)
+        assert(isDeepStrictEqual(snapshot(path), input), 'Host input changed');
+      assert.deepEqual(stopped(), initial, 'Stopped host changed');
+      return balance;
+    },
+  };
+}
+
+const checkingBudget = action === '--check-new-run-budget';
+if (checkingBudget) {
+  // This single-action process must never print private JSON fragments or assertion operands.
+  process.once('uncaughtException', () => {
+    process.exitCode = 1;
+    console.error('new-run-budget-unverified');
+  });
+}
 privatePath(root, true);
-const config = json(join(root, 'worker.json'));
+const offline = checkingBudget ? stoppedBudgetInputs(root) : undefined;
+// Hash the exact bytes parsed by this invocation, without reopening mutable paths.
+const inputs = [];
+function fingerprintedJson(path) {
+  const bytes = readFileSync(privatePath(path, false));
+  inputs.push(digest(bytes));
+  return JSON.parse(bytes.toString('utf8'));
+}
+const fingerprint = checkingPollers || action === '--run';
+const settingsJson = fingerprint ? fingerprintedJson : (instance?.json ?? offline?.json ?? json);
+const config = settingsJson(join(root, 'worker.json'));
 const { maxTurnStarts, codexBinary, codexHome, disabledServers } = config;
 const configuredProfile = readerExecution(config.profile).profile;
 assert(supportedTaskClient(configuredProfile.clientVersion));
@@ -83,13 +203,16 @@ assert(
 assert(config.projects.length > 0);
 const entries = config.projects.map(
   ({ file, threadId, retainedStartApproval, resumeGrant, resumeGrantHistory }) => {
-    const settings = json(file);
+    const settings = settingsJson(file);
     const { registration, ...route } = parsePreparedTaskRegistration(
       settings,
       realpathSync(settings.registration.workspaceRoot),
     );
     assert(typeof threadId === 'string' && threadId.length);
-    assert.equal(route.address, '127.0.0.1:7233');
+    if (route.address === '127.0.0.1:17243' && (checkingPollers || instance)) {
+      // The sender reads its own dispatch TLS inputs in instance.check().
+      if (checkingPollers) assert(workerConnectionOptions(route.address, config.temporalTls).tls);
+    } else assert.equal(route.address, '127.0.0.1:7233');
     if (retainedStartApproval !== undefined) {
       const { workflowId, runId, workspace, principal } = retainedStartApproval;
       assert.deepEqual(Object.keys(retainedStartApproval).sort(), [
@@ -110,7 +233,8 @@ const entries = config.projects.map(
           isAbsolute(workspace) &&
           realpathSync(workspace) === workspace,
       );
-      assert.equal(taskBackendHome(workspace), taskBackendHome(registration.workspaceRoot));
+      const backendHome = instance?.backendHome ?? taskBackendHome;
+      assert.equal(backendHome(workspace), backendHome(registration.workspaceRoot));
       const binding = parseTaskStartPrincipal(principal);
       assert.equal(binding.threadId, threadId);
       assert.equal(binding.owner, registration.owner);
@@ -135,7 +259,6 @@ const entries = config.projects.map(
           maxTurnStarts,
         },
       };
-      if (action !== '--run') openTaskResumeAuthorities(grantOptions);
     }
     return { route, threadId, registration, retainedStartApproval, grantOptions };
   },
@@ -149,7 +272,69 @@ for (const { route: projectRoute, registration } of entries) {
   assert(!projectIds.has(registration.project.projectId), 'Duplicate project ID');
   projectIds.add(registration.project.projectId);
 }
-if (action === '--plist') {
+// Keep dispatch controls and journal recovery available when the Worker cannot start.
+const checksWorker =
+  instance !== undefined ||
+  [
+    '--check',
+    '--check-pollers',
+    '--check-new-run-budget',
+    '--run',
+    '--check-writer',
+    '--plist',
+  ].includes(action);
+const queues = checksWorker ? hostQueues(route.taskQueue, entries) : undefined;
+const finalizationQueue = queues?.finalization[0];
+if (finalizationQueue !== undefined)
+  assert.equal(entries.length, 1, 'Finalization requires its own project Worker');
+const registrations = fingerprint ? registrationsSha256(entries) : undefined;
+const configurationSha256 = fingerprint
+  ? digest(JSON.stringify([registrations, ...inputs]))
+  : undefined;
+if (!instance && !offline && action !== '--run')
+  for (const { grantOptions } of entries)
+    if (grantOptions !== undefined) openTaskResumeAuthorities(grantOptions);
+function dispatchApproval(registration, threadId) {
+  const approval = registration.taskTemplates?.approval;
+  if (approval !== undefined) assert.equal(threadId, approval.threadId);
+  return approval;
+}
+if (instance) {
+  for (const { registration, threadId } of entries) dispatchApproval(registration, threadId);
+  await instance.check(
+    {
+      schemaVersion: 1,
+      ...route,
+      pollers: queues.pollers,
+      registrationsSha256: registrationsSha256(entries),
+    },
+    entries,
+  );
+} else if (offline) {
+  assert(config.resumeWritten === undefined, 'Resolve written task recovery first');
+  const request = object(offline.json(join(root, 'new-run-budget.json')));
+  exactFields(request, ['projectId', 'budget']);
+  const projectId = identifier(request.projectId);
+  const entry = entries.find(({ registration }) => registration.project.projectId === projectId);
+  assert(entry, 'Unknown budget project');
+  const { hostId, owner, generation } = entry.registration;
+  const manifest = controlRef(object(request.budget).manifest);
+  const balance = offline.verify(entry.registration, request.budget, maxTurnStarts);
+  const exhausted = balance.remaining === 0;
+  const receipt = JSON.stringify({
+    newRunBudget: exhausted ? 'exhausted' : 'compatible',
+    ...route,
+    projectId,
+    hostId,
+    owner,
+    generation,
+    manifest,
+    ...balance,
+  });
+  // A budget status requires a complete write. Console methods can swallow output errors.
+  writeFileSync(1, Buffer.from(receipt + '\n'));
+  process.exitCode = exhausted ? 2 : 0;
+} else if (action === '--plist') {
   const plist = {
     Label: 'com.krivega.agent-workflow.worker',
     ProgramArguments: [process.execPath, fileURLToPath(import.meta.url), '--run', root],
@@ -177,18 +362,20 @@ if (action === '--plist') {
       input: JSON.stringify(plist),
     }),
   );
+} else if (checkingPollers) {
+  const receipt = {
+    schemaVersion: 1,
+    ...route,
+    pollers: queues.pollers,
+    registrationsSha256: registrations,
+    configurationSha256,
+  };
+  writeFileSync(1, Buffer.from(JSON.stringify(receipt) + '\n'));
 } else if (action === '--check') {
-  const queues = new Set([route.taskQueue, route.taskQueue + '.control']);
-  for (const { registration } of entries) {
-    for (const [role, queue] of Object.entries(registration.taskDispatch?.roleQueues ?? {})) {
-      queues.add(queue);
-      if (role !== 'FinalizationWorkflow') queues.add(queue + '.control');
-    }
-  }
   console.log(
     JSON.stringify({
       ...route,
-      queues: [...queues],
+      queues: queues.names,
       projects: entries.length,
     }),
   );
@@ -234,20 +421,13 @@ if (action === '--plist') {
   for (const { registration } of entries)
     if (registration.taskTemplates !== undefined)
       publishTaskTemplateCatalog(registration, registration.taskTemplates);
-  const upstream = readDispatchTls(gateway.temporalTls);
   const connection = await Connection.connect({
     address: route.address,
-    tls: {
-      serverRootCACertificate: upstream.ca,
-      clientCertPair: { crt: upstream.cert, key: upstream.key },
-    },
+    tls: temporalClientTls(gateway.temporalTls),
   });
   function startAuthority(registration, threadId) {
-    const approval = registration.taskTemplates?.approval;
-    if (approval !== undefined) {
-      assert.equal(threadId, approval.threadId);
-      return templateStartPrincipalAuthority(approval);
-    }
+    const approval = dispatchApproval(registration, threadId);
+    if (approval !== undefined) return templateStartPrincipalAuthority(approval);
     const historical = nativeTaskSource(artifactStore(registration.artifactRoot), {
       sessionsRoot,
       chatWorkspace: registration.workspaceRoot,
@@ -265,6 +445,7 @@ if (action === '--plist') {
     tls: readDispatchTls(gateway.serverTls),
     client: new Client({ connection, namespace: route.namespace }),
     taskQueue: route.taskQueue,
+    localTaskQueues: 'readerHost',
     root: join(root, 'dispatch-journal'),
     rights: () => parseDispatchRights(json(join(root, 'dispatch.json')).rights),
     projects: entries.map(({ registration, threadId }) => ({
@@ -359,12 +540,12 @@ if (action === '--plist') {
     const { promise: stopped, resolve: stop } = Promise.withResolvers();
     process.on('SIGINT', stop);
     process.on('SIGTERM', stop);
-    const connection = await NativeConnection.connect({
-      address: route.address,
-      ...(config.temporalTls === undefined ? {} : { tls: temporalClientTls(config.temporalTls) }),
-    });
+    const connection = await NativeConnection.connect(
+      workerConnectionOptions(route.address, config.temporalTls),
+    );
     const readers = [];
     const grantReaders = [];
+    const failures = [];
     try {
       const projects = [];
       for (const { registration, threadId, retainedStartApproval, grantOptions } of entries) {
@@ -440,43 +621,35 @@ if (action === '--plist') {
         maxTurnStarts,
         resumeWritten,
         route.namespace,
+        configurationSha256,
       );
-      const finalizers = [];
-      for (const { registration, authority } of projects) {
-        const queue = registration.taskDispatch?.roleQueues?.FinalizationWorkflow;
-        if (queue === undefined) continue;
-        assert.equal(projects.length, 1, 'Finalization requires its own project Worker');
-        assert.notEqual(queue, route.taskQueue);
-        assert.notEqual(queue, route.taskQueue + '.control');
-        const roleQueues = registration.taskDispatch.roleQueues;
-        assert(
-          Object.entries(roleQueues).every(
-            ([role, own]) =>
-              role === 'FinalizationWorkflow' || (queue !== own && queue !== own + '.control'),
-          ),
-          'Finalization queue must be exclusive',
-        );
-        finalizers.push(
-          await createFinalizationWorker(
-            connection,
-            queue,
-            fileURLToPath(new URL('../../dist/workflows/finalization.js', import.meta.url)),
-            registration,
-            authority,
-            privatePath(config.finalizationDirectory, true),
-            route.namespace,
-          ),
-        );
-      }
-      await host.runUntil(async () => {
-        const [finalizer] = finalizers;
-        if (finalizer === undefined) await stopped;
-        else await finalizer.runUntil(() => stopped);
-      });
+      const finalizer =
+        finalizationQueue === undefined
+          ? undefined
+          : await createFinalizationWorker(
+              connection,
+              finalizationQueue,
+              fileURLToPath(new URL('../../dist/workflows/finalization.js', import.meta.url)),
+              projects[0].registration,
+              projects[0].authority,
+              privatePath(config.finalizationDirectory, true),
+              route.namespace,
+              host.identity,
+            );
+      await host.runUntil(() => stopped, finalizer);
+    } catch (failure) {
+      failures.push(failure);
     } finally {
-      for (const rpc of readers) rpc.close();
-      await Promise.all(grantReaders.map((reader) => reader.close()));
-      await connection.close();
+      for (const resource of [...readers, ...grantReaders, connection]) {
+        try {
+          await resource.close();
+        } catch (failure) {
+          failures.push(failure);
+        }
+      }
     }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1)
+      throw new AggregateError(failures, 'Worker host and cleanup failed', { cause: failures[0] });
   }
 }

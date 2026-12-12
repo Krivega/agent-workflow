@@ -4,7 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockActivityEnvironment } from '@temporalio/testing';
 import { readerBudget } from '../../src/adapters/codex/readerBudget.js';
 import { captureTaskBudget } from '../../src/worker/taskBudget.js';
-import type { TaskExecutionControls } from '../../src/contracts/taskExecution.js';
+import { assessTaskAction } from '../../src/policy/taskExecution.js';
+import type { TaskExecutionControls, TaskActionFacts } from '../../src/contracts/taskExecution.js';
 import type { ManagedTaskInput } from '../../src/contracts/localTask.js';
 import type { ReaderAuthority } from '../../src/contracts/readerControl.js';
 import { localTaskActivities } from '../../src/activities/localTask.js';
@@ -1319,3 +1320,352 @@ it.each(['human', 'author', 'hash', 'proof'] as const)(
     expect(f.credits.size).toBe(0);
   },
 );
+
+const amendment = { operationId: 'repair-adr-order', intentHash: 'a'.repeat(64) };
+function actionFacts(): TaskActionFacts {
+  const local = {
+    scope: 'local',
+    reversible: true,
+    verifiable: true,
+    materialChanges: [],
+  } as const;
+  return {
+    ...amendment,
+    planned: [amendment.intentHash],
+    impact: local,
+    cumulative: local,
+    criticalChecks: 'verified',
+    bindingHash: 'b'.repeat(64),
+    revision: 3,
+    control: 'current',
+    boundary: 'within',
+    paths: ['plan.md'],
+    allowedPaths: [{ file: 'plan.md' }, { directory: 'tests' }],
+    fixedHash: 'e'.repeat(64),
+    remaining: 3,
+    cost: 1,
+    now: 50,
+    grant: {
+      id: 'original',
+      bindingHash: 'b'.repeat(64),
+      revision: 3,
+      scope: { exact: amendment.intentHash },
+      from: 50,
+      until: 60,
+      uses: 'once',
+    },
+    attempts: [],
+    relations: [],
+  };
+}
+
+describe('task action policy before dispatch', () => {
+  for (const planned of [true, false]) {
+    for (const critical of [true, false]) {
+      for (const permitted of [true, false]) {
+        it(`planned=${planned}, critical=${critical}, permitted=${permitted}`, () => {
+          // Stage 1 could clarify ADR check order. A material compatibility change needs deeper checks.
+          const facts = actionFacts();
+          const result = assessTaskAction(amendment, {
+            ...facts,
+            planned: planned ? facts.planned : [],
+            impact: critical
+              ? { ...facts.impact, materialChanges: ['compatibility'] }
+              : facts.impact,
+            grant: permitted ? facts.grant : null,
+          });
+          expect(result).toMatchObject({
+            plan: planned ? 'planned' : 'deviation',
+            critical,
+            permission: permitted ? 'applicable' : 'missing',
+          });
+          expect(result.attempt !== null).toBe(permitted);
+        });
+      }
+    }
+  }
+
+  it('requires exact checks for cumulative material impact independently of permission', () => {
+    const facts = actionFacts();
+    const changed = {
+      ...facts,
+      cumulative: { ...facts.cumulative, materialChanges: ['cost'] as const },
+    };
+    expect(assessTaskAction(amendment, { ...changed, criticalChecks: 'pending' })).toMatchObject({
+      critical: true,
+      permission: 'applicable',
+      attempt: null,
+    });
+    expect(assessTaskAction(amendment, changed).attempt).not.toBeNull();
+    expect(
+      assessTaskAction(amendment, { ...facts, criticalChecks: 'pending' }).attempt,
+    ).not.toBeNull();
+  });
+
+  it('keeps uncertain effects closed even with a grant and distinguishes known material effects', () => {
+    const facts = actionFacts();
+    for (const change of [
+      { scope: null },
+      { reversible: null },
+      { verifiable: null },
+      { materialChanges: null },
+    ]) {
+      for (const key of ['impact', 'cumulative']) {
+        expect(
+          assessTaskAction(amendment, { ...facts, [key]: { ...facts.impact, ...change } }),
+        ).toMatchObject({ critical: true, attempt: null });
+      }
+    }
+    expect(
+      assessTaskAction(amendment, { ...facts, impact: { ...facts.impact, verifiable: false } }),
+    ).toMatchObject({ critical: true, permission: 'applicable', attempt: null });
+    for (const change of [
+      { scope: 'external' as const },
+      { reversible: false },
+      { verifiable: false },
+    ]) {
+      expect(
+        assessTaskAction(amendment, { ...facts, impact: { ...facts.impact, ...change } }).critical,
+      ).toBe(true);
+    }
+  });
+
+  it('enforces binding, time, revision, controls, exact paths and the remaining hard limit', () => {
+    const facts = actionFacts();
+    // Stage 2 could not raise the cap itself. Stage 3 lacked a matching workspace binding.
+    for (const change of [
+      { bindingHash: 'c'.repeat(64) },
+      { bindingHash: null },
+      { revision: 4 },
+      { intentHash: 'c'.repeat(64) },
+      { operationId: 'other' },
+      { now: 49 },
+      { now: 60 },
+      { now: 61 },
+      { control: 'paused' },
+      { control: 'cancelled' },
+      { control: 'revoked' },
+      { control: 'unknown' },
+      { attempts: null },
+    ] as const) {
+      const result = assessTaskAction(amendment, { ...facts, ...change });
+      expect(result.permission).not.toBe('applicable');
+      expect(result.attempt).toBeNull();
+    }
+    for (const change of [
+      { boundary: 'forbidden' },
+      { boundary: 'owner-only' },
+      { boundary: 'unknown' },
+      { paths: ['plan.md', 'tests-other/order.ts'] },
+      { cost: 4 },
+      { remaining: null },
+    ] as const) {
+      expect(assessTaskAction(amendment, { ...facts, ...change })).toMatchObject({
+        critical: true,
+        attempt: null,
+      });
+    }
+    expect(assessTaskAction(amendment, { ...facts, cost: 3 }).attempt).not.toBeNull();
+    const claim = { ...amendment, permitted: true, critical: false, planned: true };
+    expect(assessTaskAction(claim, { ...facts, planned: [], boundary: 'forbidden' })).toMatchObject(
+      { plan: 'deviation', critical: true, attempt: null },
+    );
+  });
+
+  it('spends the original grant on admission before dispatch regardless of outcome', () => {
+    const facts = actionFacts();
+    const attempt = assessTaskAction(amendment, facts).attempt;
+    if (!attempt || !facts.grant) throw new Error('expected admission');
+    expect(attempt).toEqual({
+      ...amendment,
+      grantId: 'original',
+      uses: 'once',
+      revision: 3,
+      bindingHash: facts.bindingHash,
+      outcome: 'admitted',
+    });
+    expect(() =>
+      assessTaskAction(amendment, { ...facts, attempts: [{ ...attempt, grantId: '' }] }),
+    ).toThrow('text-required');
+    const next = { ...amendment, operationId: 'other' };
+    const retry = (input: TaskActionFacts) =>
+      assessTaskAction(next, { ...input, operationId: next.operationId });
+    for (const outcome of ['admitted', 'PASS', 'FAIL', 'UNKNOWN'] as const) {
+      const spent = { ...facts, attempts: [{ ...attempt, outcome }] };
+      expect(assessTaskAction(amendment, spent)).toMatchObject({
+        permission: 'reconcile',
+        attempt: null,
+      });
+      expect(retry(spent)).toMatchObject({
+        permission: outcome === 'admitted' || outcome === 'UNKNOWN' ? 'reconcile' : 'spent',
+        attempt: null,
+      });
+      const corrected = { ...amendment, intentHash: 'd'.repeat(64) };
+      const changed = {
+        ...spent,
+        intentHash: corrected.intentHash,
+        grant: { ...facts.grant, scope: { exact: corrected.intentHash } },
+      };
+      expect(assessTaskAction(corrected, changed)).toMatchObject({
+        permission: 'mismatch',
+        attempt: null,
+      });
+      expect(
+        assessTaskAction(
+          { ...corrected, operationId: 'other' },
+          { ...changed, operationId: 'other' },
+        ).attempt,
+      ).toBeNull();
+      const fresh = { ...spent, grant: { ...facts.grant, id: 'fresh' } };
+      expect(assessTaskAction(amendment, fresh).attempt).toBeNull();
+      const resolved = outcome === 'PASS' || outcome === 'FAIL';
+      expect(retry(fresh).attempt !== null).toBe(resolved);
+      const repeated = { ...spent, grant: { ...facts.grant, uses: 'repeated' as const } };
+      expect(assessTaskAction(amendment, repeated).attempt).toBeNull();
+      expect(retry(repeated).attempt).toBeNull();
+      const reusable = {
+        ...repeated,
+        attempts: [{ ...attempt, uses: 'repeated' as const, outcome }],
+      };
+      expect(retry(reusable).attempt !== null).toBe(resolved);
+    }
+  });
+
+  it.each(['admitted', 'UNKNOWN'] as const)(
+    'continues only proven independent work under a repeated grant after %s',
+    (outcome) => {
+      const facts = actionFacts();
+      if (!facts.grant || !facts.fixedHash) throw new Error('missing fixture grant');
+      const grant = {
+        ...facts.grant,
+        uses: 'repeated' as const,
+        scope: { fixedHash: facts.fixedHash, directory: 'tests' },
+      };
+      const first = assessTaskAction(amendment, { ...facts, grant, paths: ['tests/a.ts'] }).attempt;
+      if (!first) throw new Error('expected first admission');
+      const previous = { ...first, outcome };
+      const next = {
+        operationId: 'test-b',
+        intentHash: 'f'.repeat(64),
+        bindingHash: grant.bindingHash,
+        revision: grant.revision,
+      };
+      const independent = { previous, current: next, relation: 'independent' as const };
+      const input = {
+        ...facts,
+        ...next,
+        grant,
+        paths: ['tests/b.ts'],
+        attempts: [previous],
+        relations: [independent],
+      };
+      expect(assessTaskAction(next, input)).toMatchObject({
+        permission: 'applicable',
+        attempt: { operationId: next.operationId, grantId: grant.id },
+      });
+      const dependent = { ...independent, relation: 'dependent' as const };
+      for (const relations of [
+        [],
+        [dependent],
+        [{ ...independent, relation: 'unknown' as const }],
+        [independent, dependent],
+        ...(['previous', 'current'] as const).flatMap((side) =>
+          [
+            { operationId: 'another' },
+            { intentHash: 'd'.repeat(64) },
+            { bindingHash: 'c'.repeat(64) },
+            { revision: 4 },
+          ].map((change) => [{ ...independent, [side]: { ...independent[side], ...change } }]),
+        ),
+      ]) {
+        expect(assessTaskAction(next, { ...input, relations })).toMatchObject({
+          permission: 'reconcile',
+          attempt: null,
+        });
+      }
+      // Independence cannot authorize the same operation or the same unknown effect under a new ID.
+      for (const current of [amendment, { ...next, intentHash: amendment.intentHash }]) {
+        expect(
+          assessTaskAction(current, {
+            ...input,
+            ...current,
+            paths: ['tests/a.ts'],
+            relations: [{ ...independent, current: { ...next, ...current } }],
+          }),
+        ).toMatchObject({ permission: 'reconcile', attempt: null });
+      }
+      expect(
+        assessTaskAction(next, {
+          ...input,
+          attempts: [previous, { ...previous, operationId: 'test-c', intentHash: 'c'.repeat(64) }],
+        }),
+      ).toMatchObject({ permission: 'reconcile', attempt: null });
+      expect(
+        assessTaskAction(next, {
+          ...input,
+          grant: { ...grant, uses: 'once' },
+          attempts: [{ ...previous, uses: 'once' }],
+        }),
+      ).toMatchObject({ permission: 'spent', attempt: null });
+    },
+  );
+
+  it('derives an unplanned test from a bounded class without minting a new grant', () => {
+    const facts = actionFacts();
+    if (!facts.grant) throw new Error('missing fixture grant');
+    const test = { operationId: 'add-test', intentHash: 'f'.repeat(64) };
+    const bounded = {
+      ...facts,
+      ...test,
+      paths: ['tests/new/order.ts'],
+      grant: { ...facts.grant, scope: { fixedHash: facts.fixedHash!, directory: 'tests' } },
+    };
+    const ambiguous = {
+      ...bounded.grant,
+      scope: { ...bounded.grant.scope, exact: test.intentHash },
+    };
+    expect(() => assessTaskAction(test, { ...bounded, grant: ambiguous })).toThrow(
+      'unexpected-fields',
+    );
+    const result = assessTaskAction(test, bounded);
+    expect(result).toMatchObject({
+      plan: 'deviation',
+      critical: false,
+      permission: 'applicable',
+      attempt: { ...test, grantId: 'original', uses: 'once' },
+    });
+    if (!result.attempt) throw new Error('expected class admission');
+    for (const changed of [
+      { fixedHash: null },
+      { fixedHash: 'd'.repeat(64) },
+      { paths: [] },
+      { paths: ['tests/new/order.ts', 'plan.md'] },
+      { grant: facts.grant },
+      { attempts: [{ ...result.attempt, operationId: 'earlier', outcome: 'FAIL' as const }] },
+    ]) {
+      expect(assessTaskAction(test, { ...bounded, ...changed }).attempt).toBeNull();
+    }
+    expect(() => assessTaskAction(test, { ...bounded, paths: ['tests/../plan.md'] })).toThrow(
+      'invalid-relative-path',
+    );
+  });
+
+  it('rejects malformed identities, clocks and limits instead of treating them as evidence', () => {
+    const facts = actionFacts();
+    if (!facts.grant) throw new Error('missing fixture grant');
+    for (const changed of [
+      { now: Number.NaN },
+      { cost: -1 },
+      { remaining: Infinity },
+      { revision: -1 },
+      { intentHash: '' },
+      { bindingHash: '' },
+      { grant: { ...facts.grant, id: '' } },
+      { grant: { ...facts.grant, until: Infinity } },
+    ])
+      expect(() => assessTaskAction(amendment, { ...facts, ...changed })).toThrow();
+    expect(() => assessTaskAction({ ...amendment, operationId: '' }, facts)).toThrow(
+      'text-required',
+    );
+  });
+});

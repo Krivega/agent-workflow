@@ -13,9 +13,11 @@ export function createFinalizationWorker(
   authority: ReaderAuthority,
   directory: string,
   namespace = 'default',
+  identity?: string,
 ) {
   const actual = finalizationActivities(registration, authority, directory);
   return Worker.create({
+    ...(identity === undefined ? {} : { identity }),
     connection,
     namespace,
     taskQueue,

@@ -9,6 +9,7 @@ export interface BudgetExtension {
   limit: number;
   runId: string;
   bytes: Buffer;
+  previousUsed: number;
   previous: ReturnType<typeof controlRef>;
 }
 
@@ -68,6 +69,7 @@ function readExtension(root: string, name: string, parent?: BudgetExtension): Bu
     runId: identifier(extension.runId),
     limit: Number(extension.limit),
     bytes,
+    previousUsed: previous.credits.length,
     previous: { sha256: digest(prior), bytes: prior.length },
   };
 }

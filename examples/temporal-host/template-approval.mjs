@@ -9,7 +9,10 @@ import {
   privateDirectory,
   readPrivateFile,
 } from '../../dist/adapters/artifacts/files.js';
-import { nativeTaskSource } from '../../dist/adapters/codex/nativeTaskSource.js';
+import {
+  nativeTaskSource,
+  pinnedPreparedTaskSource,
+} from '../../dist/adapters/codex/nativeTaskSource.js';
 import {
   createTemplateApprovalServer,
   observeTemplateHost,
@@ -47,17 +50,29 @@ if (role === 'observe') {
   assert(
     sessions.isDirectory() && sessions.uid === authority.journal.uid && !(sessions.mode & 0o022),
   );
-  process.chdir(registration.workspaceRoot);
+  const store = artifactStore(registration.artifactRoot, { existingOnly: true });
+  const issuer = {
+    sessionsRoot: authority.journal.sessionsRoot,
+    chatWorkspace: registration.workspaceRoot,
+    threadId: authority.threadId,
+    owner: registration.owner,
+  };
+  const pin =
+    config.preparedDesktopPin === undefined
+      ? undefined
+      : JSON.parse(privateFile(config.preparedDesktopPin));
+  let native;
+  if (pin === undefined) {
+    native = nativeTaskSource(store, issuer);
+    process.chdir(registration.workspaceRoot);
+  } else {
+    assert.equal(registration.preparedWorkflowVersion, 2);
+    native = pinnedPreparedTaskSource(store, issuer, pin);
+    const { path, uid, device, inode } = authority.journal;
+    assert.deepEqual(pin.journal, { path, uid, device, inode });
+    process.chdir(pin.turnWorkspace.path);
+  }
   process.env.CODEX_THREAD_ID = authority.threadId;
-  const native = nativeTaskSource(
-    artifactStore(registration.artifactRoot, { existingOnly: true }),
-    {
-      sessionsRoot: authority.journal.sessionsRoot,
-      chatWorkspace: registration.workspaceRoot,
-      threadId: authority.threadId,
-      owner: registration.owner,
-    },
-  );
   server = createTemplateApprovalServer((request) =>
     observeTemplateHost(registration, native, request, key, authority.journal),
   );

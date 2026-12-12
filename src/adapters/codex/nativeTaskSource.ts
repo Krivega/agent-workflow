@@ -27,6 +27,13 @@ import {
   isNativeDesktopUser166,
   nativeDesktopCommandTurn,
 } from './nativeDesktopUser.js';
+import {
+  preparedDesktopPin,
+  pinnedDesktopSession,
+  checkPinnedUser,
+  checkPinnedTurn,
+  checkPinnedReceipt,
+} from './preparedDesktopPin.js';
 
 export interface NativeTaskIssuer {
   sessionsRoot: string;
@@ -63,13 +70,23 @@ export function nativeTaskSource(
   store: ReturnType<typeof artifactStore>,
   issuer: NativeTaskIssuer,
 ) {
+  return taskSource(store, issuer);
+}
+
+function taskSource(
+  store: ReturnType<typeof artifactStore>,
+  issuer: NativeTaskIssuer,
+  prepared?: ReturnType<typeof preparedDesktopPin>,
+) {
+  const turnRoot = prepared?.pin.turnWorkspace.path;
   const sessionsRoot = realpathSync(issuer.sessionsRoot),
     workspace = realpathSync(issuer.chatWorkspace),
     threadId = identifier(issuer.threadId),
     owner = identifier(issuer.owner);
   function assertCurrentHost() {
     requireContract(
-      process.env.CODEX_THREAD_ID === threadId && realpathSync(process.cwd()) === workspace,
+      process.env.CODEX_THREAD_ID === threadId &&
+        realpathSync(process.cwd()) === (turnRoot ?? workspace),
       'task-native-current-host',
     );
   }
@@ -81,6 +98,7 @@ export function nativeTaskSource(
         realpathSync(transcript) === transcript,
       'task-native-private-path',
     );
+    prepared?.checkLocations(transcript);
     const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
     const file = openSync(transcript, flags);
     let before: BigIntStats, actual: Buffer;
@@ -93,6 +111,15 @@ export function nativeTaskSource(
           (before.mode & 0o077n) === 0n,
         'task-native-private-file',
       );
+      if (prepared) {
+        const { uid, device, inode } = prepared.pin.journal;
+        requireContract(
+          before.uid === BigInt(uid) &&
+            before.dev === BigInt(device) &&
+            before.ino === BigInt(inode),
+          'task-prepared-desktop-pin',
+        );
+      }
       const snapshot = journalSnapshot(before);
       requireContract(
         isDeepStrictEqual(journalSnapshot(lstatSync(transcript, { bigint: true })), snapshot),
@@ -108,6 +135,7 @@ export function nativeTaskSource(
     } finally {
       closeSync(file);
     }
+    prepared?.checkLocations(transcript);
     const ref = prefixRef === undefined ? null : controlRef(prefixRef),
       bytes = ref === null ? actual : actual.subarray(0, ref.bytes);
     requireContract(
@@ -131,7 +159,11 @@ export function nativeTaskSource(
     requireContract(sessions.length === 1, 'task-native-session');
     const session = object(sessions[0]!.record.payload);
     requireContract(
-      (isNativeDesktopUser166(session) || isTaskStartDesktopRoot(session)) &&
+      (prepared
+        ? rows[0] === sessions[0] &&
+          sessions[0]!.ref.hash === prepared.pin.headerSha256 &&
+          pinnedDesktopSession(session)
+        : isNativeDesktopUser166(session) || isTaskStartDesktopRoot(session)) &&
         session.id === threadId &&
         session.session_id === threadId &&
         session.cwd === workspace,
@@ -152,7 +184,8 @@ export function nativeTaskSource(
   function primary(
     source: NativeTaskPrimarySource,
     prefixRef?: ArtifactRef,
-    turnWorkspace = workspace,
+    turnWorkspace = turnRoot ?? workspace,
+    recorded = prefixRef !== undefined,
   ) {
     exactFields(object(source), ['transcript', 'turnId', 'user']);
     exactFields(object(source.user), ['line', 'sha256']);
@@ -166,7 +199,7 @@ export function nativeTaskSource(
       index = source.user.line - 1,
       selected = observed.rows[index];
     requireContract(selected?.ref.hash === source.user.sha256, 'task-native-source');
-    const requiresRootTurn = isTaskStartDesktopRoot(observed.session);
+    const requiresRootTurn = prepared !== undefined || isTaskStartDesktopRoot(observed.session);
     const history = requiresRootTurn ? comparisonDesktopHistory(observed.rows) : observed.rows;
     const contexts = history
       .filter((row) => row.record.type === 'turn_context')
@@ -183,7 +216,10 @@ export function nativeTaskSource(
       const context = contexts.find((row) => row.turn_id === source.turnId)!;
       requireContract(
         context.root_turn_id === source.turnId &&
-          (prefixRef !== undefined || contexts.at(-1) === context),
+          (!prepared ||
+            (!Object.hasOwn(context, 'parent_thread_id') &&
+              !Object.hasOwn(context, 'parent_turn_id'))) &&
+          (recorded || contexts.at(-1) === context),
         'task-native-root-turn',
       );
     }
@@ -202,6 +238,10 @@ export function nativeTaskSource(
         p.content.length === 1,
       'task-native-primary-user',
     );
+    if (prepared) {
+      checkPinnedUser(selected.record, source.turnId);
+      checkPinnedTurn(observed.rows, index, source.turnId, recorded);
+    }
     const content = object(p.content[0]);
     exactFields(content, ['type', 'text']);
     requireContract(
@@ -257,6 +297,7 @@ export function nativeTaskSource(
     });
     requireContract(delivery.length === 1, 'task-native-user-delivery');
     const end = observed.rows.indexOf(delivery[0]!) + 1;
+    if (prepared) checkPinnedReceipt(observed.rows, delivery[0]!, end, index);
     const prefix = Buffer.from(
       observed.rows
         .slice(0, end)
@@ -265,12 +306,12 @@ export function nativeTaskSource(
     );
     return { ...observed, selected, index, latestUser, lastTurn, prefix };
   }
-  async function verify(
+  function verifyCurrent(
     binding: TaskStartPrincipalBinding,
     consent?: TaskStartConsent,
     journal?: TemplateApprovalAuthority['journal'],
-    turnWorkspace = workspace,
-  ): Promise<void> {
+    turnWorkspace = turnRoot ?? workspace,
+  ) {
     requireContract(
       binding.owner === owner && binding.threadId === threadId,
       'task-native-principal-owner',
@@ -287,9 +328,13 @@ export function nativeTaskSource(
       'transcript',
       'user',
       'prefix',
+      ...(prepared ? ['pin'] : []),
     ]);
     requireContract(
-      proof.kind === 'task-native-principal/1' &&
+      (prepared
+        ? proof.kind === 'task-prepared-desktop-principal/1' &&
+          isDeepStrictEqual(proof.pin, prepared.pin)
+        : proof.kind === 'task-native-principal/1') &&
         proof.owner === owner &&
         proof.threadId === threadId &&
         proof.turnId === binding.turnId &&
@@ -304,7 +349,9 @@ export function nativeTaskSource(
         turnId: binding.turnId,
         user: { line: Number(user.line), sha256: text(user.sha256) },
       },
-      observed = primary(source, controlRef(proof.prefix), turnWorkspace);
+      observed = prepared
+        ? primary(source, undefined, turnWorkspace, true)
+        : primary(source, controlRef(proof.prefix), turnWorkspace);
     if (journal !== undefined) {
       requireContract(
         source.transcript === journal.path &&
@@ -342,9 +389,15 @@ export function nativeTaskSource(
         'task-start-consent',
       );
     }
+    return source.transcript;
+  }
+  async function verify(...args: Parameters<typeof verifyCurrent>) {
+    verifyCurrent(...args);
   }
   return {
+    verifyCurrent,
     issuer: { ...issuer, sessionsRoot, chatWorkspace: workspace, threadId, owner },
+    ...(turnRoot !== undefined && { preparedTurnWorkspace: turnRoot }),
     assertCurrentHost,
     readPrimary: (source: NativeTaskPrimarySource, prefix?: ArtifactRef) => primary(source, prefix),
     read: (transcript: string) => readActual(transcript),
@@ -361,7 +414,8 @@ export function nativeTaskSource(
         proof = store.publish(
           Buffer.from(
             JSON.stringify({
-              kind: 'task-native-principal/1',
+              kind: prepared ? 'task-prepared-desktop-principal/1' : 'task-native-principal/1',
+              ...(prepared && { pin: prepared.pin }),
               ...base,
               transcript: source.transcript,
               user: source.user,
@@ -408,4 +462,80 @@ export function nativeTaskSource(
       };
     },
   };
+}
+
+type NativeSource = ReturnType<typeof nativeTaskSource>;
+export interface PinnedPreparedTaskSource {
+  inspectPrimary(source: NativeTaskPrimarySource): { source: NativeTaskRow['ref']; turnId: string };
+  inspectRecordedPrimary(source: NativeTaskPrimarySource): {
+    source: NativeTaskRow['ref'];
+    turnId: string;
+  };
+  issue(source: NativeTaskPrimarySource): Promise<TaskStartPrincipalBinding>;
+  verifyPrincipal(binding: TaskStartPrincipalBinding): void;
+}
+
+// The public handle cannot act as a general task, template, recovery or revocation authority.
+// Only the local prepared chat entry point unwraps its source for a preview or a start.
+export type PreparedChatSource = Pick<
+  NativeSource,
+  'issuer' | 'read' | 'readPrefix' | 'readPrimary' | 'verifyCurrent' | 'preparedTurnWorkspace'
+>;
+const preparedSources = new WeakMap<PinnedPreparedTaskSource, PreparedChatSource>();
+
+export function pinnedPreparedTaskSource(
+  store: ReturnType<typeof artifactStore>,
+  issuer: NativeTaskIssuer,
+  pin: unknown,
+): PinnedPreparedTaskSource {
+  const prepared = preparedDesktopPin(pin, issuer);
+  const native = taskSource(store, issuer, prepared);
+  const handle = Object.freeze({
+    inspectPrimary(source: NativeTaskPrimarySource) {
+      const observed = native.readPrimary(source);
+      native.assertCurrentHost();
+      requireContract(
+        observed.lastTurn === source.turnId && observed.latestUser === observed.index,
+        'task-native-primary-superseded',
+      );
+      return { source: observed.selected.ref, turnId: source.turnId };
+    },
+    inspectRecordedPrimary(source: NativeTaskPrimarySource) {
+      const { bytes } = native.read(source.transcript);
+      const observed = native.readPrimary(source, { bytes: bytes.length, sha256: digest(bytes) });
+      return { source: observed.selected.ref, turnId: source.turnId };
+    },
+    issue: native.issue,
+    verifyPrincipal(binding: TaskStartPrincipalBinding) {
+      native.verifyCurrent(binding);
+    },
+  });
+  preparedSources.set(handle, {
+    issuer: native.issuer,
+    preparedTurnWorkspace: prepared.pin.turnWorkspace.path,
+    read: native.read,
+    readPrefix: native.readPrefix,
+    readPrimary(source, prefix) {
+      // Historical primary decisions (including revocations) use separate authority.
+      requireContract(prefix === undefined, 'task-prepared-desktop-operation');
+      return native.readPrimary(source);
+    },
+    verifyCurrent(binding, consent, journal, turnWorkspace) {
+      requireContract(
+        consent === undefined && turnWorkspace === undefined,
+        'task-prepared-desktop-operation',
+      );
+      return native.verifyCurrent(binding, undefined, journal);
+    },
+  });
+  return handle;
+}
+
+export function preparedChatNativeSource(source: PreparedChatSource | PinnedPreparedTaskSource) {
+  if ('inspectPrimary' in source) {
+    const native = preparedSources.get(source);
+    requireContract(native !== undefined, 'task-prepared-desktop-pin');
+    return native;
+  }
+  return source;
 }

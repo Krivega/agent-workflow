@@ -1,6 +1,7 @@
 import {
   constants,
   lstatSync,
+  fstatSync,
   openSync,
   closeSync,
   readFileSync,
@@ -52,14 +53,62 @@ export function readProjectFile(root: string, path: string): Buffer {
   }
 }
 
-export function publishFile(path: string, bytes: Uint8Array, mode = 0o600): void {
+export function publishFile(
+  path: string,
+  bytes: Uint8Array,
+  mode = 0o600,
+  guard?: {
+    checkRoot(): void;
+    beforeLink(temporary: string): void;
+    linking(): void;
+    absent(): void;
+  },
+): void {
   const temporary = join(dirname(path), `.pending-${randomUUID()}`);
   const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, mode);
+  function write() {
+    writeFileSync(fd, bytes);
+    fchmodSync(fd, mode);
+    fsyncSync(fd);
+  }
+  if (guard) {
+    // Pin the staged inode through cleanup. A replaced path is no longer ours to unlink.
+    const own = () => {
+      guard.checkRoot();
+      const expected = fstatSync(fd, { bigint: true }),
+        current = lstatSync(temporary, { bigint: true });
+      requireContract(
+        current.dev === expected.dev && current.ino === expected.ino,
+        'publication-file-changed',
+      );
+    };
+    try {
+      write();
+      guard.beforeLink(temporary);
+      own();
+      requireContract(readPrivateFile(temporary).equals(bytes), 'publication-bytes-changed');
+      guard.linking();
+      try {
+        linkSync(temporary, path);
+      } catch (error) {
+        own();
+        if (!lstatSync(path, { throwIfNoEntry: false })) guard.absent();
+        throw error;
+      }
+      syncDirectory(dirname(path));
+    } finally {
+      try {
+        own();
+        unlinkSync(temporary);
+      } finally {
+        closeSync(fd);
+      }
+    }
+    return;
+  }
   try {
     try {
-      writeFileSync(fd, bytes);
-      fchmodSync(fd, mode);
-      fsyncSync(fd);
+      write();
     } finally {
       closeSync(fd);
     }

@@ -1,13 +1,16 @@
 import { execFile, execFileSync, fork, spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import {
+  chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -178,8 +181,10 @@ it('discovers task chat through both entry points without a project registration
       'task-chat start --temporal-input <input12.json> --temporal-registration <registration.json>',
     );
     expect(help).toContain('task-chat preview');
-    expect(help).toContain('task-chat status');
-    expect(help).toContain('task-chat result');
+    for (const action of ['status', 'result'])
+      expect(help).toContain(
+        `task-chat ${action} --workflow-id <workflowId> --temporal-registration <registration.json> [--start-receipt <receipt>]`,
+      );
     expect(help).toContain('с --state');
   }
 });
@@ -973,11 +978,13 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
               );
               expect(JSON.parse(written.pop()!) as unknown).toMatchObject({
                 status: 'unknown',
+                next_action: null,
                 workflowId,
               });
               expect(await runTemporalTaskChat(start, f.workspace, output, unexpected)).toBe(1);
               expect(JSON.parse(written.pop()!) as unknown).toMatchObject({
                 status: 'unknown',
+                next_action: null,
                 workflowId,
               });
             } finally {
@@ -1413,6 +1420,9 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
             terminationTask.observeArchive(async () => {});
           }
         });
+        // The termination grant addresses the original Run. Keep this task at
+        // baseline while checking permissions, even if the previous case advanced.
+        passBaseline = false;
         const gateway = dispatchServers.at(-1)!;
         let markIssued!: () => void;
         const issued = new Promise<void>((resolve) => {
@@ -1548,6 +1558,9 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
           ),
         ).toHaveLength(priorStarts + 1);
         const firstRun = dispatched.firstExecutionRunId;
+        expect(
+          await phase(environment.client.workflow.getHandle(dispatched.workflowId), 'baseline'),
+        ).toBe(firstRun);
         const archivePath = join(
           terminated.root,
           'dispatch-journal',
@@ -1629,6 +1642,54 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
         });
         const commander = connectTaskDispatch(terminationTask.settings.registration.taskDispatch);
         await expect(commander.reconcile!(origin)).resolves.toEqual(origin);
+        const conflict = join(
+          terminated.home,
+          'backend-assignments',
+          '.prepared-neutral',
+          'archive-terminated',
+        );
+        const restorePreparation = () => mkdirSync(conflict, { recursive: true, mode: 0o700 });
+        const grant = await commander.termination!.issue(origin, digest('null'));
+        // Restore evidence while the sender is checking the old Run. No repair may publish.
+        const localReceipt = join(
+          terminated.home,
+          'backend-starts',
+          'neutral',
+          'terminated.run.json',
+        );
+        renameSync(localReceipt, localReceipt + '.saved');
+        vi.spyOn(writerClient, 'getHandle').mockImplementationOnce((workflowId, runId, options) => {
+          const handle = ordinaryGet(workflowId, runId, options);
+          const history = handle.fetchHistory.bind(handle);
+          handle.fetchHistory = async () => {
+            const result = await history();
+            restorePreparation();
+            return result;
+          };
+          return handle;
+        });
+        try {
+          await expect(commander.reconcile!(origin)).rejects.toThrow(
+            'task-dispatch-origin-conflict',
+          );
+          expect(existsSync(localReceipt)).toBe(false);
+          await expect(commander.reconcile!(origin)).rejects.toThrow(
+            'task-dispatch-origin-conflict',
+          );
+          await expect(
+            commander.command!(origin, firstRun, { operation: 'cancel' }),
+          ).rejects.toThrow();
+          await expect(commander.termination!.issue(origin, digest('null'))).rejects.toThrow();
+          await expect(commander.termination!.execute(grant)).rejects.toThrow();
+          await expect(dispatched.query('localTaskInput')).rejects.toThrow();
+          await expect(dispatched.cancel()).rejects.toThrow();
+          await expect(dispatched.terminate()).rejects.toThrow();
+        } finally {
+          vi.mocked(writerClient.getHandle).mockRestore();
+          rmSync(conflict, { recursive: true, force: true });
+          renameSync(localReceipt + '.saved', localReceipt);
+        }
+        await expect(commander.reconcile!(origin)).resolves.toEqual(origin);
         const closedResponse = { destroyed: true, end: vi.fn() };
         const peer = Object.assign(Object.create(TLSSocket.prototype) as object, {
           authorized: true,
@@ -1684,6 +1745,7 @@ it('previews, starts and reads registered Input12 against a local Temporal servi
           expect(await exact.query('localTaskInput')).toEqual(terminated.input);
           await exact.terminate();
         } finally {
+          passBaseline = true;
           await changed.close();
           await exact.client.connection.close();
           await dispatched.client.connection.close();
@@ -1993,6 +2055,81 @@ it('hands off the same isolated Temporal Run under a quiesced v2 policy before p
       successorId: 'policy-successor',
       readerInventory: inventory([retired, { workspace: linked, retiredReaders: [] }]),
     };
+    const snapshotPath = join(dispatchDirectory, 'policy-' + execution.compatibilityPolicy.sha256);
+    const pin = { sha256: digest(upgraded), bytes: upgraded.length };
+    const reopen = () => reopenTaskDispatch(dispatchDirectory, linked, pin);
+    function withReadOnlyCommon<T>(action: () => T) {
+      const common = dirname(home);
+      const mode = lstatSync(common).mode;
+      chmodSync(common, 0o555);
+      try {
+        return action();
+      } finally {
+        chmodSync(common, mode);
+      }
+    }
+    function refuseWithTrace(action: () => unknown, current: Buffer) {
+      const assignments = join(home, 'backend-assignments');
+      mkdirSync(assignments, { recursive: true, mode: 0o700 });
+      mkdirSync(join(assignments, 'ordinary'), { recursive: true, mode: 0o700 });
+      function refuse() {
+        expect(action).toThrow('task-dispatch-policy-transition-unknown');
+        expect(readFileSync(policy)).toEqual(current);
+        expect(existsSync(join(dispatchDirectory, 'quiesced'))).toBe(true);
+      }
+      const alias = join(home, 'BACKEND-ASSIGNMENTS');
+      renameSync(assignments, alias);
+      try {
+        refuse();
+        const trace = join(alias, '.prepared-lost');
+        symlinkSync('lost', trace);
+        try {
+          refuse();
+          if (!existsSync(assignments)) {
+            mkdirSync(assignments, { mode: 0o700 });
+            try {
+              refuse();
+            } finally {
+              rmSync(assignments, { recursive: true });
+            }
+          }
+        } finally {
+          rmSync(trace);
+        }
+      } finally {
+        renameSync(alias, assignments);
+      }
+      for (const trace of [
+        join(dirname(home), 'AGENT-WORKFLOW-PREPARATIONS'),
+        join(home, 'BACKEND-PREPARATIONS'),
+        join(home, 'BACKEND-REGISTRATIONS'),
+        join(dirname(registration), '.AGENT-WORKFLOW-PREPARATIONS'),
+        join(dispatchDirectory, 'START-V2-' + digest('lost') + '.stop'),
+        join(dispatchDirectory, 'REGISTRATION-lost'),
+        join(dispatchDirectory, '.PENDING-lost'),
+        join(dispatchDirectory, digest('lost') + '.INTENT.JSON'),
+        join(home, '.REGISTRATION-lost'),
+        join(home, '.BACKEND-POLICY-lost'),
+        join(home, '.PENDING-lost'),
+        join(dirname(home), 'agent-workflow-preparations'),
+        join(assignments, '.PREPARED-other'),
+        join(home, 'backend-preparations'),
+        join(dirname(registration), '.agent-workflow-preparations'),
+        join(home, 'backend-registrations'),
+        join(home, '.registration-interrupted'),
+        join(home, '.backend-policy-interrupted'),
+        join(home, '.pending-interrupted'),
+        join(dispatchDirectory, 'registration-' + digest(home) + '-lost'),
+      ]) {
+        if (trace.endsWith('.INTENT.JSON')) writeFileSync(trace, '{}', { mode: 0o600 });
+        else symlinkSync('lost', trace);
+        try {
+          refuse();
+        } finally {
+          rmSync(trace);
+        }
+      }
+    }
     expect(() => changeTaskDispatchPolicy({ ...transition, upgrade: upgraded })).toThrow(
       'task-dispatch-policy-transition-unknown',
     );
@@ -2077,9 +2214,12 @@ it('hands off the same isolated Temporal Run under a quiesced v2 policy before p
         });
         expect(readFileSync(oldAdmissionPath)).toEqual(oldAdmission);
         expect(readFileSync(reservation)).toEqual(oldReservation);
-        await run();
-        child.send('stop');
-        expect(await exit).toEqual([0, null]);
+        try {
+          await run();
+        } finally {
+          child.send('stop');
+          expect(await exit).toEqual([0, null]);
+        }
       } finally {
         if (child.exitCode === null && child.signalCode === null) {
           child.kill('SIGTERM');
@@ -2090,7 +2230,6 @@ it('hands off the same isolated Temporal Run under a quiesced v2 policy before p
     await resumeWorker('policy-successor', async () => {
       expect(await handle.query('handoffWritten')).toBe(true);
       expect(readFileSync(policy)).toEqual(quiesced);
-      const snapshotPath = join(dispatchDirectory, 'policy-' + digest(quiesced));
       writeFileSync(snapshotPath, quiesced, { mode: 0o600, flag: 'wx' });
       const incomplete = inventory([retired]);
       expect(() =>
@@ -2182,8 +2321,12 @@ it('hands off the same isolated Temporal Run under a quiesced v2 policy before p
       ]);
       const kill = process.kill;
       const inspect = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
-        if (pid === owner.pid && signal === 0)
+        if (pid === owner.pid && signal === 0) {
+          expect(() => reopenTaskDispatch(join(f.root, 'other-sender'), linked, pin)).toThrow(
+            /EEXIST/,
+          );
           throw Object.assign(new Error('fixture process inspection denied'), { code: 'EPERM' });
+        }
         return kill(pid, signal);
       });
       try {
@@ -2194,23 +2337,56 @@ it('hands off the same isolated Temporal Run under a quiesced v2 policy before p
       } finally {
         inspect.mockRestore();
       }
-      expect(changeTaskDispatchPolicy({ ...transition, upgrade: upgraded })).toEqual({
+      refuseWithTrace(
+        () => changeTaskDispatchPolicy({ ...transition, upgrade: upgraded }),
+        quiesced,
+      );
+      expect(readFileSync(snapshotPath)).toEqual(quiesced);
+      expect(existsSync(snapshotPath + '.transition')).toBe(false);
+      expect(
+        withReadOnlyCommon(() => changeTaskDispatchPolicy({ ...transition, upgrade: upgraded })),
+      ).toEqual({
         sha256: digest(upgraded),
         bytes: upgraded.length,
       });
-      expect(
-        reopenTaskDispatch(dispatchDirectory, f.workspace, {
-          sha256: digest(upgraded),
-          bytes: upgraded.length,
-        }),
-      ).toEqual({ sha256: digest(upgraded), bytes: upgraded.length });
+      refuseWithTrace(reopen, upgraded);
+      writeFileSync(registration, '{}');
+      expect(reopen).toThrow('backend-registration-changed');
+      rmSync(registration);
+      expect(reopen).toThrow();
+      writeFileSync(registration, registrationBytes, { mode: 0o600 });
+      const receipt = snapshotPath + '.transition';
+      const recorded = readFileSync(receipt);
+      for (const invalid of [
+        { next: pin, mode: 0 },
+        { next: {}, mode: 0o600 },
+      ]) {
+        writeFileSync(receipt, JSON.stringify(invalid));
+        expect(reopen).toThrow('task-dispatch-policy-transition-unknown');
+      }
+      writeFileSync(receipt, recorded);
+      renameSync(snapshotPath, snapshotPath + '.saved');
+      expect(reopen).toThrow();
+      writeFileSync(snapshotPath, upgraded, { mode: 0o600 });
+      expect(reopen).toThrow('task-dispatch-policy-transition-unknown');
+      const forged = join(dispatchDirectory, 'policy-' + digest(upgraded));
+      renameSync(snapshotPath, forged);
+      renameSync(receipt, forged + '.transition');
+      expect(reopen).toThrow('task-dispatch-policy-transition-unknown');
+      renameSync(forged + '.transition', receipt);
+      renameSync(snapshotPath + '.saved', snapshotPath);
+      expect(existsSync(join(dispatchDirectory, 'quiesced'))).toBe(true);
+      expect(withReadOnlyCommon(reopen)).toEqual(pin);
       expect(quiesceTaskDispatch(dispatchDirectory)).toEqual({ status: 'quiesced', pending: [] });
       expect(() => changeTaskDispatchPolicy(transition)).toThrow('task-dispatch-policy-worker');
       const refused = fork(childPath, [settingsPath], { silent: true });
       expect(await once(refused, 'exit')).toEqual([1, null]);
       expect(await handle.query('handoffWritten')).toBe(true);
     });
-    expect(changeTaskDispatchPolicy(transition)).toEqual(execution.compatibilityPolicy);
+    refuseWithTrace(() => changeTaskDispatchPolicy(transition), upgraded);
+    expect(withReadOnlyCommon(() => changeTaskDispatchPolicy(transition))).toEqual(
+      execution.compatibilityPolicy,
+    );
     expect(readFileSync(policy)).toEqual(quiesced);
     await resumeWorker('policy-rollback-owner', async () => {
       await handle.signal('handoffResume');

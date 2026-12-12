@@ -18,9 +18,12 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { registerHostTask } from '../../src/worker/hostTaskRegistration.js';
 import { declareBackendFixture } from '../backendPolicyFixture.js';
 import * as files from '../../src/adapters/artifacts/files.js';
 import {
+  scopedTaskPolicy,
+  checkTaskPolicyExtension,
   listTemporalTaskIds,
   prepareBackendInventory,
   privateBackendFileOwner,
@@ -284,6 +287,26 @@ describe('immutable task backend assignment', () => {
     }
     renameSync(f.path, join(dirname(f.path), 'wrong.json'));
     expect(list).toThrow('backend-assignment-location');
+  });
+  it.each([
+    'backend-registrations',
+    '../agent-workflow-preparations',
+    'backend-assignments',
+    'backend-preparations',
+  ])('requires policy even if only %s survives as a broken link', (name) => {
+    const f = fixture();
+    mkdirSync(f.home);
+    const path = join(f.home, name);
+    symlinkSync('missing', path);
+    const guard = taskBackendGuard(f.root);
+    expect(() => taskBackendPolicy(f.root)).toThrow('backend-policy-required');
+    expect(() => requireLegacyCardBackend(f.root, 'project', f.card)).toThrow(
+      'backend-policy-required',
+    );
+    expect(() => refuseUnroutedBackendConsumer(f.root)).toThrow('backend-policy-required');
+    expect(() => guard.assert()).toThrow('backend-policy-required');
+    unlinkSync(path);
+    expect(() => guard.assert()).toThrow('backend-policy-required');
   });
   it('requires an activation declaration and retains either declaration after losing the ledger', () => {
     const f = fixture();
@@ -554,6 +577,17 @@ describe('immutable task backend assignment', () => {
     });
     expect(reserveTaskBackend(f.root, f.row, { card: f.card })).toEqual(f.row);
   });
+  it('bounds Git discovery by the remaining monotonic deadline and refuses an expired budget', () => {
+    const f = fixture();
+    expect(taskBackendHome(f.root, performance.now() + 5000)).toBe(f.home);
+    const options = vi.mocked(child.execFileSync).mock.calls.at(-1)?.[2];
+    expect(options?.killSignal).toBe('SIGKILL');
+    expect(options?.timeout).toBeGreaterThan(0);
+    expect(options?.timeout).toBeLessThanOrEqual(5000);
+    const calls = vi.mocked(child.execFileSync).mock.calls.length;
+    expect(() => taskBackendHome(f.root, performance.now())).toThrow('backend-git-deadline');
+    expect(child.execFileSync).toHaveBeenCalledTimes(calls);
+  });
   it('rejects inherited Git redirection and does not hide discovery failures', () => {
     const f = fixture(),
       other = fixture();
@@ -716,5 +750,308 @@ describe('card-backed v1 reservations', () => {
     f.policy('blocked');
     expect(reserveTaskBackend(f.root, f.row)).toEqual(f.row);
     expect(readFileSync(f.path)).toEqual(original);
+  });
+});
+
+describe('host preparation policy', () => {
+  function setup() {
+    const f = fixture();
+    f.qualify();
+    const path = join(f.home, 'backend-policy.json');
+    const policy = JSON.parse(readFileSync(path, 'utf8')) as {
+      bindings: ReturnType<typeof scopedTaskPolicy>['policy']['bindings'];
+    };
+    const a = policy.bindings[0]!;
+    const b = { ...a, taskId: 'two', card: f.alternate };
+    const set = (bindings: typeof policy.bindings) =>
+      writeFileSync(
+        path,
+        JSON.stringify({ ...policy, startAdmission: 'task-start-admission/1', bindings }),
+      );
+    const read = () => scopedTaskPolicy(f.root, 'project', 'task');
+    set([a]);
+    return { f, a, b, set, read };
+  }
+
+  it.each([
+    ['task', 'task.run'],
+    ['task.run', 'task'],
+    ['task', 'TASK'],
+    ['Task.Run', 'TASK'],
+  ])(
+    'rejects future archive aliases %s and %s in both bindings and historical assignments',
+    (left, right) => {
+      const { f, a, b, set } = setup();
+      const current = { ...a, taskId: left };
+      const other = { ...b, taskId: right };
+      const read = () => scopedTaskPolicy(f.root, a.projectId, left);
+      set([current, other]);
+      expect.soft(read).toThrow('backend-task-alias');
+      set([current]);
+      mkdirSync(dirname(f.path), { recursive: true });
+      writeFileSync(
+        join(dirname(f.path), right + '.json'),
+        JSON.stringify({
+          ...f.row,
+          taskId: right,
+          cardName: 'two.md',
+          origin: files.digest('Alternate card'),
+        }),
+      );
+      expect.soft(read).toThrow('backend-task-alias');
+      expect(existsSync(join(f.home, 'backend-starts'))).toBe(false);
+    },
+  );
+
+  it('rejects project aliases in policy and retained inventory, including on case-sensitive hosts', () => {
+    const { f, a, b, set, read } = setup();
+    set([a, { ...b, projectId: 'Project' }]);
+    expect.soft(read).toThrow('backend-task-alias');
+    set([a]);
+    for (const parent of ['backend-assignments', 'backend-bindings', 'backend-starts']) {
+      const directory = join(f.home, parent, 'Project');
+      mkdirSync(directory, { recursive: true });
+      expect.soft(read).toThrow('backend-task-alias');
+      rmSync(directory, { recursive: true });
+    }
+    set([a, { ...b, taskId: 'task.runner' }]);
+    expect(read().scope.binding).toEqual(a);
+  });
+
+  it('checks surviving archive spelling and card aliases without changing old readers', () => {
+    const { f, a, b, set, read } = setup();
+    const directory = join(f.home, 'backend-starts', a.projectId);
+    mkdirSync(directory, { recursive: true });
+    const file = join(directory, 'TASK.RUN.JSON');
+    writeFileSync(file, 'unresolved');
+    expect(read).toThrow('backend-task-alias');
+    unlinkSync(file);
+    mkdirSync(dirname(f.path), { recursive: true });
+    writeFileSync(join(dirname(f.path), '.pending-unpublished'), 'temporary');
+    const mixed = join(dirname(f.path), 'other.JSON');
+    writeFileSync(mixed, 'unresolved');
+    expect(read).toThrow('backend-task-alias');
+    unlinkSync(mixed);
+    const folder = join(f.root, 'tasks', 'other');
+    mkdirSync(folder);
+    writeFileSync(join(folder, 'ONE.md'), 'Different contents');
+    set([a, { ...b, card: 'tasks/other/ONE.md' }]);
+    expect(read).toThrow('backend-task-alias');
+    set([a]);
+    const prior = {
+      ...f.row,
+      taskId: b.taskId,
+      cardName: 'two.md',
+      origin: files.digest('Alternate card'),
+    };
+    writeFileSync(join(dirname(f.path), 'two.json'), JSON.stringify(prior));
+    writeFileSync(join(directory, 'two.run.json'), 'historical');
+    writeFileSync(join(directory, '.origin-unrelated'), 'retained');
+    const orphan = join(directory, 'task.json');
+    writeFileSync(orphan, 'unresolved');
+    expect(read).toThrow('backend-task-alias');
+    unlinkSync(orphan);
+    expect(read().scope.binding).toEqual(a);
+  });
+
+  it('retains real assignments and verifies the same registration after a second project', () => {
+    const { f, a, b } = setup();
+    function seed(projectId: string) {
+      const config = {
+        schemaVersion: 1,
+        address: 'localhost:7233',
+        namespace: 'local',
+        taskQueue: 'tasks',
+        registration: {
+          ...f.registration(projectId).registration,
+          hostId: 'host',
+          owner: 'owner',
+          generation: 1,
+          artifactRoot: f.home,
+          commands: {},
+          taskBackend: 'required',
+        },
+      };
+      const path = join(dirname(a.registration.path), projectId + '.json');
+      const bytes = Buffer.from(JSON.stringify(config));
+      writeFileSync(path, bytes, { mode: 0o600 });
+      const binding = {
+        ...a,
+        projectId,
+        registration: { path, sha256: files.digest(bytes), bytes: bytes.length },
+      };
+      const current = () => ({
+        actor: 'policy-owner',
+        policyOwner: 'policy-owner',
+        registrars: [],
+        config,
+      });
+      const host = { workspace: f.root, directory: join(f.home, 'dispatch'), current };
+      mkdirSync(host.directory, { recursive: true, mode: 0o700 });
+      const request = {
+        projectId,
+        workspaceId: a.workspaceId,
+        workspaceRoot: f.root,
+        owner: 'owner',
+        generation: 1,
+        hostId: 'host',
+        taskId: b.taskId,
+        card: b.card,
+        sha256: files.digest('Alternate card'),
+      };
+      return { binding, register: () => registerHostTask(host, request), host, request };
+    }
+    const first = seed('project'),
+      other = seed('other');
+    const policy = {
+      schemaVersion: 3,
+      newTasks: 'temporal',
+      bindings: [first.binding, other.binding],
+    };
+    const path = join(f.home, 'backend-policy.json');
+    writeFileSync(path, JSON.stringify(policy));
+    reserveTaskBackend(f.root, f.row, { card: f.card });
+    const original = readFileSync(f.path);
+    writeFileSync(path, JSON.stringify({ ...policy, startAdmission: 'task-start-admission/1' }));
+    expect(() =>
+      registerHostTask(first.host, {
+        ...first.request,
+        card: 'tasks/renamed.md',
+        sha256: f.row.origin,
+      }),
+    ).toThrow('backend-task-alias');
+    const receipt = first.register();
+    other.register();
+    expect(first.register()).toEqual(receipt);
+    expect(readFileSync(f.path)).toEqual(original);
+    expect(requireTaskBackend(f.root, a.projectId, a.taskId, 'legacy', 'sdk', a.card)).toEqual(
+      f.row,
+    );
+    unlinkSync(f.path);
+    unlinkSync(join(f.home, 'backend-bindings/project/task.json'));
+    expect(first.register).toThrow('backend-registration-conflict');
+  });
+
+  it('checks project, copy and card root before reading any added card', () => {
+    const { f, a, b, set, read } = setup();
+    writeFileSync(join(f.root, 'README.md'), 'outside the card root');
+    const spy = vi.spyOn(files, 'readProjectFile');
+    for (const change of [
+      { card: 'README.md' },
+      { workspaceRoot: dirname(f.root) },
+      { workspaceId: 'foreign' },
+    ]) {
+      const row = { ...b, ...change };
+      set([a, row]);
+      spy.mockClear();
+      expect(read).toThrow();
+      expect(spy).not.toHaveBeenCalledWith(row.workspaceRoot, row.card);
+    }
+  });
+  it.each(['task', 'two'] as const)(
+    'rejects a lone real backend binding left by an interrupted assignment for %s',
+    (taskId) => {
+      const { f, a, b, set, read } = setup();
+      const target = taskId === 'task' ? a : b;
+      f.qualify([{ projectId: 'project', taskId, card: target.card }]);
+      const row = {
+        ...f.row,
+        taskId,
+        cardName: target.card.split('/').at(-1)!,
+        origin: files.digest(readFileSync(join(f.root, target.card))),
+      };
+      const publish = files.publishFile;
+      vi.spyOn(files, 'publishFile').mockImplementation((path, bytes, mode) => {
+        if (path.includes('/backend-assignments/')) throw new Error('interrupted assignment');
+        publish(path, bytes, mode);
+      });
+      expect(() => reserveTaskBackend(f.root, row, { card: target.card })).toThrow(
+        'interrupted assignment',
+      );
+      set([a, b]);
+      expect(existsSync(join(f.home, 'backend-bindings/project', taskId + '.json'))).toBe(true);
+      expect(read).toThrow('backend-assignment-binding-conflict');
+    },
+  );
+  it('checks the pinned pair for a bound prior task and preserves unrelated historical reads', () => {
+    const { f, a, b, set, read } = setup();
+    f.qualify([{ projectId: 'project', taskId: b.taskId, card: b.card }]);
+    const row = {
+      ...f.row,
+      taskId: b.taskId,
+      cardName: 'two.md',
+      origin: files.digest('Alternate card'),
+    };
+    reserveTaskBackend(f.root, row, { card: b.card });
+    const path = join(f.home, 'backend-bindings/project/two.json');
+    const bytes = readFileSync(path);
+    set([a, b]);
+    expect(read().scope.binding.taskId).toBe('task');
+    set([a]);
+    expect(read().scope.binding.taskId).toBe('task');
+    set([a, b]);
+    unlinkSync(path);
+    expect(read).toThrow('backend-assignment-binding-required');
+    writeFileSync(path, bytes.toString().replace('tasks/two.md', 'other/two.md'));
+    expect(read).toThrow('backend-assignment-binding-conflict');
+    writeFileSync(path, bytes);
+    writeFileSync(
+      join(dirname(f.path), 'two.json'),
+      JSON.stringify({ ...row, backend: 'temporal' }),
+    );
+    expect(read).toThrow('backend-assignment-binding-conflict');
+  });
+  it('permits only independent insertions preserving all prior bindings', () => {
+    const { a, b, set, read } = setup();
+    const first = read();
+    set([b, a]);
+    const both = read();
+    checkTaskPolicyExtension(first, both);
+    set([a, b]);
+    expect(() => checkTaskPolicyExtension(both, read())).toThrow('backend-policy-changed');
+    for (const change of [
+      { projectId: 'other' },
+      { workspaceId: 'other' },
+      { registration: { ...b.registration, path: b.registration.path + '.other' } },
+    ]) {
+      set([a, { ...b, ...change }]);
+      expect(() => checkTaskPolicyExtension(first, read())).toThrow('backend-policy-changed');
+    }
+    set([a, { ...b, card: 'tasks/renamed.md' }]);
+    expect(read).toThrow('backend-task-alias');
+    set([b]);
+    expect(read).toThrow('backend-registration-binding');
+  });
+  it('refuses an existing assignment for A or another task with its origin', () => {
+    const { f, a, b, set, read } = setup();
+    mkdirSync(dirname(f.path), { recursive: true });
+    writeFileSync(f.path, JSON.stringify(f.row));
+    expect(read).toThrow('backend-assignment-conflict');
+    unlinkSync(f.path);
+    const other = join(dirname(f.path), 'other.json');
+    writeFileSync(other, JSON.stringify({ ...f.row, taskId: 'other', cardName: 'renamed.md' }));
+    expect(read).toThrow('backend-task-alias');
+    writeFileSync(
+      other,
+      JSON.stringify({
+        ...f.row,
+        taskId: 'other',
+        cardName: 'other.md',
+        origin: files.digest('different'),
+      }),
+    );
+    expect(read().scope.binding.taskId).toBe('task');
+    set([a, { ...b, taskId: 'other' }]);
+    expect(read).toThrow('backend-task-alias');
+    writeFileSync(
+      other,
+      JSON.stringify({
+        ...f.row,
+        taskId: 'other',
+        cardName: 'two.md',
+        origin: files.digest('Alternate card'),
+      }),
+    );
+    expect(read).toThrow('backend-assignment-binding-required');
   });
 });

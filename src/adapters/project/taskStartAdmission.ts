@@ -24,6 +24,16 @@ import { taskHumanCanonical } from '../../policy/taskHuman.js';
 import { artifactStore, digest, readProjectFile } from '../artifacts/files.js';
 import { cardCriteria } from './cardCriteria.js';
 
+export const preparedHostSummaryKind = 'host-start-preparation/2';
+
+export function preparedHostPublication(content: { target: { taskId: string } }) {
+  const bytes = Buffer.from(taskHumanCanonical(content));
+  const previewDigest = digest(bytes);
+  const approvalText = 'Подтверждаю запуск задачи ' + content.target.taskId + ' ' + previewDigest;
+  const publicationText = taskHumanCanonical({ content, previewDigest, approvalText });
+  return { bytes, preview: { previewDigest, approvalText, publicationText } };
+}
+
 function scope(registration: TaskStartRegistration, value: PreparationInput) {
   const input = parsePreparation(value);
   checkRegistration(input, registration);
@@ -161,12 +171,8 @@ export async function checkTaskStartAdmission(
     options.card === 'current' || options.card === 'retained',
     'task-start-read-mode',
   );
-  const { input, store, current, assert } = scope(registration, preparation);
-  const admission = readDeclaration(store, ref);
-  requireContract(
-    same(admission.target, taskStartTarget(input)) && admission.card.path === input.card,
-    'task-start-binding',
-  );
+  const checked = readStart(registration, ref, preparation);
+  const { store, admission } = checked;
   const initial = await verifyChain(
     store,
     authority,
@@ -175,6 +181,47 @@ export async function checkTaskStartAdmission(
     admission,
     options.requireConsent ? registration.workspaceRoot : undefined,
   );
+  return finishStart(checked, ref, initial, assignment, options.card);
+}
+
+function readStart(
+  registration: TaskStartRegistration,
+  ref: ArtifactRef,
+  preparation: PreparationInput,
+) {
+  const { input, store, current, assert } = scope(registration, preparation);
+  const admission = readDeclaration(store, ref);
+  requireContract(
+    same(admission.target, taskStartTarget(input)) && admission.card.path === input.card,
+    'task-start-binding',
+  );
+  return { input, store, current, assert, admission };
+}
+
+// The local sender can verify the initial primary source synchronously under admission-lock.
+// The asynchronous route above still checks the entire retained revision chain.
+export function checkInitialStartOnHost(
+  registration: TaskStartRegistration,
+  ref: ArtifactRef,
+  preparation: PreparationInput,
+  transcript: string,
+  verify: (principal: TaskStartAdmission['principal']) => string,
+) {
+  const checked = readStart(registration, ref, preparation);
+  const { admission } = checked;
+  requireContract(admission.previous === null, 'task-start-initial-required');
+  requireContract(admission.principal.owner === registration.owner, 'task-start-principal-owner');
+  requireContract(verify(admission.principal) === transcript, 'task-start-binding');
+  return finishStart(checked, ref, { ref, admission }, undefined, 'current');
+}
+
+function finishStart(
+  { input, store, current, assert, admission }: ReturnType<typeof readStart>,
+  ref: ArtifactRef,
+  initial: VerifiedStartAdmission['initial'],
+  assignment: TaskStartAssignment | undefined,
+  card: 'current' | 'retained',
+) {
   if (assignment !== undefined)
     requireContract(
       assignment.projectId === input.project.projectId &&
@@ -185,7 +232,7 @@ export async function checkTaskStartAdmission(
       'task-start-assignment',
     );
   assert();
-  if (options.card === 'current') {
+  if (card === 'current') {
     const bytes = current();
     requireContract(
       digest(bytes) === admission.card.sha256 && bytes.length === admission.card.bytes,

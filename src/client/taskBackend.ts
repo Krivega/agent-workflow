@@ -1,6 +1,7 @@
 import type {
   Client,
   WorkflowHandle,
+  WorkflowExecutionDescription,
   WorkflowClient,
   GetWorkflowHandleOptions,
   WorkflowHandleDefinitionOptions,
@@ -15,6 +16,8 @@ import {
   type Workflow,
   type WorkflowResultType,
 } from '@temporalio/common';
+import { payloadToJSON, type History } from '@temporalio/common/proto-utils';
+import proto from '@temporalio/proto';
 import type { WorkflowClientInterceptor, WorkflowStartInput } from '@temporalio/client';
 import { lstatSync, realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -50,6 +53,7 @@ import {
 import { deferredTaskDispatchHandle } from './taskDispatchHandle.js';
 import {
   historicalTaskBackendV1,
+  requireLegacyTask,
   parseTaskBackendRoute,
   privateBackendFileOwner,
   requireOrdinaryTaskCard,
@@ -208,6 +212,10 @@ export function requireClientTaskBackend(
       );
       const pinned = object(trusted.registration);
       requireContract(
+        workflowType !== 'LocalTaskWorkflow' || pinned.preparedWorkflowVersion !== 2,
+        'task-prepared-host-required',
+      );
+      requireContract(
         same(parseProject(pinned.project), project) &&
           pinned.workspaceRoot === registration.workspaceRoot &&
           pinned.hostId === registration.hostId &&
@@ -288,7 +296,14 @@ type ProtectedStart = {
 };
 export type OriginRun = { request: ProtectedStart; runId: string };
 
-function readControlArchive(path: string) {
+function readControlArchive(
+  workspace: string,
+  projectId: string,
+  taskId: string,
+  workflowId: string,
+) {
+  requireLegacyTask(workspace, workflowId, { projectId, taskId });
+  const path = taskDispatchControlPath(workspace, projectId, workflowId);
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (stat === undefined) return;
   requireContract(
@@ -326,8 +341,7 @@ function bindDispatchHandles(client: Client, scopes: Map<string, BoundRegistrati
       const active = guard.assert();
       if (active === null) continue;
       configured = true;
-      const path = taskDispatchControlPath(registration.workspaceRoot, projectId, workflowId);
-      const archive = readControlArchive(path);
+      const archive = readControlArchive(registration.workspaceRoot, projectId, taskId, workflowId);
       const project = parseProject(registration.project);
       const target =
         archive === undefined
@@ -376,7 +390,10 @@ export async function withTaskBackendHandle<Ret>(
     policy === null
       ? undefined
       : readControlArchive(
-          taskDispatchControlPath(registration.workspaceRoot, target.projectId, target.workflowId),
+          registration.workspaceRoot,
+          target.projectId,
+          target.taskId,
+          target.workflowId,
         );
   if (archive === undefined) {
     requireClientTaskBackend(current, target);
@@ -386,11 +403,18 @@ export async function withTaskBackendHandle<Ret>(
       runId === undefined ? get(target.workflowId) : get(target.workflowId, identifier(runId)),
     );
   }
-  const { handle, connection } = await openTaskDispatchHandle(registration, target, archive, runId);
+  const { handle, connection, check } = await openTaskDispatchHandle(
+    registration,
+    target,
+    archive,
+    runId,
+  );
   try {
     return await operation(handle);
   } finally {
     await closeDispatchReadConnection(connection);
+    // A rejection can carry the previous Run's private result too.
+    check();
   }
 }
 
@@ -410,9 +434,7 @@ export async function replayTaskBackendStart<T extends Workflow>(
     owner,
     generation,
   } = preparation;
-  const archive = readControlArchive(
-    taskDispatchControlPath(registration.workspaceRoot, projectId, workflowId),
-  );
+  const archive = readControlArchive(registration.workspaceRoot, projectId, taskId, workflowId);
   if (archive === undefined) return;
   const request = archive.request as ProtectedStart;
   requireContract(
@@ -472,6 +494,10 @@ async function openTaskDispatchHandle<T extends Workflow>(
   runId?: string,
   owner?: Client,
 ) {
+  const { projectId, taskId, workflowId } = target;
+  const check = () =>
+    requireLegacyTask(registration.workspaceRoot, workflowId, { projectId, taskId });
+  check();
   const request = archive.request as ProtectedStart;
   const config = object(archive.config);
   const pinned = object(config.registration);
@@ -557,9 +583,10 @@ async function openTaskDispatchHandle<T extends Workflow>(
       connectTaskDispatch(endpoint),
       origin.selected,
       owner === undefined ? undefined : () => closeTaskBackendReadContext(owner),
+      check,
     );
     route.retained = true;
-    return { handle, connection };
+    return { handle, connection, check };
   } catch (error) {
     if (
       context === undefined ||
@@ -568,11 +595,37 @@ async function openTaskDispatchHandle<T extends Workflow>(
       context?.routes.delete(routeKey);
       await closeDispatchReadConnection(connection);
     }
+    check();
     throw error;
   } finally {
     route.pending--;
   }
 }
+
+const { EventType, ContinueAsNewInitiator } = proto.temporal.api.enums.v1;
+const unknownRun = 'task-start-origin-unknown';
+
+function taskContinuation(events: NonNullable<History['events']>) {
+  const index = events.findIndex(
+    (event) =>
+      event.eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW ||
+      event.workflowExecutionContinuedAsNewEventAttributes != null,
+  );
+  if (index < 0) return;
+  const close = events[index]!;
+  const next = close.workflowExecutionContinuedAsNewEventAttributes;
+  requireContract(
+    index === events.length - 1 &&
+      String(close.eventId) === String(events.length) &&
+      close.eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW &&
+      next != null &&
+      (!next.initiator ||
+        next.initiator === ContinueAsNewInitiator.CONTINUE_AS_NEW_INITIATOR_WORKFLOW),
+    unknownRun,
+  );
+  return next;
+}
+
 export async function followTaskBackendRuns(
   client: Client,
   workflowId: string,
@@ -582,10 +635,17 @@ export async function followTaskBackendRuns(
     route: ReturnType<typeof taskStartRoute>;
     argumentsHash: string;
     startNonce?: string;
+    originalSender?: string;
   },
   checkArgs: (args: unknown[], previous: string | undefined) => Promise<void>,
   originOnly = false,
   stopRunId?: string,
+  observeRun?: (
+    description: WorkflowExecutionDescription,
+    events: NonNullable<History['events']>,
+    previous: string | undefined,
+    initial: WorkflowExecutionDescription,
+  ) => void,
 ) {
   requireContract(
     same(taskStartRoute(client, origin.route.taskQueue), origin.route),
@@ -593,55 +653,101 @@ export async function followTaskBackendRuns(
   );
   const visited = new Set<string>();
   let runId = origin.runId;
-  let previous: string | undefined;
+  let incoming: { previous: string; input: ReturnType<typeof payloadToJSON>[] } | undefined;
   for (;;) {
-    requireContract(runId.length > 0 && !visited.has(runId), 'task-start-origin-unknown');
+    requireContract(runId.length > 0 && !visited.has(runId), unknownRun);
     visited.add(runId);
     const handle = rawWorkflowHandle(client, workflowId, runId);
-    const description = await handle.describe();
+    async function describe() {
+      const description = await handle.describe();
+      const firstRunId = description.raw?.workflowExecutionInfo?.firstRunId;
+      requireContract(
+        description.workflowId === workflowId &&
+          description.runId === runId &&
+          (firstRunId == null || firstRunId === '' || firstRunId === origin.runId) &&
+          description.type === origin.workflowType &&
+          description.taskQueue === origin.route.taskQueue,
+        unknownRun,
+      );
+      return description;
+    }
+    const initial = await describe();
+    let description = initial;
     const { events } = await handle.fetchHistory();
-    const start = events?.[0]?.workflowExecutionStartedEventAttributes;
+    const first = events?.[0];
+    const start = first?.workflowExecutionStartedEventAttributes;
+    const previous = incoming?.previous;
     requireContract(
-      description.workflowId === workflowId &&
-        description.runId === runId &&
-        description.type === origin.workflowType &&
-        description.taskQueue === origin.route.taskQueue &&
+      events != null &&
+        first?.eventType === EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED &&
+        String(first.eventId) === '1' &&
         start?.workflowType?.name === origin.workflowType &&
         start.taskQueue?.name === origin.route.taskQueue &&
+        // Temporal added workflowId to the start event in 1.21.
+        (!start.workflowId || start.workflowId === workflowId) &&
+        start.originalExecutionRunId === runId &&
         start.firstExecutionRunId === origin.runId &&
         (start.continuedExecutionRunId || undefined) === previous,
-      'task-start-origin-unknown',
+      unknownRun,
     );
-    const args = (start.input?.payloads ?? []).map((payload) =>
-      defaultPayloadConverter.fromPayload(payload),
-    );
-    if (previous === undefined) {
+    const payloads = start.input?.payloads ?? [];
+    if (incoming !== undefined) {
       requireContract(
-        digest(JSON.stringify(args)) === origin.argumentsHash,
-        'task-start-origin-unknown',
+        start.initiator === ContinueAsNewInitiator.CONTINUE_AS_NEW_INITIATOR_WORKFLOW &&
+          same(incoming.input, payloads.map(payloadToJSON)),
+        unknownRun,
       );
+    }
+    const args = payloads.map((payload) => defaultPayloadConverter.fromPayload(payload));
+    if (previous === undefined) {
+      requireContract(digest(JSON.stringify(args)) === origin.argumentsHash, unknownRun);
+      if (origin.originalSender !== undefined) {
+        const payload = payloads[0];
+        requireContract(
+          start.workflowId === workflowId &&
+            start.identity === origin.originalSender &&
+            start.parentWorkflowExecution == null &&
+            payload?.data != null &&
+            Buffer.from(payload.data).equals(Buffer.from(JSON.stringify(args[0]))),
+          unknownRun,
+        );
+      }
       if (origin.startNonce !== undefined) {
         const nonce = start.memo?.fields?.agentWorkflowDispatch;
         requireContract(
           nonce !== undefined && defaultPayloadConverter.fromPayload(nonce) === origin.startNonce,
-          'task-start-origin-unknown',
+          unknownRun,
         );
       }
     }
     await checkArgs(args, previous);
-    if (originOnly || runId === stopRunId) return { handle, description };
-    const successor = events?.at(-1)?.workflowExecutionContinuedAsNewEventAttributes;
-    if (successor === null || successor === undefined) {
-      requireContract(description.status.name !== 'CONTINUED_AS_NEW', 'task-start-origin-unknown');
-      return { handle, description };
+    // A pinned prefix proves the incoming edge only. A missing target cannot
+    // silently select the last available Run.
+    const selected = originOnly || runId === stopRunId;
+    const successor = selected ? undefined : taskContinuation(events);
+    if (successor === undefined) {
+      requireContract(selected || description.status.name !== 'CONTINUED_AS_NEW', unknownRun);
+      requireContract(
+        stopRunId === undefined || runId === stopRunId,
+        'task-dispatch-origin-conflict',
+      );
+      observeRun?.(description, events, previous, initial);
+      return { handle, description, events };
     }
+    // The Run can close between describe and fetchHistory. Confirm the same exact Run once.
+    if (description.status.name === 'RUNNING' || description.status.name === 'PAUSED')
+      description = await describe();
     requireContract(
-      typeof successor.newExecutionRunId === 'string' &&
+      description.status.name === 'CONTINUED_AS_NEW' &&
+        typeof successor.newExecutionRunId === 'string' &&
         successor.workflowType?.name === origin.workflowType &&
         successor.taskQueue?.name === origin.route.taskQueue,
-      'task-start-origin-unknown',
+      unknownRun,
     );
-    previous = runId;
+    observeRun?.(description, events, previous, initial);
+    // Preserve order, bytes and metadata before decoding. No input and zero payloads
+    // both mean no arguments in the SDK.
+    incoming = { previous: runId, input: (successor.input?.payloads ?? []).map(payloadToJSON) };
     runId = successor.newExecutionRunId;
   }
 }
@@ -694,9 +800,23 @@ export function protectedTaskHandle<T extends Workflow>(
   sender: TaskBackendSender,
   runId = origin.runId,
   closeReadContext?: () => Promise<void>,
+  check: () => void = () => {},
 ): WorkflowHandleWithStartDetails<T> {
+  check();
   const handle = rawWorkflowHandle<T>(client, origin.request.workflowId, runId);
+  async function observed<R>(read: () => Promise<R>) {
+    check();
+    try {
+      return await read();
+    } finally {
+      check();
+    }
+  }
+  function checkedUpdate<R>(update: WorkflowUpdateHandle<R>) {
+    return { ...update, result: () => observed(() => update.result()) };
+  }
   async function send(command: TaskDispatchCommand) {
+    check();
     requireContract(sender.command !== undefined, 'task-dispatch-not-authorized');
     const receipt = await sender.command(origin, runId, command);
     checkDispatchCommandResult(receipt, runId);
@@ -727,7 +847,8 @@ export function protectedTaskHandle<T extends Workflow>(
       args: dispatchArguments(options?.args ?? []),
       updateId,
     });
-    return handle.getUpdateHandle<Ret>(updateId, { workflowRunId: runId });
+    check();
+    return checkedUpdate(handle.getUpdateHandle<Ret>(updateId, { workflowRunId: runId }));
   }
   const protectedHandle: WorkflowHandleWithStartDetails<T> = {
     ...handle,
@@ -740,6 +861,7 @@ export function protectedTaskHandle<T extends Workflow>(
                 (requestedRun === undefined || requestedRun === runId),
               'task-dispatch-origin-conflict',
             );
+            check();
             return protectedHandle;
           };
         }
@@ -750,7 +872,7 @@ export function protectedTaskHandle<T extends Workflow>(
                 (requestedRun === undefined || requestedRun === runId),
               'task-dispatch-origin-conflict',
             );
-            return handle.result();
+            return protectedHandle.result();
           };
         }
         if (property === 'connection')
@@ -759,17 +881,18 @@ export function protectedTaskHandle<T extends Workflow>(
         return Reflect.get(target, property, receiver) as unknown;
       },
     }),
-    result: () => handle.result(),
-    describe: () => handle.describe(),
-    fetchHistory: () => handle.fetchHistory(),
-    query: (definition, ...args) => handle.query(definition, ...args),
-    queryWithOptions: (name, options) => handle.queryWithOptions(name, options),
+    result: () => observed(() => handle.result()),
+    describe: () => observed(() => handle.describe()),
+    fetchHistory: () => observed(() => handle.fetchHistory()),
+    query: (definition, ...args) => observed(() => handle.query(definition, ...args)),
+    queryWithOptions: (name, options) => observed(() => handle.queryWithOptions(name, options)),
     getUpdateHandle<Ret>(id: string, options?: Parameters<WorkflowHandle['getUpdateHandle']>[1]) {
       requireContract(
         options?.workflowRunId === undefined || options.workflowRunId === runId,
         'task-dispatch-origin-conflict',
       );
-      return handle.getUpdateHandle<Ret>(id, options);
+      check();
+      return checkedUpdate(handle.getUpdateHandle<Ret>(id, options));
     },
     firstExecutionRunId: origin.runId,
     eagerlyStarted: false,
@@ -792,6 +915,7 @@ export function protectedTaskHandle<T extends Workflow>(
       const termination = sender.termination;
       requireContract(termination !== undefined, 'task-terminate-not-authorized');
       const reasonHash = digest(JSON.stringify(reason ?? null));
+      check();
       const grant = await termination.issue(structuredClone(origin), reasonHash);
       requireContract(
         grant.operation === 'TerminateWorkflowExecution' &&
@@ -801,6 +925,7 @@ export function protectedTaskHandle<T extends Workflow>(
           grant.token.length > 0,
         'task-terminate-not-authorized',
       );
+      check();
       return termination.execute(grant, reason);
     },
   };
@@ -964,7 +1089,13 @@ export async function startOnTaskBackend<T extends Workflow>(
       confirmed !== undefined && started.firstExecutionRunId === confirmed.runId,
       'task-start-origin-unknown',
     );
-    return protectedTaskHandle<T>(client, confirmed, sender);
+    return protectedTaskHandle<T>(client, confirmed, sender, confirmed.runId, undefined, () =>
+      requireLegacyTask(
+        registration.workspaceRoot,
+        confirmed.request.workflowId,
+        confirmed.request.target,
+      ),
+    );
   } catch (error) {
     if (!transferred) throw error;
     const failure = new Error(

@@ -1,5 +1,10 @@
+import {
+  preparedChatNativeSource,
+  type PinnedPreparedTaskSource,
+} from '../adapters/codex/nativeTaskSource.js';
+import { answerPreparedChat, type PreparedChatPipes } from '../client/preparedHostChannel.js';
 import { createHmac, randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, renameSync } from 'node:fs';
 import { createServer, type ServerOptions } from 'node:https';
 import { dirname, join } from 'node:path';
 import { TLSSocket } from 'node:tls';
@@ -42,7 +47,7 @@ import { checkTaskStartAdmission } from '../adapters/project/taskStartAdmission.
 import { verifyCurrentTaskTemplate } from '../client/localTask.js';
 import { parseReviewInput, reviewKey } from '../policy/review.js';
 import type { TaskStartPrincipalAuthority } from '../contracts/taskStartAdmission.js';
-import type { LocalProjectRegistration } from '../contracts/preparation.js';
+import type { LocalProjectRegistration, PrivateTlsFiles } from '../contracts/preparation.js';
 import type { ReaderAuthority } from '../contracts/readerControl.js';
 import {
   bindTaskBackendClient,
@@ -64,6 +69,10 @@ import {
   parseTaskBackendRoute,
   parseTaskBackendPolicy,
   prepareBackendInventory,
+  requireUnpreparedTask,
+  requireLegacyTask,
+  requireLegacyTransition,
+  taskBackendHome,
   reserveTaskBackendOnHost,
   taskBackendPolicy,
   taskBackendWorktrees,
@@ -73,6 +82,20 @@ import {
 } from '../adapters/project/taskBackend.js';
 import { takeTaskRecoveryLock } from '../adapters/project/taskPermissionLock.js';
 import { assertNoUnretiredDispatchReader } from './taskDispatchReaders.js';
+import {
+  hasHostPreparation,
+  hasQuiescenceMarker,
+  hostPreparationDirectory,
+  takeAdmissionLock,
+  withAdmissionLock,
+  withPolicyAdmissionLock,
+} from './taskDispatchLock.js';
+
+import { hostQueues } from './hostQueues.js';
+import { hostStartAdmission, type PreparedRecoveryAuthority } from './hostStartAdmission.js';
+import { dispatchOptions, locateOriginal, submitDispatch } from './taskDispatchStart.js';
+
+export { hostStartAdmission };
 
 type Start = Parameters<TaskBackendSender['issue']>[0];
 type Origin = Awaited<ReturnType<TaskBackendSender['send']>>;
@@ -168,34 +191,54 @@ function permits(right: Rights, operation: 'start' | 'terminate' | TaskDispatchC
   return allowed?.includes(operation.name) === true;
 }
 
-function takeAdmissionLock(root: string) {
-  const lock = join(root, 'admission-lock');
-  mkdirSync(lock, { mode: 0o700 });
-  return () => rmdirSync(lock);
-}
+const quiescenceMarker = Buffer.from('task-dispatch-quiesced/1\n');
 
-function withAdmissionLock<T>(root: string, run: () => T) {
-  const release = takeAdmissionLock(root);
-  try {
-    return run();
-  } finally {
-    release();
-  }
+function confirmedQuiescence(root: string) {
+  if (
+    !hasQuiescenceMarker(root) ||
+    !readPrivateFile(join(root, 'quiesced')).equals(quiescenceMarker)
+  )
+    return false;
+  // Publication may have linked the marker before the directory sync failed.
+  // Every positive observation must also make that name durable.
+  syncDirectory(root);
+  return true;
 }
 
 export function quiesceTaskDispatch(directory: string) {
   const root = privateDirectory(directory);
   return withAdmissionLock(root, () => {
     const closed = join(root, 'quiesced');
-    if (!existsSync(closed)) publishFile(closed, Buffer.from('task-dispatch-quiesced/1\n'));
+    if (!hasQuiescenceMarker(root)) publishFile(closed, quiescenceMarker);
+    requireContract(confirmedQuiescence(root), 'task-dispatch-not-quiesced');
     const pending = pendingDispatches(root);
     return { status: pending.length === 0 ? 'quiesced' : 'unknown', pending } as const;
   });
 }
 
+// The existing B1 receipt pins the replacement and the mode. Its filename
+// pins the blocked predecessor. Both directions must describe the same pair.
+function legacyPair(
+  previous: ReturnType<typeof parseTaskBackendPolicy>,
+  next: ReturnType<typeof parseTaskBackendPolicy>,
+) {
+  return (
+    previous.bindings === undefined &&
+    previous.newTasks === 'blocked' &&
+    next.bindings !== undefined &&
+    previous.startAdmission === next.startAdmission
+  );
+}
+
+function transitionReceipt(path: string) {
+  const receipt = object(JSON.parse(readPrivateFile(path).toString()) as unknown);
+  exactFields(receipt, ['next', 'mode']);
+  return receipt;
+}
+
 export function reopenTaskDispatch(directory: string, workspace: string, expected: unknown) {
   const root = privateDirectory(directory);
-  return withAdmissionLock(root, () => {
+  return withPolicyAdmissionLock(root, workspace, (checkLock) => {
     const policy = taskBackendPolicy(workspace);
     requireContract(
       policy?.bindings !== undefined &&
@@ -203,23 +246,31 @@ export function reopenTaskDispatch(directory: string, workspace: string, expecte
         pendingDispatches(root).length === 0,
       'task-dispatch-policy-transition-unknown',
     );
+    requireLegacyTransition(policy);
     const path = join(policy.home, 'backend-policy.json');
     const wanted = controlRef(expected);
+    const stat = lstatSync(path);
     requireContract(
-      lstatSync(path).uid === process.getuid?.() &&
+      stat.uid === process.getuid?.() &&
         same(stamp(readPrivateFile(path)), wanted) &&
         readdirSync(root)
           .filter((entry) => /^policy-[a-f0-9]{64}\.transition$/u.test(entry))
-          .some((entry) =>
-            same(
-              object(JSON.parse(readPrivateFile(join(root, entry)).toString()) as unknown).next,
-              wanted,
-            ),
-          ),
+          .some((entry) => {
+            const transition = transitionReceipt(join(root, entry));
+            if (!same(transition.next, wanted)) return false;
+            const snapshot = readPrivateFile(join(root, entry.slice(0, -'.transition'.length)));
+            const previous = parseTaskBackendPolicy(policy.home, snapshot);
+            return (
+              transition.mode === (stat.mode & 0o777) &&
+              entry === 'policy-' + digest(snapshot) + '.transition' &&
+              legacyPair(previous, policy)
+            );
+          }),
       'task-dispatch-policy-transition-unknown',
     );
     const marker = join(root, 'quiesced');
-    requireContract(existsSync(marker), 'task-dispatch-not-quiesced');
+    requireContract(confirmedQuiescence(root), 'task-dispatch-not-quiesced');
+    checkLock();
     renameSync(marker, join(root, 'opened-' + randomBytes(16).toString('hex')));
     syncDirectory(root);
     return wanted;
@@ -228,13 +279,20 @@ export function reopenTaskDispatch(directory: string, workspace: string, expecte
 
 function pendingDispatches(root: string) {
   const files = new Set(readdirSync(root));
-  return [...files].filter(
-    (path) =>
-      path.startsWith('.pending-') ||
-      (path.endsWith('.intent.json') &&
-        !files.has(path.replace(/\.intent\.json$/u, '.run.json')) &&
-        mayHaveSent(readDispatchIntent(join(root, path)))),
-  );
+  return [...files].filter((path) => {
+    const name = path.toLowerCase();
+    // Restored case variants can alias the original files. Never pair an
+    // ambiguous intent with a receipt by folding two possibly distinct names.
+    return (
+      name.startsWith('start-v2-') ||
+      name.startsWith('registration-') ||
+      name.startsWith('.pending-') ||
+      (name.endsWith('.intent.json') &&
+        (name !== path ||
+          (!files.has(path.replace(/\.intent\.json$/u, '.run.json')) &&
+            mayHaveSent(readDispatchIntent(join(root, path))))))
+    );
+  });
 }
 
 export function changeTaskDispatchPolicy(settings: {
@@ -249,9 +307,9 @@ export function changeTaskDispatchPolicy(settings: {
   upgrade?: Buffer;
 }) {
   const root = privateDirectory(settings.dispatchDirectory);
-  return withAdmissionLock(root, () => {
+  return withPolicyAdmissionLock(root, settings.workspace, (checkLock) => {
     requireContract(
-      existsSync(join(root, 'quiesced')) && pendingDispatches(root).length === 0,
+      confirmedQuiescence(root) && pendingDispatches(root).length === 0,
       'task-dispatch-policy-transition-unknown',
     );
     const lock = takeTaskRecoveryLock(join(settings.workerDirectory, 'host-recovery-lock'));
@@ -323,27 +381,23 @@ export function changeTaskDispatchPolicy(settings: {
         next = settings.upgrade;
         const candidate = parseTaskBackendPolicy(policy.home, next);
         requireContract(
-          policy.bindings === undefined &&
-            policy.newTasks === 'blocked' &&
-            candidate.bindings !== undefined &&
-            candidate.startAdmission === policy.startAdmission &&
-            same(stamp(current), pin),
+          legacyPair(policy, candidate) && same(stamp(current), pin),
           'task-dispatch-policy-transition-unknown',
         );
-        for (const binding of candidate.bindings)
-          trustedTaskBackendRegistration(candidate, binding.workspaceRoot, binding);
+        requireLegacyTransition(candidate);
+        checkLock();
         publishExact(snapshot, current);
         publishExact(
           snapshot + '.transition',
           Buffer.from(JSON.stringify({ next: stamp(next), mode })),
         );
       } else {
-        const transition = object(
-          JSON.parse(readPrivateFile(snapshot + '.transition').toString()) as unknown,
-        );
+        requireLegacyTransition(policy);
+        const transition = transitionReceipt(snapshot + '.transition');
         next = readPrivateFile(snapshot);
+        const previous = parseTaskBackendPolicy(policy.home, next);
         requireContract(
-          policy.bindings !== undefined &&
+          legacyPair(previous, policy) &&
             transition.mode === mode &&
             same(transition.next, stamp(current)) &&
             same(stamp(next), pin),
@@ -362,9 +416,11 @@ export function changeTaskDispatchPolicy(settings: {
         former.pid,
         owner.pid,
       );
+      checkLock();
       publishExact(join(root, 'readers-' + digest(readers)), readers);
       const pending = join(policy.home, '.backend-policy-' + randomBytes(16).toString('hex'));
       publishFile(pending, next, mode);
+      checkLock();
       renameSync(pending, path);
       syncDirectory(policy.home);
       return stamp(next);
@@ -467,6 +523,8 @@ export function createTaskDispatchService(settings: {
   tls: ServerOptions;
   client: Client;
   taskQueue: string;
+  // Older callers can supply custom Workers with a different role layout.
+  localTaskQueues?: 'readerHost';
   root: string;
   rights: () => readonly Rights[];
   projects: readonly {
@@ -475,19 +533,30 @@ export function createTaskDispatchService(settings: {
     archiveAuthority?: ReaderAuthority;
   }[];
 }) {
-  const { client, taskQueue, rights } = settings;
+  const { client, taskQueue, rights, projects, localTaskQueues } = settings;
   const root = privateDirectory(settings.root);
   const admissionClient = new Client({
     connection: client.connection,
     namespace: client.options.namespace,
   });
+  const projectCount = projects.length;
   const policy = new Map(
-    settings.projects.map((entry) => {
+    projects.map((entry) => {
       const { registration, authority } = entry;
       bindTaskBackendClient(admissionClient, registration, authority);
       return [parseProject(registration.project).projectId, entry];
     }),
   );
+  // The service retains the entries, not the caller's array. Re-read their
+  // registrations after authorization, including replacements and nested edits.
+  function checkQueues() {
+    requireContract(policy.size === projectCount, 'task-dispatch-project');
+    const current = Array.from(policy, ([id, { registration }]) => {
+      requireContract(parseProject(registration.project).projectId === id, 'task-dispatch-project');
+      return { registration };
+    });
+    hostQueues(taskQueue, current);
+  }
   const route = parseTaskBackendRoute({
     address: object(object(client.connection).options).address,
     namespace: client.options.namespace,
@@ -495,9 +564,9 @@ export function createTaskDispatchService(settings: {
   });
   const secret = randomBytes(32);
   const outstanding = new Map<string, number>();
-  function authorize(
+  function authorizedProject(
     fingerprint: string,
-    start: Start,
+    start: Pick<Start, 'target' | 'route' | 'workflowType'>,
     operation: 'start' | 'terminate' | TaskDispatchCommand,
   ) {
     const entry = policy.get(start.target.projectId);
@@ -548,9 +617,33 @@ export function createTaskDispatchService(settings: {
   function file(start: Start) {
     return join(root, digest(start.workflowId));
   }
+  function compatibleStart(
+    registration: LocalProjectRegistration,
+    projectId: string,
+    taskId: string,
+  ) {
+    requireContract(
+      !hasHostPreparation(hostPreparationDirectory(root, projectId, taskId)),
+      'backend-prepared-conflict',
+    );
+    requireUnpreparedTask(taskBackendHome(registration.workspaceRoot), projectId, taskId);
+  }
+  function compatibleOrigin(registration: LocalProjectRegistration, start: Start) {
+    compatibleStart(registration, start.target.projectId, start.target.taskId);
+    requireLegacyTask(registration.workspaceRoot, start.workflowId, start.target);
+  }
+  function authorize(
+    fingerprint: string,
+    start: Start,
+    operation: 'start' | 'terminate' | TaskDispatchCommand,
+  ) {
+    const entry = authorizedProject(fingerprint, start, operation);
+    compatibleOrigin(entry.registration, start);
+    return entry;
+  }
   function requireAdmission(requested: Start) {
     requireContract(
-      !existsSync(join(root, 'quiesced')) || existsSync(file(requested) + '.intent.json'),
+      !hasQuiescenceMarker(root) || existsSync(file(requested) + '.intent.json'),
       'task-dispatch-quiesced',
     );
   }
@@ -654,7 +747,18 @@ export function createTaskDispatchService(settings: {
     publishExact(path, Buffer.from(JSON.stringify(value)), mode);
   }
 
+  // A caller may tolerate an unavailable receipt store. A conflicting
+  // preparation must survive transport as an explicit refusal instead.
+  function checkRepair(origin: Origin) {
+    try {
+      compatibleOrigin(policy.get(origin.request.target.projectId)!.registration, origin.request);
+    } catch (cause) {
+      throw new Error('task-dispatch-origin-conflict', { cause });
+    }
+  }
   function establishOrigin(path: string, origin: Origin, startNonce: string) {
+    // confirm() awaited primary history. Recheck before repairing either archive.
+    checkRepair(origin);
     publishExact(path + '.run.json', Buffer.from(JSON.stringify({ origin, startNonce })));
     const archive = archivePath(origin.request);
     if (archive !== undefined) writeArchive(archive + '.run.json', { runId: origin.runId });
@@ -675,10 +779,7 @@ export function createTaskDispatchService(settings: {
   async function recoverOrigin(path: string, requested: Start, startNonce: string) {
     const origin = await client.connection
       .withDeadline(Date.now() + 3500, async () => {
-        const { events } = await client.workflow.getHandle(requested.workflowId).fetchHistory();
-        const runId = text(
-          events?.[0]?.workflowExecutionStartedEventAttributes?.firstExecutionRunId,
-        );
+        const runId = await locateOriginal(client, requested.workflowId);
         return { request: requested, runId };
       })
       .catch(() => {
@@ -741,7 +842,7 @@ export function createTaskDispatchService(settings: {
       const { registration, authority } = entry;
       const card = relativePath(data.card);
       const assertOpen = () => {
-        requireContract(!existsSync(join(root, 'quiesced')) && allowed(), 'task-dispatch-quiesced');
+        requireContract(!hasQuiescenceMarker(root) && allowed(), 'task-dispatch-quiesced');
         const active = taskBackendPolicy(registration.workspaceRoot);
         requireContract(active?.bindings !== undefined, 'task-dispatch-policy-required');
         const trusted = object(
@@ -766,6 +867,7 @@ export function createTaskDispatchService(settings: {
       const release = takeAdmissionLock(root);
       try {
         assertOpen();
+        compatibleStart(registration, projectId, text(row.taskId));
         if (row.schemaVersion === 1) {
           exactFields(data, ['assignment', 'card']);
           return reserveTaskBackendOnHost(registration.workspaceRoot, row, { card });
@@ -870,9 +972,17 @@ export function createTaskDispatchService(settings: {
         templateInput,
       );
       const submission = withAdmissionLock(root, () => {
+        compatibleOrigin(registration, requested);
         const existing = readIntent(path, requested);
         if (existing?.mayHaveSent) return existing;
-        requireContract(!existsSync(join(root, 'quiesced')), 'task-dispatch-quiesced');
+        requireContract(!hasQuiescenceMarker(root), 'task-dispatch-quiesced');
+        if (local !== undefined && localTaskQueues === 'readerHost') {
+          requireContract(
+            policy.get(requested.target.projectId)!.registration === registration,
+            'task-dispatch-project',
+          );
+          checkQueues();
+        }
         const startNonce = existing?.startNonce ?? randomBytes(32).toString('hex');
         const archive = archivePath(requested);
         const control = taskDispatchControlPath(
@@ -913,15 +1023,10 @@ export function createTaskDispatchService(settings: {
       const nonce = submission.startNonce;
       if (submission.mayHaveSent) return recoverOrigin(path, requested, nonce);
       try {
-        const handle = await client.connection.withDeadline(Date.now() + 4500, () =>
-          client.workflow.start(requested.workflowType, {
-            args: [prepared.input],
-            workflowId: requested.workflowId,
-            taskQueue: requested.route.taskQueue,
-            workflowIdConflictPolicy: WorkflowIdConflictPolicy.USE_EXISTING,
-            workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
-            memo: { agentWorkflowDispatch: nonce },
-          }),
+        const handle = await submitDispatch(
+          client,
+          requested.workflowType,
+          dispatchOptions(requested.workflowId, requested.route.taskQueue, prepared.input, nonce),
         );
         const origin = { request: requested, runId: handle.firstExecutionRunId };
         await confirm(origin, nonce);
@@ -932,7 +1037,8 @@ export function createTaskDispatchService(settings: {
     }
     if (action === '/reconcile') {
       const origin = value as Origin;
-      authorize(fingerprint, origin.request, 'start');
+      authorizedProject(fingerprint, origin.request, 'start');
+      checkRepair(origin);
       const path = file(origin.request);
       const intent = readIntent(path, origin.request);
       requireContract(intent?.mayHaveSent, 'task-dispatch-origin-unknown');
@@ -954,10 +1060,10 @@ export function createTaskDispatchService(settings: {
       const handle = client.workflow.getHandle(origin.request.workflowId, runId, {
         followRuns: false,
       });
-      authorize(fingerprint, origin.request, command);
       return client.connection.withDeadline(
         Date.now() + 4000,
         async (): Promise<TaskDispatchCommandResult> => {
+          authorize(fingerprint, origin.request, command);
           try {
             if (command.operation === 'signal') await handle.signal(command.name, ...args);
             else if (command.operation === 'cancel') await handle.cancel();
@@ -1009,14 +1115,15 @@ export function createTaskDispatchService(settings: {
     );
     consume(fingerprint, 'terminate', bound, text(requested.token));
     await confirm(origin, recorded.startNonce);
-    authorize(fingerprint, origin.request, 'terminate');
-    return client.connection.withDeadline(Date.now() + 4500, () =>
-      client.workflow
-        .getHandle(origin.request.workflowId, origin.runId, { followRuns: false })
-        .terminate(reason),
-    );
+    return client.connection.withDeadline(Date.now() + 4500, () => {
+      const handle = client.workflow.getHandle(origin.request.workflowId, origin.runId, {
+        followRuns: false,
+      });
+      authorize(fingerprint, origin.request, 'terminate');
+      return handle.terminate(reason);
+    });
   }
-  return createServer(
+  const server = createServer(
     { ...settings.tls, requestCert: true, rejectUnauthorized: true },
     (req, res) => {
       void (async () => {
@@ -1050,6 +1157,135 @@ export function createTaskDispatchService(settings: {
       });
     },
   );
+  function trialSender(fingerprint: string) {
+    return {
+      client,
+      route,
+      fingerprint: dispatchFingerprint(fingerprint),
+      checkQueues,
+      authorize: (target: Start['target']) =>
+        authorizedProject(
+          fingerprint,
+          { target, route, workflowType: 'LocalTaskWorkflow' },
+          'start',
+        ).registration,
+    };
+  }
+  // Local trusted host only. These methods are deliberately absent from dispatch()
+  // and grant no additional operation to remote peers.
+  return Object.assign(server, {
+    preparedChat(
+      host: Omit<Parameters<typeof hostStartAdmission>[0], 'directory' | 'source'> & {
+        source: Parameters<typeof hostStartAdmission>[0]['source'] | PinnedPreparedTaskSource;
+      },
+      fingerprint: string,
+      temporalTls: PrivateTlsFiles,
+      pipes: PreparedChatPipes,
+      deadline: Date,
+    ) {
+      const { workflowId } = host.scope.target;
+      const until = new Date(Math.min(deadline.getTime(), Date.now() + 120_000));
+      return answerPreparedChat(pipes, async (request) => {
+        let gate: ReturnType<typeof hostStartAdmission> | undefined;
+        let submitting = false;
+        try {
+          requireContract(Date.now() < until.getTime(), 'task-prepared-host-expired');
+          const preparation = host.preparation;
+          requireContract(
+            request.workflowId === workflowId && preparation && host.currentInstance,
+            'task-prepared-host-binding',
+          );
+          // Recheck the caller's references against host-owned inputs inside the gate locks.
+          gate = hostStartAdmission({
+            ...host,
+            source: preparedChatNativeSource(host.source),
+            directory: root,
+            preparation: {
+              readInput() {
+                const value = preparation.readInput();
+                requireContract(
+                  digest(JSON.stringify(value)) === request.inputHash,
+                  'task-prepared-host-input',
+                );
+                return value;
+              },
+              consent() {
+                const consent = preparation.consent();
+                requireContract(
+                  request.action === 'start' && same(consent.signature, request.templateApproval),
+                  'task-prepared-host-approval',
+                );
+                return consent;
+              },
+            },
+          });
+          const sender = trialSender(fingerprint);
+          requireContract(
+            sender.authorize(host.scope.target).preparedWorkflowVersion === 2,
+            'task-prepared-host-registration',
+          );
+          if (request.action === 'preview') {
+            gate.registerVerifiedPreparation();
+            const { revoke, previewDigest, publicationText, approvalText } = gate.preview();
+            requireContract(
+              previewDigest && publicationText && approvalText,
+              'task-prepared-host-preview',
+            );
+            return {
+              status: 'preview',
+              workflowId,
+              revoke,
+              previewDigest,
+              publicationText,
+              approvalText,
+            };
+          }
+          requireContract(
+            request.previewDigest === host.scope.summary.sha256,
+            'task-prepared-host-preview',
+          );
+          const trial = gate.verifiedTrial(sender, temporalTls);
+          const nonce = await gate.reserveVerified(until);
+          submitting = true;
+          const { runId } = await trial.send(nonce, until);
+          const { receipt } = await trial.record(nonce, runId);
+          requireContract(receipt, 'task-dispatch-origin-unknown');
+          return { status: 'accepted', workflowId, runId, receipt };
+        } catch (error) {
+          const unknown =
+            submitting ||
+            (error instanceof Error && error.message === 'task-dispatch-origin-unknown') ||
+            (request.action === 'start' && gate?.status(null).mayHaveSent !== false);
+          return {
+            status: unknown ? 'unknown' : 'refused',
+            workflowId: request.workflowId,
+            reason: unknown ? 'task-dispatch-origin-unknown' : 'task-prepared-host-refused',
+          };
+        }
+      });
+    },
+    preparedRevocation(host: Omit<Parameters<typeof hostStartAdmission>[0], 'directory'>) {
+      return hostStartAdmission({ ...host, directory: root }).receiveRevocation;
+    },
+    preparedTrial(
+      host: Omit<Parameters<typeof hostStartAdmission>[0], 'directory'>,
+      fingerprint: string,
+    ) {
+      return hostStartAdmission({ ...host, directory: root }).trial(trialSender(fingerprint));
+    },
+    verifiedTrial(
+      host: Omit<Parameters<typeof hostStartAdmission>[0], 'directory'>,
+      fingerprint: string,
+      temporalTls: PrivateTlsFiles,
+      recovery?: PreparedRecoveryAuthority,
+    ) {
+      return hostStartAdmission({ ...host, directory: root }).verifiedTrial(
+        trialSender(fingerprint),
+        temporalTls,
+        recovery,
+      );
+    },
+  });
 }
 
 function validateDispatchUpdate(
